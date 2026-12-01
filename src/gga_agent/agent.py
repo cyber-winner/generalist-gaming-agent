@@ -30,6 +30,7 @@ class Agent:
         self._explore_idx: int = 0
         self._last_coach_req_s: float = -999.0
         self._pending_coach_act: Action | None = None
+        self._last_ptr_999: tuple[int, int] | None = None
 
     def _update_feedback(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
         last_action = obs.last_action or {}
@@ -214,6 +215,39 @@ class Agent:
         if launched:
             self._last_coach_req_s = obs.elapsed_s
 
+    @staticmethod
+    def _extract_ptr_999(act: Action, width: int, height: int) -> tuple[int, int] | None:
+        p = act.params or {}
+        if "x" in p and "y" in p:
+            px, py = p["x"], p["y"]
+        elif isinstance(p.get("steps"), list):
+            pts = [(s["x"], s["y"]) for s in p["steps"] if isinstance(s, dict) and "x" in s and "y" in s]
+            if not pts:
+                return None
+            px, py = pts[-1]
+        else:
+            return None
+        gx = max(0, min(999, int(round(float(px) * 999.0 / max(1, width - 1)))))
+        gy = max(0, min(999, int(round(float(py) * 999.0 / max(1, height - 1)))))
+        return (gx, gy)
+
+    def _dispatch(
+        self,
+        state: GameState,
+        obs: Observation,
+        vis: VisualMetrics,
+        act: Action,
+        *,
+        launch_coach: bool = True,
+    ) -> Action:
+        ptr = self._extract_ptr_999(act, state.width, state.height)
+        if ptr is not None:
+            self._last_ptr_999 = ptr
+        self._prev_raw_jpeg = obs.image
+        if launch_coach:
+            self._maybe_launch_coach(state, obs, vis)
+        return act
+
     def _maybe_launch_actor(self, state: GameState, obs: Observation, step_diff: float = 999.0) -> bool:
         last_err = None
         if obs.last_action and obs.last_action.get("ok") is False:
@@ -236,6 +270,7 @@ class Agent:
             last_action_err=last_err,
             repeat_count=rep_count,
             last_dsl=last_dsl,
+            cursor_xy_999=self._last_ptr_999,
         )
 
     def step(self, obs: Observation, tools: list[ToolSpec]) -> Action:
@@ -250,6 +285,8 @@ class Agent:
                 self._explore_idx = 0
                 self._last_coach_req_s = -999.0
                 self._pending_coach_act = None
+                self._last_ptr_999 = None
+                self.vlm.reset_epoch()
 
             vis, cur_vec = compute_visual_metrics(
                 obs.image, obs.frames, state.last_frame_vec, state.opening_frame_vec
@@ -287,13 +324,9 @@ class Agent:
             if not vlm_ready:
                 need_click_start = state.require_click_start and state.click_start_attempts < 3 and state.turn <= 4
                 if need_click_start or (not state.opening_escaped and state.turn <= 8 and vis.opening_diff < 1.5) or state.static_steps >= 6:
-                    act = self._opener_or_unstuck_action(state, obs, meta)
-                    self._prev_raw_jpeg = obs.image
-                    return act
+                    return self._dispatch(state, obs, vis, self._opener_or_unstuck_action(state, obs, meta), launch_coach=False)
             elif state.static_steps >= 8:
-                act = self._opener_or_unstuck_action(state, obs, meta)
-                self._prev_raw_jpeg = obs.image
-                return act
+                return self._dispatch(state, obs, vis, self._opener_or_unstuck_action(state, obs, meta), launch_coach=False)
 
             # 2. Active sequence running cleanly -> pre-fetch Actor and skip without interrupting
             prog_left = float(getattr(obs, "program_left_s", 0.0) or 0.0)
@@ -302,15 +335,19 @@ class Agent:
                     self._maybe_launch_actor(state, obs, vis.step_diff)
                 elif prog_left > 1.0:
                     self._maybe_launch_coach(state, obs, vis)
-                self._prev_raw_jpeg = obs.image
-                return Action("skip", {}, {**meta, "mode": "skip_running", "left": round(prog_left, 2)})
+                return self._dispatch(
+                    state,
+                    obs,
+                    vis,
+                    Action("skip", {}, {**meta, "mode": "skip_running", "left": round(prog_left, 2)}),
+                    launch_coach=False,
+                )
 
             # 3. Initial lightweight control probe if VLM is offline/warming up
             if state.turn <= 10 and state.probe_queue and not vlm_ready:
                 probe = self._probe_action(state, meta)
                 if probe is not None:
-                    self._prev_raw_jpeg = obs.image
-                    return probe
+                    return self._dispatch(state, obs, vis, probe, launch_coach=False)
 
             # 4. System 2 Actor decision (or Coach fallback action)
             rep_count, _ = self._vlm_repeat_streak(state)
@@ -330,18 +367,14 @@ class Agent:
                             time.sleep(0.01)
                 if dec is not None:
                     state.record_action(f"vlm:{dec.summary[:40]}")
-                    self._prev_raw_jpeg = obs.image
                     act = dec.action
                     act.meta = {**meta, "mode": "vlm_actor", "vlm_lat": round(dec.latency_s, 3), "dsl": dec.summary[:80]}
-                    self._maybe_launch_coach(state, obs, vis)
-                    return act
+                    return self._dispatch(state, obs, vis, act)
                 if self._pending_coach_act is not None:
                     act = self._pending_coach_act
                     self._pending_coach_act = None
                     state.record_action("coach_act")
-                    self._prev_raw_jpeg = obs.image
-                    self._maybe_launch_coach(state, obs, vis)
-                    return act
+                    return self._dispatch(state, obs, vis, act)
 
             # 5. Fast System 1 reflex fallback (also breaks fixed-point VLM repeat stalls)
             if stagnant_repeat:
@@ -351,20 +384,13 @@ class Agent:
                     if vis.step_diff < 1.5
                     else self._reflex_explore_action(state, obs, meta)
                 )
-                self._prev_raw_jpeg = obs.image
-                self._maybe_launch_coach(state, obs, vis)
-                return act
+                return self._dispatch(state, obs, vis, act)
 
             if state.probe_queue:
                 probe = self._probe_action(state, meta)
                 if probe is not None:
-                    self._prev_raw_jpeg = obs.image
-                    self._maybe_launch_coach(state, obs, vis)
-                    return probe
+                    return self._dispatch(state, obs, vis, probe)
 
-            act = self._reflex_explore_action(state, obs, meta)
-            self._prev_raw_jpeg = obs.image
-            self._maybe_launch_coach(state, obs, vis)
-            return act
+            return self._dispatch(state, obs, vis, self._reflex_explore_action(state, obs, meta))
         except Exception as exc:  # noqa: BLE001
             return fallback_action({"error": str(exc)[:120]})

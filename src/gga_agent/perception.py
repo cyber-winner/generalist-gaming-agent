@@ -134,7 +134,12 @@ def find_salient_targets(
     return selected
 
 
-def annotate_grid_999_jpeg(image_bytes: bytes, max_side: int = 896, quality: int = 88) -> bytes:
+def annotate_grid_999_jpeg(
+    image_bytes: bytes,
+    max_side: int = 896,
+    quality: int = 88,
+    cursor_xy_999: tuple[int, int] | None = None,
+) -> bytes:
     """Resize JPEG and draw a faint 0-999 coordinate grid (lines every 100 units) for VLM grounding."""
     with Image.open(io.BytesIO(image_bytes)) as img:
         w, h = img.size
@@ -151,6 +156,14 @@ def annotate_grid_999_jpeg(image_bytes: bytes, max_side: int = 896, quality: int
             draw.text((gx + 2, 1), str(val), fill=(255, 220, 80))
             draw.rectangle([(1, gy + 1), (24, gy + 12)], fill=(15, 15, 20))
             draw.text((2, gy + 1), str(val), fill=(255, 220, 80))
+        if cursor_xy_999 is not None:
+            cx = max(0, min(nw - 1, int(round(nw * max(0, min(999, cursor_xy_999[0])) / 999.0))))
+            cy = max(0, min(nh - 1, int(round(nh * max(0, min(999, cursor_xy_999[1])) / 999.0))))
+            r = 8
+            draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], outline=(0, 0, 0), width=3)
+            draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], outline=(0, 245, 255), width=2)
+            draw.line([(cx - r - 3, cy), (cx + r + 3, cy)], fill=(0, 245, 255), width=2)
+            draw.line([(cx, cy - r - 3), (cx, cy + r + 3)], fill=(0, 245, 255), width=2)
         buf = io.BytesIO()
         canvas.save(buf, format="JPEG", quality=quality)
         return buf.getvalue()

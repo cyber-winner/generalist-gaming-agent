@@ -189,6 +189,7 @@ class VLMManager:
         self._coach_busy = False
         self._latest_actor: ActorDecision | None = None
         self._latest_coach: CoachAdvice | None = None
+        self._min_valid_wall_t: float = 0.0
         self._server_up = False
         self._last_health_check = 0.0
         self._consecutive_errors = 0
@@ -267,13 +268,21 @@ class VLMManager:
                 self._server_up = False
             return None
 
+    def reset_epoch(self) -> None:
+        """Invalidate any buffered or in-flight decisions from before a game boundary or reload."""
+        with self._lock:
+            self._min_valid_wall_t = time.monotonic()
+            self._latest_actor = None
+            self._latest_coach = None
+
     def pop_actor_decision(self, game_index: int, max_age_s: float = 2.0) -> ActorDecision | None:
         with self._lock:
             dec = self._latest_actor
             if dec is None:
                 return None
             self._latest_actor = None
-        if dec.game_index != game_index or (time.monotonic() - dec.created_wall_t) > max_age_s:
+            min_t = self._min_valid_wall_t
+        if dec.game_index != game_index or dec.created_wall_t < min_t or (time.monotonic() - dec.created_wall_t) > max_age_s:
             return None
         return dec
 
@@ -316,9 +325,11 @@ class VLMManager:
         last_action_err: str | None,
         repeat_count: int = 0,
         last_dsl: str = "",
+        cursor_xy_999: tuple[int, int] | None = None,
     ) -> bool:
         if not self.check_ready():
             return False
+        req_start_t = time.monotonic()
         with self._lock:
             if self._actor_busy:
                 return False
@@ -327,7 +338,9 @@ class VLMManager:
         def _worker() -> None:
             t0 = time.monotonic()
             try:
-                grid_jpg = annotate_grid_999_jpeg(image_bytes, max_side=896, quality=86)
+                grid_jpg = annotate_grid_999_jpeg(
+                    image_bytes, max_side=896, quality=86, cursor_xy_999=cursor_xy_999
+                )
                 content: list[dict[str, Any]] = []
                 if prev_image_bytes is not None:
                     prev_jpg = annotate_grid_999_jpeg(prev_image_bytes, max_side=512, quality=72)
@@ -345,8 +358,9 @@ class VLMManager:
                     e.replace("probe:", "").replace("unstuck:", "").replace("vlm:", "")
                     for e in effect_log[-4:]
                 ]
+                ptr_str = f"last_ptr={cursor_xy_999[0]},{cursor_xy_999[1]} " if cursor_xy_999 is not None else ""
                 state_txt = (
-                    f"t={elapsed_s:.1f}s left={remaining_s:.1f}s viewport={width}x{height}\n"
+                    f"t={elapsed_s:.1f}s left={remaining_s:.1f}s viewport={width}x{height} {ptr_str}\n"
                     f"effective_keys={responsive_keys[:6]}\n"
                     f"coach={coach_summary or 'none'}\n"
                     f"diff_log={clean_diffs}\n"
@@ -382,7 +396,8 @@ class VLMManager:
                             latency_s=time.monotonic() - t0,
                         )
                         with self._lock:
-                            self._latest_actor = dec
+                            if req_start_t >= self._min_valid_wall_t:
+                                self._latest_actor = dec
                     else:
                         self.last_error = f"unparsed_dsl:{raw[:60]}"
             finally:
@@ -409,6 +424,7 @@ class VLMManager:
     ) -> bool:
         if not self.check_ready():
             return False
+        req_start_t = time.monotonic()
         with self._lock:
             if self._coach_busy:
                 return False
@@ -451,7 +467,8 @@ class VLMManager:
                         scene_hash=scene_hash,
                     )
                     with self._lock:
-                        self._latest_coach = adv
+                        if req_start_t >= self._min_valid_wall_t:
+                            self._latest_coach = adv
             finally:
                 with self._lock:
                     self._coach_busy = False

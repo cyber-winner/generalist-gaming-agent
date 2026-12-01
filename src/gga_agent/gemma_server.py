@@ -421,17 +421,22 @@ class GemmaFastBackend:
         wait_s = self._gate.acquire(req.mode)
         t0 = time.monotonic()
         try:
-            if req.images and req.vision_budget and self.budget_supported:
-                self._set_vision_budget(req.vision_budget)
-                try:
+            try:
+                if req.images and req.vision_budget and self.budget_supported:
+                    self._set_vision_budget(req.vision_budget)
+                    try:
+                        text, usage = self._run_generate(req)
+                    except Exception as exc:
+                        print(f"[gemma_server] Disabling dynamic vision budget ({exc!r})", flush=True)
+                        self.budget_supported = False
+                        self._set_vision_budget(self.budget_default)
+                        text, usage = self._run_generate(req)
+                else:
                     text, usage = self._run_generate(req)
-                except Exception as exc:
-                    print(f"[gemma_server] Disabling dynamic vision budget ({exc!r})", flush=True)
-                    self.budget_supported = False
-                    self._set_vision_budget(self.budget_default)
-                    text, usage = self._run_generate(req)
-            else:
-                text, usage = self._run_generate(req)
+            except RuntimeError:
+                with contextlib.suppress(Exception):
+                    self._torch.cuda.empty_cache()
+                raise
         finally:
             self._gate.release()
         gen_s = time.monotonic() - t0
