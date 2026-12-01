@@ -323,6 +323,10 @@ class GemmaFastBackend:
             prompt = _render_chat_prompt(
                 self.processor, req.messages, enable_thinking=req.enable_thinking
             )
+            # Prefill structured header in plan mode so 12B cannot drift into numbered CoT.
+            prefill = "SCREEN: " if (req.mode == "plan" and "SCREEN:" in prompt and not req.enable_thinking) else ""
+            if prefill:
+                prompt += prefill
             proc_kwargs: dict[str, Any] = {"text": [prompt], "return_tensors": "pt"}
             if req.images:
                 proc_kwargs["images"] = [req.images]
@@ -352,7 +356,7 @@ class GemmaFastBackend:
 
             comp_len = int(out_ids.shape[1]) - prompt_len
             decoded = self.processor.decode(out_ids[0, prompt_len:], skip_special_tokens=True)
-            text = postprocess_completion(decoded, req.stop)
+            text = postprocess_completion(prefill + decoded, req.stop)
             usage = {
                 "prompt_tokens": prompt_len,
                 "completion_tokens": max(0, comp_len),

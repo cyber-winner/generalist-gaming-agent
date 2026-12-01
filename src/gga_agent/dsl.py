@@ -114,7 +114,7 @@ def compile_dsl(
 
         elif cmd == "move" and len(args) >= 2 and _is_num(args[0]) and _is_num(args[1]):
             px, py = _grid_to_px(float(args[0]), float(args[1]), width, height)
-            ms = int(float(args[2])) if len(args) >= 3 and _is_num(args[2]) else 200
+            ms = int(float(args[2])) if len(args) >= 3 and _is_num(args[2]) else 450
             ms = max(50, min(MAX_HOLD_MS, ms))
             steps.append({"x": px, "y": py, "duration_ms": ms})
             end_release_needed = False
@@ -188,6 +188,10 @@ def compile_dsl(
         elif cmd == "wait":
             ms = int(float(args[0])) if args and _is_num(args[0]) else 400
             steps.append({"keys": [], "buttons": [], "duration_ms": max(50, min(MAX_HOLD_MS, ms))})
+            end_release_needed = False
+
+        elif cmd == "release":
+            steps.append({"keys": [], "buttons": [], "duration_frames": 1})
             end_release_needed = False
 
         elif cmd == "type" and args:

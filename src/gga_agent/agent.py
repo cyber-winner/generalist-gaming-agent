@@ -22,6 +22,7 @@ class Agent:
         self.vlm = VLMManager()
         self.actor_wait_s = float(os.environ.get("GGA_ACTOR_WAIT_S", "0.10"))
         self.coach_interval_s = float(os.environ.get("GGA_COACH_INTERVAL_S", "15.0"))
+        self.coach_min_gap_s = float(os.environ.get("GGA_COACH_MIN_GAP_S", "7.0"))
         self._prev_raw_jpeg: bytes | None = None
         self._last_opener_tried: str | None = None
         self._opener_idx: int = 0
@@ -166,13 +167,31 @@ class Agent:
             if compiled is not None:
                 self._pending_coach_act = compiled
 
+    @staticmethod
+    def _vlm_repeat_streak(state: GameState) -> tuple[int, str]:
+        if not state.action_history:
+            return 0, ""
+        last = state.action_history[-1]
+        if not last.startswith("vlm:"):
+            return 0, ""
+        count = 0
+        for item in reversed(state.action_history):
+            if item == last:
+                count += 1
+            else:
+                break
+        return count, last[4:]
+
     def _maybe_launch_coach(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
         if not self.vlm.configured or self.vlm.coach_busy or self.vlm.actor_busy:
             return
         # Let Actor run uncontested on the opening turns before starting slow Coach calls.
         if state.turn < 6 and obs.elapsed_s < 3.0:
             return
-        due = (obs.elapsed_s - self._last_coach_req_s) >= self.coach_interval_s
+        since_last = obs.elapsed_s - self._last_coach_req_s
+        if since_last < self.coach_min_gap_s:
+            return
+        due = since_last >= self.coach_interval_s
         if not due and not vis.is_scene_change and state.turn != 6 and state.noop_streak < 6:
             return
         imgs = [jpg for _, jpg in (obs.history[-2:] if obs.history else [])] + [obs.image]
@@ -199,6 +218,7 @@ class Agent:
         last_err = None
         if obs.last_action and obs.last_action.get("ok") is False:
             last_err = str(obs.last_action.get("error", "refused"))
+        rep_count, last_dsl = self._vlm_repeat_streak(state)
         return self.vlm.trigger_actor(
             game_index=state.game_index,
             elapsed_s=obs.elapsed_s,
@@ -214,6 +234,8 @@ class Agent:
             effect_log=state.effect_log,
             noop_streak=state.noop_streak,
             last_action_err=last_err,
+            repeat_count=rep_count,
+            last_dsl=last_dsl,
         )
 
     def step(self, obs: Observation, tools: list[ToolSpec]) -> Action:
@@ -259,7 +281,6 @@ class Agent:
                     meta["vlm_err"] = self.vlm.last_error[:48]
 
             self._consume_coach(state, obs, meta)
-            self._maybe_launch_coach(state, obs, vis)
 
             # 1. Opening screen or prolonged freeze
             vlm_ready = self.vlm.check_ready()
@@ -279,6 +300,8 @@ class Agent:
             if prog_left > 0.25 and not vis.is_scene_change:
                 if prog_left <= 1.0 and vlm_ready and not self.vlm.actor_busy:
                     self._maybe_launch_actor(state, obs, vis.step_diff)
+                elif prog_left > 1.0:
+                    self._maybe_launch_coach(state, obs, vis)
                 self._prev_raw_jpeg = obs.image
                 return Action("skip", {}, {**meta, "mode": "skip_running", "left": round(prog_left, 2)})
 
@@ -290,7 +313,8 @@ class Agent:
                     return probe
 
             # 4. System 2 Actor decision (or Coach fallback action)
-            if vlm_ready:
+            rep_count, _ = self._vlm_repeat_streak(state)
+            if vlm_ready and not (rep_count >= 5 and state.noop_streak >= 4):
                 dec = self.vlm.pop_actor_decision(state.game_index)
                 if dec is None:
                     if not self.vlm.actor_busy:
@@ -308,23 +332,38 @@ class Agent:
                     self._prev_raw_jpeg = obs.image
                     act = dec.action
                     act.meta = {**meta, "mode": "vlm_actor", "vlm_lat": round(dec.latency_s, 3), "dsl": dec.summary[:80]}
+                    self._maybe_launch_coach(state, obs, vis)
                     return act
                 if self._pending_coach_act is not None:
                     act = self._pending_coach_act
                     self._pending_coach_act = None
                     state.record_action("coach_act")
                     self._prev_raw_jpeg = obs.image
+                    self._maybe_launch_coach(state, obs, vis)
                     return act
 
-            # 5. Fast System 1 reflex fallback
+            # 5. Fast System 1 reflex fallback (also breaks fixed-point VLM repeat stalls)
+            if rep_count >= 5 and state.noop_streak >= 4:
+                state.noop_streak = 0
+                act = (
+                    self._opener_or_unstuck_action(state, obs, meta)
+                    if vis.step_diff < 1.5
+                    else self._reflex_explore_action(state, obs, meta)
+                )
+                self._prev_raw_jpeg = obs.image
+                self._maybe_launch_coach(state, obs, vis)
+                return act
+
             if state.probe_queue:
                 probe = self._probe_action(state, meta)
                 if probe is not None:
                     self._prev_raw_jpeg = obs.image
+                    self._maybe_launch_coach(state, obs, vis)
                     return probe
 
             act = self._reflex_explore_action(state, obs, meta)
             self._prev_raw_jpeg = obs.image
+            self._maybe_launch_coach(state, obs, vis)
             return act
         except Exception as exc:  # noqa: BLE001
             return fallback_action({"error": str(exc)[:120]})

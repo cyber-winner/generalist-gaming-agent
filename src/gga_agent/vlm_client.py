@@ -22,17 +22,19 @@ _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.S)
 
 _DSL_GRAMMAR = (
     "Commands (coordinates are 0-999 across the magenta grid: 0=left/top, 999=right/bottom):\n"
-    "  click X Y                left click\n"
+    "  click X Y                instant left click (for buttons/menus/tiles)\n"
     "  rclick X Y               right click\n"
     "  clicks X Y N             N rapid left clicks (up to 30)\n"
-    "  move X Y [MS]            hover/aim pointer without clicking\n"
+    "  move X Y [MS]            steer/hover pointer without clicking (default 450ms)\n"
     "  drag X1 Y1 X2 Y2         press at X1 Y1, drag to X2 Y2, release\n"
-    "  tap KEY [N]              press KEY N times (best for grid/puzzle/turn games)\n"
-    "  hold KEYS [MS]           hold keys (join with + e.g. hold ArrowRight+Space 500)\n"
-    "  hold KEYS+Mouse X Y [MS] aim pointer at X Y with left mouse held\n"
+    "  tap KEY [N]              press KEY N times (1-15) or MS if >=80\n"
+    "  hold KEYS [MS]           hold keys (combine move+throttle, e.g. hold s+d 600)\n"
+    "  hold Mouse X Y [MS]      hold left mouse button at X Y for MS (auto-releases; use for dive/bridge/charge/fire)\n"
+    "  hold KEY+Mouse X Y [MS]  hold KEY and left mouse together at X Y (e.g. hold d+Mouse 700 400 500)\n"
     "  wait MS                  idle MS\n"
     "  type TEXT                type letters\n"
     "Chain with ';', e.g. `hold d 400; hold d+Space 300; hold d` or `click 500 620`.\n"
+    "Do NOT output 'release' (all holds auto-release).\n"
     "Keys: printable ('w','a','s','d','r','z') or ArrowLeft ArrowRight ArrowUp ArrowDown Space Enter Escape Shift."
 )
 
@@ -42,9 +44,8 @@ ACTOR_SYSTEM_PROMPT = (
     "Rules:\n"
     "- Escape title/menu/game-over screens immediately (click Play/Start/Retry/OK or press Space/Enter/r).\n"
     "- Never combine opposing directions simultaneously (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight) and never move Left then Right in one line.\n"
-    "- Commit to 1-2 purposeful commands (600-1200ms hold or 1-2 clicks). Keep reply short (<25 tokens).\n"
-    "- If recent actions had diff<1.0, change strategy or target.\n"
-    "Reply with ONE line of commands and nothing else."
+    "- Use `click X Y` ONLY for buttons/menus/tiles. For hold/dive/bridge/charge games use `hold Mouse X Y MS`; for pointer-follow steering use `move X Y MS`.\n"
+    "- Commit to 1-2 purposeful commands (500-1200ms). Output ONLY raw DSL commands on ONE line (<25 tokens, NO explanation/numbering)."
 )
 
 COACH_SYSTEM_PROMPT = (
@@ -314,6 +315,8 @@ class VLMManager:
         effect_log: list[str],
         noop_streak: int,
         last_action_err: str | None,
+        repeat_count: int = 0,
+        last_dsl: str = "",
     ) -> bool:
         if not self.check_ready():
             return False
@@ -332,14 +335,25 @@ class VLMManager:
                     content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(prev_jpg)}})
                 content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(grid_jpg)}})
 
-                warn = "WARNING: recent actions caused zero change; pick a DIFFERENT target or key!\n" if noop_streak >= 3 else ""
+                warns: list[str] = []
+                if noop_streak >= 3:
+                    warns.append("WARNING: recent inputs produced zero screen change; switch target/key.")
+                if repeat_count >= 3 and last_dsl:
+                    warns.append(f"WARNING: repeated `{last_dsl}` {repeat_count}x; pick a DIFFERENT command/coords.")
+                warn = ("\n".join(warns) + "\n") if warns else ""
+                # Strip probe prefixes so Actor never echoes telemetry strings as DSL commands.
+                clean_diffs = [
+                    e.replace("probe:", "").replace("unstuck:", "").replace("vlm:", "")
+                    for e in effect_log[-4:]
+                ]
                 state_txt = (
                     f"t={elapsed_s:.1f}s left={remaining_s:.1f}s viewport={width}x{height}\n"
                     f"effective_keys={responsive_keys[:6]}\n"
                     f"coach={coach_summary or 'none'}\n"
-                    f"recent_effects={effect_log[-6:]}\n"
+                    f"diff_log={clean_diffs}\n"
                     f"{warn}"
-                    f"last_err={last_action_err or 'none'}"
+                    f"last_err={last_action_err or 'none'}\n"
+                    "Next DSL command:"
                 )
                 content.append({"type": "text", "text": state_txt})
 
