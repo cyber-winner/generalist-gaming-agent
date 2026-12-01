@@ -21,7 +21,7 @@ class Agent:
         self.lifecycle = LifecycleTracker()
         self.vlm = VLMManager()
         self.actor_wait_s = float(os.environ.get("GGA_ACTOR_WAIT_S", "0.10"))
-        self.coach_interval_s = float(os.environ.get("GGA_COACH_INTERVAL_S", "12.0"))
+        self.coach_interval_s = float(os.environ.get("GGA_COACH_INTERVAL_S", "15.0"))
         self._prev_raw_jpeg: bytes | None = None
         self._last_opener_tried: str | None = None
         self._opener_idx: int = 0
@@ -167,10 +167,13 @@ class Agent:
                 self._pending_coach_act = compiled
 
     def _maybe_launch_coach(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
-        if not self.vlm.configured or self.vlm.coach_busy:
+        if not self.vlm.configured or self.vlm.coach_busy or self.vlm.actor_busy:
+            return
+        # Let Actor run uncontested on the opening turns before starting slow Coach calls.
+        if state.turn < 6 and obs.elapsed_s < 3.0:
             return
         due = (obs.elapsed_s - self._last_coach_req_s) >= self.coach_interval_s
-        if not due and not vis.is_scene_change and state.turn != 4 and state.noop_streak < 6:
+        if not due and not vis.is_scene_change and state.turn != 6 and state.noop_streak < 6:
             return
         imgs = [jpg for _, jpg in (obs.history[-2:] if obs.history else [])] + [obs.image]
         probe_summary = ", ".join(

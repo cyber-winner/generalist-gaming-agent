@@ -10,6 +10,16 @@ from .protocol_utils import build_sequence, clamp_xy, sanitize_keys
 
 _LMB_TOKENS = {"mouse", "lmb", "leftmouse", "mouseleft", "mouse1", "leftbutton", "lclick"}
 _RMB_TOKENS = {"rmb", "rightmouse", "mouseright", "mouse2", "rightbutton", "rclick"}
+_OPPOSING_KEYS = {
+    "w": "s",
+    "s": "w",
+    "a": "d",
+    "d": "a",
+    "ArrowUp": "ArrowDown",
+    "ArrowDown": "ArrowUp",
+    "ArrowLeft": "ArrowRight",
+    "ArrowRight": "ArrowLeft",
+}
 _NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 
 
@@ -41,7 +51,14 @@ def _parse_keys_and_buttons(spec: str) -> tuple[list[str], list[str]]:
                 buttons.append("right")
         else:
             keys.extend(sanitize_keys([p]))
-    return sanitize_keys(keys), buttons
+    cleaned = sanitize_keys(keys)
+    filtered: list[str] = []
+    for k in cleaned:
+        opp = _OPPOSING_KEYS.get(k)
+        if opp and opp in filtered:
+            continue
+        filtered.append(k)
+    return filtered, buttons
 
 
 def compile_dsl(
@@ -119,11 +136,16 @@ def compile_dsl(
             keys, _ = _parse_keys_and_buttons(args[0])
             if not keys:
                 continue
-            count = int(float(args[1])) if len(args) >= 2 and _is_num(args[1]) else 1
-            count = max(1, min(15, count))
-            for _ in range(count):
-                steps.append({"keys": keys, "duration_frames": 2})
-                steps.append({"keys": [], "buttons": [], "duration_frames": 2})
+            arg_val = int(float(args[1])) if len(args) >= 2 and _is_num(args[1]) else 1
+            if arg_val >= 80:
+                # Model passed duration in ms to `tap KEY 500`; treat as timed hold.
+                steps.append({"keys": keys, "duration_ms": min(MAX_HOLD_MS, arg_val)})
+                steps.append({"keys": [], "buttons": [], "duration_frames": 1})
+            else:
+                count = max(1, min(15, arg_val))
+                for _ in range(count):
+                    steps.append({"keys": keys, "duration_frames": 2})
+                    steps.append({"keys": [], "buttons": [], "duration_frames": 2})
             end_release_needed = False
 
         elif cmd == "hold" and len(args) >= 1:

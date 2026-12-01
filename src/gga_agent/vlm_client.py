@@ -41,7 +41,8 @@ ACTOR_SYSTEM_PROMPT = (
     f"{_DSL_GRAMMAR}\n"
     "Rules:\n"
     "- Escape title/menu/game-over screens immediately (click Play/Start/Retry/OK or press Space/Enter/r).\n"
-    "- Prefer 500-1400ms purposeful combos so the game stays active while you think.\n"
+    "- Never combine opposing directions simultaneously (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight) and never move Left then Right in one line.\n"
+    "- Commit to 1-2 purposeful commands (600-1200ms hold or 1-2 clicks). Keep reply short (<25 tokens).\n"
     "- If recent actions had diff<1.0, change strategy or target.\n"
     "Reply with ONE line of commands and nothing else."
 )
@@ -50,12 +51,12 @@ COACH_SYSTEM_PROMPT = (
     "You are the strategic coach for a real-time browser game agent. "
     "Analyze the brief, recent frames (oldest first, last is NOW), and the input/diff log.\n"
     f"{_DSL_GRAMMAR}\n"
-    "Reply in exactly 5 short lines:\n"
-    "SCREEN: <menu|playing|game_over|paused and what is visible>\n"
-    "SCORE: <score/level/money seen on screen, or ?>\n"
-    "LEARNED: <which inputs moved/scored vs failed/stalled>\n"
-    "PLAN: <concrete 15s tactic + exact 0-999 button/target coords>\n"
-    "ACT: <one DSL command line to execute now>"
+    "Reply in 5 ultra-short lines (<10 words per line):\n"
+    "SCREEN: <menu|playing|game_over|paused + key element>\n"
+    "SCORE: <score/level/money seen, or ?>\n"
+    "LEARNED: <inputs that moved/scored vs failed>\n"
+    "PLAN: <concise tactic + 0-999 target coords>\n"
+    "ACT: <one short DSL command line now>"
 )
 
 
@@ -177,8 +178,8 @@ class VLMManager:
         self.model = os.environ.get("GGA_VLM_MODEL", "flashnext").strip()
         self.coach_model = os.environ.get("GGA_COACH_MODEL", self.model).strip()
         self.api_key = os.environ.get("GGA_VLM_API_KEY", "EMPTY").strip()
-        self.actor_max_tokens = int(os.environ.get("GGA_ACTOR_MAX_TOKENS", "48"))
-        self.coach_max_tokens = int(os.environ.get("GGA_COACH_MAX_TOKENS", "220"))
+        self.actor_max_tokens = int(os.environ.get("GGA_ACTOR_MAX_TOKENS", "28"))
+        self.coach_max_tokens = int(os.environ.get("GGA_COACH_MAX_TOKENS", "130"))
         self.actor_timeout_s = float(os.environ.get("GGA_ACTOR_TIMEOUT_S", "4.0"))
         self.coach_timeout_s = float(os.environ.get("GGA_COACH_TIMEOUT_S", "12.0"))
         self.disable_thinking = os.environ.get("GGA_DISABLE_THINKING", "1").strip() in {"1", "true", "yes"}
