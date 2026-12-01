@@ -133,6 +133,8 @@ def compile_dsl(
             end_release_needed = False
 
         elif cmd == "tap" and len(args) >= 1:
+            if args[0].lower() in ("key", "keys") and len(args) >= 2:
+                args = args[1:]
             keys, _ = _parse_keys_and_buttons(args[0])
             if not keys:
                 continue
@@ -149,6 +151,8 @@ def compile_dsl(
             end_release_needed = False
 
         elif cmd == "hold" and len(args) >= 1:
+            if args[0].lower() in ("key", "keys") and len(args) >= 2:
+                args = args[1:]
             keys, buttons = _parse_keys_and_buttons(args[0])
             if not keys and not buttons:
                 continue

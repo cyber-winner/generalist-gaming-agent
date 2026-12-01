@@ -314,7 +314,8 @@ class Agent:
 
             # 4. System 2 Actor decision (or Coach fallback action)
             rep_count, _ = self._vlm_repeat_streak(state)
-            if vlm_ready and not (rep_count >= 5 and state.noop_streak >= 4):
+            stagnant_repeat = rep_count >= 6 and (state.noop_streak >= 4 or vis.step_diff < 2.5)
+            if vlm_ready and not stagnant_repeat:
                 dec = self.vlm.pop_actor_decision(state.game_index)
                 if dec is None:
                     if not self.vlm.actor_busy:
@@ -343,7 +344,7 @@ class Agent:
                     return act
 
             # 5. Fast System 1 reflex fallback (also breaks fixed-point VLM repeat stalls)
-            if rep_count >= 5 and state.noop_streak >= 4:
+            if stagnant_repeat:
                 state.noop_streak = 0
                 act = (
                     self._opener_or_unstuck_action(state, obs, meta)

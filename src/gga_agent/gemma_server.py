@@ -23,6 +23,23 @@ from PIL import Image
 
 _DATA_URL_RE = re.compile(r"^data:image/[^;]+;base64,(.+)$", re.S | re.I)
 _THOUGHT_RE = re.compile(r"(?s)(?:<think>.*?</think>|<\|channel>thought\b.*?<channel\|>)")
+_DSL_VERBS = ("click", "clicks", "rclick", "move", "drag", "tap", "hold", "wait", "type", "skip")
+
+
+def compute_dsl_start_token_ids(vocab: dict[str, int]) -> list[int]:
+    """Return token IDs whose stripped text is a valid alphabetic prefix of a DSL verb."""
+    allowed: list[int] = []
+    for tok_str, tid in vocab.items():
+        if not tok_str or "\n" in tok_str or "\r" in tok_str:
+            continue
+        if tok_str.startswith("<") and tok_str.endswith(">"):
+            continue
+        clean = tok_str.lstrip("\u2581\u0120 \t").lower()
+        if not clean or not clean.isascii() or not clean.isalpha():
+            continue
+        if any(verb.startswith(clean) for verb in _DSL_VERBS):
+            allowed.append(int(tid))
+    return sorted(set(allowed))
 
 
 @dataclass
@@ -214,9 +231,26 @@ class GemmaFastBackend:
             AutoConfig,
             AutoModelForImageTextToText,
             AutoProcessor,
+            LogitsProcessor,
+            LogitsProcessorList,
             StoppingCriteria,
             StoppingCriteriaList,
         )
+
+        class _DslStartLogitsProcessor(LogitsProcessor):
+            def __init__(self, prompt_len: int, allowed_mask: torch.Tensor) -> None:
+                self.prompt_len = prompt_len
+                self.allowed_mask = allowed_mask
+
+            def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+                if input_ids.shape[1] != self.prompt_len:
+                    return scores
+                n = min(scores.shape[-1], self.allowed_mask.shape[-1])
+                out = scores.clone()
+                out[:, :n] = out[:, :n].masked_fill(~self.allowed_mask[:n], float("-inf"))
+                if scores.shape[-1] > n:
+                    out[:, n:] = float("-inf")
+                return out
 
         class _LineOrPlanStoppingCriteria(StoppingCriteria):
             def __init__(self, tokenizer: Any, prompt_len: int, mode: str) -> None:
@@ -238,6 +272,8 @@ class GemmaFastBackend:
         self._torch = torch
         self._StoppingCriteriaList = StoppingCriteriaList
         self._StoppingCriteriaCls = _LineOrPlanStoppingCriteria
+        self._LogitsProcessorList = LogitsProcessorList
+        self._DslStartLogitsCls = _DslStartLogitsProcessor
         self._gate = _PriorityGate()
         self._prompt_lookup_supported = True
 
@@ -285,9 +321,22 @@ class GemmaFastBackend:
         self.budget_supported = ip is not None and hasattr(ip, "max_soft_tokens")
         self.budget_default = int(getattr(ip, "max_soft_tokens", 280) or 280)
         self.budget_active: int | None = None
+
+        self._dsl_start_mask: Any = None
+        tok = getattr(self.processor, "tokenizer", None)
+        if tok is not None and hasattr(tok, "get_vocab"):
+            vocab = tok.get_vocab()
+            allowed_ids = compute_dsl_start_token_ids(vocab)
+            if allowed_ids:
+                vocab_n = max(int(getattr(self.model.config, "vocab_size", len(vocab)) or len(vocab)), max(allowed_ids) + 1)
+                mask = torch.zeros(vocab_n, dtype=torch.bool, device=self.model.device)
+                mask[allowed_ids] = True
+                self._dsl_start_mask = mask
+
         print(
             f"[gemma_server] Loaded {wdir.name} in {time.time() - t0:.1f}s "
-            f"(budget_control={self.budget_supported}, default={self.budget_default})",
+            f"(budget_control={self.budget_supported}, default={self.budget_default}, "
+            f"dsl_start_toks={int(self._dsl_start_mask.sum().item()) if self._dsl_start_mask is not None else 0})",
             flush=True,
         )
 
@@ -323,8 +372,8 @@ class GemmaFastBackend:
             prompt = _render_chat_prompt(
                 self.processor, req.messages, enable_thinking=req.enable_thinking
             )
-            # Prefill structured header in plan mode so 12B cannot drift into numbered CoT.
-            prefill = "SCREEN: " if (req.mode == "plan" and "SCREEN:" in prompt and not req.enable_thinking) else ""
+            # Prefill structured header without trailing space in plan mode so 12B cannot drift into CoT.
+            prefill = "SCREEN:" if (req.mode == "plan" and "SCREEN:" in prompt and not req.enable_thinking) else ""
             if prefill:
                 prompt += prefill
             proc_kwargs: dict[str, Any] = {"text": [prompt], "return_tensors": "pt"}
@@ -342,6 +391,10 @@ class GemmaFastBackend:
                 "use_cache": True,
                 "stopping_criteria": stopper,
             }
+            if req.mode == "line" and self._dsl_start_mask is not None and "click X Y" in prompt:
+                gen_kwargs["logits_processor"] = self._LogitsProcessorList(
+                    [self._DslStartLogitsCls(prompt_len, self._dsl_start_mask)]
+                )
             if req.mode == "line" and self._prompt_lookup_supported:
                 gen_kwargs["prompt_lookup_num_tokens"] = 8
 

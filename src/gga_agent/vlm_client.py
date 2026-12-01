@@ -22,30 +22,29 @@ _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.S)
 
 _DSL_GRAMMAR = (
     "Commands (coordinates are 0-999 across the magenta grid: 0=left/top, 999=right/bottom):\n"
-    "  click X Y                instant left click (for buttons/menus/tiles)\n"
+    "  click X Y                instant left click (for buttons/menus/tiles/targets)\n"
     "  rclick X Y               right click\n"
     "  clicks X Y N             N rapid left clicks (up to 30)\n"
-    "  move X Y [MS]            steer/hover pointer without clicking (default 450ms)\n"
+    "  move X Y [MS]            steer/aim pointer without holding button (default 450ms)\n"
     "  drag X1 Y1 X2 Y2         press at X1 Y1, drag to X2 Y2, release\n"
-    "  tap KEY [N]              press KEY N times (1-15) or MS if >=80\n"
-    "  hold KEYS [MS]           hold keys (combine move+throttle, e.g. hold s+d 600)\n"
-    "  hold Mouse X Y [MS]      hold left mouse button at X Y for MS (auto-releases; use for dive/bridge/charge/fire)\n"
-    "  hold KEY+Mouse X Y [MS]  hold KEY and left mouse together at X Y (e.g. hold d+Mouse 700 400 500)\n"
+    "  tap Space [N]            quick key press N times (e.g. `tap Space 1`, `tap ArrowUp 3`, or hold MS if >=80)\n"
+    "  hold d [MS]              hold key(s) joined with '+' (e.g. `hold s+d 600`, `hold ArrowRight+Space 500`)\n"
+    "  hold Mouse X Y [MS]      press and hold left mouse button at X Y for MS (auto-releases)\n"
+    "  hold d+Mouse X Y [MS]    hold key and left mouse button together at X Y\n"
     "  wait MS                  idle MS\n"
     "  type TEXT                type letters\n"
-    "Chain with ';', e.g. `hold d 400; hold d+Space 300; hold d` or `click 500 620`.\n"
-    "Do NOT output 'release' (all holds auto-release).\n"
-    "Keys: printable ('w','a','s','d','r','z') or ArrowLeft ArrowRight ArrowUp ArrowDown Space Enter Escape Shift."
+    "Chain with ';', e.g. `hold d 400; hold d+Space 300` or `click 500 620`.\n"
+    "Never output the literal words 'KEY', 'KEYS', or 'release'."
 )
 
 ACTOR_SYSTEM_PROMPT = (
     "You are a real-time browser game agent. The game never pauses (20 FPS, 200ms ticks).\n"
     f"{_DSL_GRAMMAR}\n"
     "Rules:\n"
-    "- Escape title/menu/game-over screens immediately (click Play/Start/Retry/OK or press Space/Enter/r).\n"
+    "- Escape title/menu/game-over screens immediately (click Play/Start/Retry/OK or tap Space/Enter/r).\n"
     "- Never combine opposing directions simultaneously (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight) and never move Left then Right in one line.\n"
-    "- Use `click X Y` ONLY for buttons/menus/tiles. For hold/dive/bridge/charge games use `hold Mouse X Y MS`; for pointer-follow steering use `move X Y MS`.\n"
-    "- Commit to 1-2 purposeful commands (500-1200ms). Output ONLY raw DSL commands on ONE line (<25 tokens, NO explanation/numbering)."
+    "- Match input style to controls: `click X Y` or `move X Y 500` for click/aim/pulse games; `hold Mouse X Y 500` ONLY when controls require holding mouse/touch (dive/bridge/charge).\n"
+    "- Commit to 1-2 purposeful commands (500-1200ms). Reply on ONE line starting directly with a command (<25 tokens, NO prose)."
 )
 
 COACH_SYSTEM_PROMPT = (
