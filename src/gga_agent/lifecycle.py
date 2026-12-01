@@ -1,0 +1,179 @@
+"""Game lifecycle tracking, boundary resets, reload handling, and cross-game meta-memory."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from .protocol_utils import (
+    controls_mention_drag,
+    controls_mention_mouse,
+    controls_require_click_start,
+    extract_candidate_keys,
+)
+
+
+@dataclass
+class ProbeRecord:
+    """Tracks visual responsiveness observed after testing an input."""
+
+    action_label: str
+    attempts: int = 0
+    total_diff: float = 0.0
+    max_diff: float = 0.0
+    refused: int = 0
+
+    @property
+    def mean_diff(self) -> float:
+        return self.total_diff / max(1, self.attempts)
+
+
+@dataclass
+class GameState:
+    """Per-game working memory; cleanly reset at every game boundary."""
+
+    game_index: int
+    description: str
+    controls: str
+    width: int
+    height: int
+    candidate_keys: list[str]
+    uses_mouse: bool
+    require_click_start: bool = False
+    uses_drag: bool = False
+    click_start_attempts: int = 0
+    turn: int = 0
+    restarts: int = 0
+    static_steps: int = 0
+    opening_escaped: bool = False
+    opening_frame_vec: Any = None
+    last_frame_vec: Any = None
+    probe_queue: list[str] = field(default_factory=list)
+    probe_stats: dict[str, ProbeRecord] = field(default_factory=dict)
+    pending_probe: str | None = None
+    tried_clicks: list[tuple[int, int]] = field(default_factory=list)
+    coach_notes: str = ""
+    coach_goal: str = ""
+    coach_genre: str = ""
+    coach_updated_elapsed_s: float = -1.0
+    coach_scene_hash: str = ""
+    last_actor_summary: str = ""
+    action_history: list[str] = field(default_factory=list)
+    effect_log: list[str] = field(default_factory=list)
+    last_sent_label: str = ""
+    noop_streak: int = 0
+    scene_changes: int = 0
+
+    def record_action(self, label: str) -> None:
+        self.last_sent_label = label
+        self.action_history.append(label)
+        if len(self.action_history) > 24:
+            del self.action_history[:-24]
+
+    def record_effect(self, elapsed_s: float, step_diff: float, refused: bool) -> None:
+        if not self.last_sent_label:
+            return
+        if refused:
+            entry = f"{elapsed_s:.1f}s {self.last_sent_label} -> REFUSED"
+            self.noop_streak += 1
+        else:
+            entry = f"{elapsed_s:.1f}s {self.last_sent_label} -> diff={step_diff:.1f}"
+            if step_diff < 0.8:
+                self.noop_streak += 1
+            else:
+                self.noop_streak = 0
+        self.effect_log.append(entry)
+        if len(self.effect_log) > 14:
+            del self.effect_log[:-14]
+
+    def responsive_keys(self, min_diff: float = 1.2) -> list[str]:
+        """Keys ranked by measured screen change."""
+        ranked = [
+            (rec.mean_diff, k)
+            for k, rec in self.probe_stats.items()
+            if rec.refused == 0 and rec.max_diff >= min_diff
+        ]
+        ranked.sort(reverse=True)
+        return [k for _, k in ranked]
+
+
+@dataclass
+class MetaMemory:
+    """Safe cross-game meta-knowledge accumulated over the 32-game session.
+
+    Stores only genre-agnostic interaction statistics (never game-specific rules
+    or coordinates from previous games).
+    """
+
+    games_played: int = 0
+    opener_success_counts: dict[str, int] = field(
+        default_factory=lambda: {"Space": 0, "Enter": 0, "click_center": 0, "click_salient": 0}
+    )
+
+    def preferred_opener_order(self) -> list[str]:
+        """Rank universal opening inputs by how often they unlocked prior games."""
+        base = ["Space", "Enter", "click_center", "click_salient"]
+        return sorted(base, key=lambda k: self.opener_success_counts.get(k, 0), reverse=True)
+
+    def note_opener_success(self, opener: str) -> None:
+        if opener in self.opener_success_counts:
+            self.opener_success_counts[opener] += 1
+
+
+class LifecycleTracker:
+    """Detects game transitions and intra-game browser reloads/relaunches."""
+
+    def __init__(self) -> None:
+        self.last_elapsed: float = float("inf")
+        self.game_count: int = 0
+        self.meta = MetaMemory()
+        self.state: GameState | None = None
+
+    def update(self, obs: Any) -> tuple[GameState, bool, bool]:
+        """Update lifecycle state for current observation.
+
+        Returns:
+            (state, is_new_game, is_reload)
+        """
+        last_action = getattr(obs, "last_action", None) or {}
+        is_new_game = (
+            self.state is None
+            or obs.elapsed_s < self.last_elapsed
+            or (obs.elapsed_s == self.last_elapsed and not last_action)
+        )
+        is_reload = False
+
+        if is_new_game:
+            self.game_count += 1
+            self.meta.games_played = self.game_count
+            info = obs.info or {}
+            desc = str(info.get("description", ""))
+            ctrl = str(info.get("controls", ""))
+            w = int(info.get("width", 800))
+            h = int(info.get("height", 600))
+            keys = extract_candidate_keys(ctrl, desc)
+            self.state = GameState(
+                game_index=self.game_count,
+                description=desc,
+                controls=ctrl,
+                width=w,
+                height=h,
+                candidate_keys=keys,
+                uses_mouse=controls_mention_mouse(ctrl, desc),
+                require_click_start=controls_require_click_start(ctrl, desc),
+                uses_drag=controls_mention_drag(ctrl, desc),
+                probe_queue=list(keys[:8]),
+            )
+        else:
+            assert self.state is not None
+            dropped = last_action.get("dropped") or []
+            if any(d.get("code") in ("reload", "relaunch") for d in dropped):
+                is_reload = True
+                if self.state.restarts < 4:
+                    self.state.restarts += 1
+                    self.state.opening_escaped = False
+                    self.state.static_steps = 0
+
+        self.last_elapsed = float(obs.elapsed_s)
+        assert self.state is not None
+        self.state.turn += 1
+        return self.state, is_new_game, is_reload

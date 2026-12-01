@@ -1,0 +1,21 @@
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# Downloaded competition & holdout game assets
+competition/
+holdout/
+
+# Run logs, recordings, and temporary outputs
+runs/
+logs/
+scratch/
+.tmp/
+*.webm
+*.log
+*.parquet

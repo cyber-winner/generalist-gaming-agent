@@ -1,0 +1,28 @@
+{
+  "id": "cyberwinner/gga-agent-runner",
+  "title": "GGA Agent Runner",
+  "code_file": "submission_runner.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "machine_shape": "NvidiaRtxPro6000",
+  "keywords": [],
+  "dataset_sources": [
+    "cyberwinner/gga-agent-code",
+    "alexchilton/gga-open-jam-games-test-set",
+    "dfranzen/pennyroyal-v253"
+  ],
+  "competition_sources": [
+    "generalist-gaming-agent"
+  ],
+  "kernel_sources": [
+    "ozertuu/gga-sglang-cache-builder"
+  ],
+  "model_sources": [
+    "dfranzen/intel-qwen3.8-flash-next-w4a16-autoround/Transformers/default/1",
+    "dfranzen/albucino-qwen3-8-flash-next-drafter/Transformers/default/1"
+  ]
+}

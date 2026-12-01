@@ -1,0 +1,446 @@
+"""Asynchronous OpenAI-compatible System 2 VLM client (Fast DSL Actor + Background Coach)."""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from gga.protocol import Action
+
+from .dsl import compile_dsl
+from .perception import annotate_grid_999_jpeg
+from .protocol_utils import validate_safe_action
+
+_JSON_BLOCK_RE = re.compile(r"\{.*\}", re.S)
+
+_DSL_GRAMMAR = (
+    "Commands (coordinates are 0-999 across the magenta grid: 0=left/top, 999=right/bottom):\n"
+    "  click X Y                left click\n"
+    "  rclick X Y               right click\n"
+    "  clicks X Y N             N rapid left clicks (up to 30)\n"
+    "  move X Y [MS]            hover/aim pointer without clicking\n"
+    "  drag X1 Y1 X2 Y2         press at X1 Y1, drag to X2 Y2, release\n"
+    "  tap KEY [N]              press KEY N times (best for grid/puzzle/turn games)\n"
+    "  hold KEYS [MS]           hold keys (join with + e.g. hold ArrowRight+Space 500)\n"
+    "  hold KEYS+Mouse X Y [MS] aim pointer at X Y with left mouse held\n"
+    "  wait MS                  idle MS\n"
+    "  type TEXT                type letters\n"
+    "Chain with ';', e.g. `hold d 400; hold d+Space 300; hold d` or `click 500 620`.\n"
+    "Keys: printable ('w','a','s','d','r','z') or ArrowLeft ArrowRight ArrowUp ArrowDown Space Enter Escape Shift."
+)
+
+ACTOR_SYSTEM_PROMPT = (
+    "You are a real-time browser game agent. The game never pauses (20 FPS, 200ms ticks).\n"
+    f"{_DSL_GRAMMAR}\n"
+    "Rules:\n"
+    "- Escape title/menu/game-over screens immediately (click Play/Start/Retry/OK or press Space/Enter/r).\n"
+    "- Prefer 500-1400ms purposeful combos so the game stays active while you think.\n"
+    "- If recent actions had diff<1.0, change strategy or target.\n"
+    "Reply with ONE line of commands and nothing else."
+)
+
+COACH_SYSTEM_PROMPT = (
+    "You are the strategic coach for a real-time browser game agent. "
+    "Analyze the brief, recent frames (oldest first, last is NOW), and the input/diff log.\n"
+    f"{_DSL_GRAMMAR}\n"
+    "Reply in exactly 5 short lines:\n"
+    "SCREEN: <menu|playing|game_over|paused and what is visible>\n"
+    "SCORE: <score/level/money seen on screen, or ?>\n"
+    "LEARNED: <which inputs moved/scored vs failed/stalled>\n"
+    "PLAN: <concrete 15s tactic + exact 0-999 button/target coords>\n"
+    "ACT: <one DSL command line to execute now>"
+)
+
+
+def _extract_json(text: str) -> dict[str, Any] | None:
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        pass
+    m = _JSON_BLOCK_RE.search(text)
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(0))
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        return None
+
+
+def _b64_jpeg(raw_bytes: bytes) -> str:
+    return "data:image/jpeg;base64," + base64.b64encode(raw_bytes).decode("ascii")
+
+
+def resolve_pct_params(params: dict[str, Any], width: int, height: int) -> dict[str, Any]:
+    """Convert x_pct/y_pct (or nested sequence step x_pct/y_pct) into pixel coordinates."""
+    out = dict(params or {})
+
+    def _conv_obj(obj: dict[str, Any]) -> dict[str, Any]:
+        res = dict(obj)
+        if "x_pct" in res and "y_pct" in res:
+            res["x"] = int(round(float(res.pop("x_pct")) * max(1, width - 1) / 100.0))
+            res["y"] = int(round(float(res.pop("y_pct")) * max(1, height - 1) / 100.0))
+        if "x2_pct" in res and "y2_pct" in res:
+            res["x2"] = int(round(float(res.pop("x2_pct")) * max(1, width - 1) / 100.0))
+            res["y2"] = int(round(float(res.pop("y2_pct")) * max(1, height - 1) / 100.0))
+        return res
+
+    out = _conv_obj(out)
+    if isinstance(out.get("steps"), list):
+        out["steps"] = [_conv_obj(s) if isinstance(s, dict) else s for s in out["steps"]]
+    return out
+
+
+def parse_actor_reply(
+    raw_text: str,
+    width: int,
+    height: int,
+    meta: dict[str, Any] | None = None,
+) -> tuple[Action, str] | None:
+    """Parse either compact DSL command line or JSON tool reply into a validated Action."""
+    cleaned = re.sub(r"(?s)<think>.*?</think>", "", raw_text).strip()
+    cleaned = re.sub(r"^```[A-Za-z0-9_-]*\s*|\s*```$", "", cleaned).strip()
+    if not cleaned:
+        return None
+
+    # First try compact DSL (first non-empty, non-fence line)
+    first_line = next(
+        (ln.strip() for ln in cleaned.splitlines() if ln.strip() and not ln.strip().startswith("```")),
+        "",
+    )
+    if first_line and not first_line.startswith("{"):
+        act = compile_dsl(first_line, width, height, meta=meta)
+        if act is not None:
+            return act, first_line[:100]
+
+    # Fallback: JSON reply
+    parsed = _extract_json(cleaned)
+    if parsed and isinstance(parsed.get("tool"), str):
+        params = resolve_pct_params(parsed.get("params") or {}, width, height)
+        act = validate_safe_action(parsed["tool"].strip(), params, width, height, meta=meta)
+        return act, str(parsed.get("obs", ""))[:100]
+    return None
+
+
+def parse_coach_reply(raw_text: str) -> dict[str, str]:
+    """Parse 5-line SCREEN/SCORE/LEARNED/PLAN/ACT coach output."""
+    cleaned = re.sub(r"(?s)<think>.*?</think>", "", raw_text).strip()
+    fields = {"SCREEN": "", "SCORE": "", "LEARNED": "", "PLAN": "", "ACT": ""}
+    for line in cleaned.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        ku = k.strip().upper()
+        if ku in fields:
+            fields[ku] = v.strip()
+    return fields
+
+
+@dataclass
+class ActorDecision:
+    action: Action
+    summary: str
+    game_index: int
+    elapsed_s: float
+    created_wall_t: float
+    latency_s: float
+
+
+@dataclass
+class CoachAdvice:
+    screen_state: str
+    score_text: str
+    learned: str
+    plan: str
+    act_line: str
+    game_index: int
+    elapsed_s: float
+    scene_hash: str
+
+
+class VLMManager:
+    """Manages non-blocking DSL Actor and background Coach calls to an OpenAI-compatible VLM server."""
+
+    def __init__(self) -> None:
+        self.base_url = os.environ.get("GGA_VLM_URL", "").strip().rstrip("/")
+        self.model = os.environ.get("GGA_VLM_MODEL", "flashnext").strip()
+        self.coach_model = os.environ.get("GGA_COACH_MODEL", self.model).strip()
+        self.api_key = os.environ.get("GGA_VLM_API_KEY", "EMPTY").strip()
+        self.actor_max_tokens = int(os.environ.get("GGA_ACTOR_MAX_TOKENS", "48"))
+        self.coach_max_tokens = int(os.environ.get("GGA_COACH_MAX_TOKENS", "220"))
+        self.actor_timeout_s = float(os.environ.get("GGA_ACTOR_TIMEOUT_S", "4.0"))
+        self.coach_timeout_s = float(os.environ.get("GGA_COACH_TIMEOUT_S", "12.0"))
+        self.disable_thinking = os.environ.get("GGA_DISABLE_THINKING", "1").strip() in {"1", "true", "yes"}
+
+        self._lock = threading.Lock()
+        self._actor_busy = False
+        self._coach_busy = False
+        self._latest_actor: ActorDecision | None = None
+        self._latest_coach: CoachAdvice | None = None
+        self._server_up = False
+        self._last_health_check = 0.0
+        self._consecutive_errors = 0
+        self.last_error: str = ""
+        self.total_calls: int = 0
+        self.total_ok: int = 0
+
+        self._client = (
+            httpx.Client(
+                base_url=self.base_url,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                timeout=httpx.Timeout(connect=1.5, read=15.0, write=5.0, pool=1.5),
+            )
+            if self.base_url
+            else None
+        )
+
+    @property
+    def configured(self) -> bool:
+        return self._client is not None
+
+    def check_ready(self, force: bool = False) -> bool:
+        if self._client is None:
+            return False
+        now = time.monotonic()
+        if not force and (now - self._last_health_check) < (10.0 if not self._server_up else 30.0):
+            return self._server_up
+        self._last_health_check = now
+        try:
+            resp = self._client.get("/models", timeout=1.5)
+            self._server_up = resp.status_code == 200
+            if self._server_up:
+                self._consecutive_errors = 0
+        except Exception:
+            self._server_up = False
+        return self._server_up
+
+    def _chat_text(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        max_tokens: int,
+        timeout_s: float,
+        stop: list[str] | None = None,
+    ) -> str | None:
+        if self._client is None:
+            return None
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+        }
+        if stop:
+            payload["stop"] = stop
+        if self.disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        try:
+            self.total_calls += 1
+            resp = self._client.post("/chat/completions", json=payload, timeout=timeout_s)
+            resp.raise_for_status()
+            data = resp.json()
+            msg = data["choices"][0]["message"]
+            raw_text = (msg.get("content") or msg.get("reasoning_content") or "").strip()
+            self._consecutive_errors = 0
+            if raw_text:
+                self.total_ok += 1
+                self.last_error = ""
+            else:
+                self.last_error = "empty_reply"
+            return raw_text
+        except Exception as exc:
+            self._consecutive_errors += 1
+            self.last_error = repr(exc)[:100]
+            if self._consecutive_errors >= 5:
+                self._server_up = False
+            return None
+
+    def pop_actor_decision(self, game_index: int, max_age_s: float = 2.0) -> ActorDecision | None:
+        with self._lock:
+            dec = self._latest_actor
+            if dec is None:
+                return None
+            self._latest_actor = None
+        if dec.game_index != game_index or (time.monotonic() - dec.created_wall_t) > max_age_s:
+            return None
+        return dec
+
+    def pop_coach_advice(self, game_index: int, cur_elapsed_s: float, max_game_lag_s: float = 14.0) -> CoachAdvice | None:
+        with self._lock:
+            adv = self._latest_coach
+            if adv is None:
+                return None
+            self._latest_coach = None
+        if adv.game_index != game_index or (cur_elapsed_s - adv.elapsed_s) > max_game_lag_s:
+            return None
+        return adv
+
+    @property
+    def actor_busy(self) -> bool:
+        with self._lock:
+            return self._actor_busy
+
+    @property
+    def coach_busy(self) -> bool:
+        with self._lock:
+            return self._coach_busy
+
+    def trigger_actor(
+        self,
+        *,
+        game_index: int,
+        elapsed_s: float,
+        remaining_s: float,
+        width: int,
+        height: int,
+        description: str,
+        controls: str,
+        image_bytes: bytes,
+        prev_image_bytes: bytes | None,
+        coach_summary: str,
+        responsive_keys: list[str],
+        effect_log: list[str],
+        noop_streak: int,
+        last_action_err: str | None,
+    ) -> bool:
+        if not self.check_ready():
+            return False
+        with self._lock:
+            if self._actor_busy:
+                return False
+            self._actor_busy = True
+
+        def _worker() -> None:
+            t0 = time.monotonic()
+            try:
+                grid_jpg = annotate_grid_999_jpeg(image_bytes, max_side=896, quality=86)
+                content: list[dict[str, Any]] = []
+                if prev_image_bytes is not None:
+                    prev_jpg = annotate_grid_999_jpeg(prev_image_bytes, max_side=512, quality=72)
+                    content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(prev_jpg)}})
+                content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(grid_jpg)}})
+
+                warn = "WARNING: recent actions caused zero change; pick a DIFFERENT target or key!\n" if noop_streak >= 3 else ""
+                state_txt = (
+                    f"t={elapsed_s:.1f}s left={remaining_s:.1f}s viewport={width}x{height}\n"
+                    f"effective_keys={responsive_keys[:6]}\n"
+                    f"coach={coach_summary or 'none'}\n"
+                    f"recent_effects={effect_log[-6:]}\n"
+                    f"{warn}"
+                    f"last_err={last_action_err or 'none'}"
+                )
+                content.append({"type": "text", "text": state_txt})
+
+                messages = [
+                    {"role": "system", "content": ACTOR_SYSTEM_PROMPT},
+                    # Static game brief kept at message[1] for prefix-cache hits across turns.
+                    {"role": "user", "content": f"Game brief:\nGoal: {description}\nControls: {controls}"},
+                    {"role": "user", "content": content},
+                ]
+                raw = self._chat_text(
+                    self.model,
+                    messages,
+                    self.actor_max_tokens,
+                    self.actor_timeout_s,
+                    stop=["\n"],
+                )
+                if raw:
+                    parsed = parse_actor_reply(raw, width, height)
+                    if parsed is not None:
+                        act, summary = parsed
+                        dec = ActorDecision(
+                            action=act,
+                            summary=summary,
+                            game_index=game_index,
+                            elapsed_s=elapsed_s,
+                            created_wall_t=time.monotonic(),
+                            latency_s=time.monotonic() - t0,
+                        )
+                        with self._lock:
+                            self._latest_actor = dec
+                    else:
+                        self.last_error = f"unparsed_dsl:{raw[:60]}"
+            finally:
+                with self._lock:
+                    self._actor_busy = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True
+
+    def trigger_coach(
+        self,
+        *,
+        game_index: int,
+        elapsed_s: float,
+        scene_hash: str,
+        width: int,
+        height: int,
+        description: str,
+        controls: str,
+        images: list[bytes],
+        probe_report: str,
+        effect_log: list[str],
+        prev_notes: str,
+    ) -> bool:
+        if not self.check_ready():
+            return False
+        with self._lock:
+            if self._coach_busy:
+                return False
+            self._coach_busy = True
+
+        def _worker() -> None:
+            try:
+                content: list[dict[str, Any]] = []
+                for idx, raw_jpg in enumerate(images[-3:]):
+                    max_s = 896 if idx == len(images[-3:]) - 1 else 512
+                    ann = annotate_grid_999_jpeg(raw_jpg, max_side=max_s, quality=82)
+                    content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(ann)}})
+                content.append(
+                    {
+                        "type": "text",
+                        "text": (
+                            f"t={elapsed_s:.1f}s viewport={width}x{height}\n"
+                            f"probed_keys={probe_report}\n"
+                            f"recent_effects={effect_log[-10:]}\n"
+                            f"prev_notes={prev_notes or 'none'}"
+                        ),
+                    }
+                )
+                messages = [
+                    {"role": "system", "content": COACH_SYSTEM_PROMPT},
+                    {"role": "user", "content": f"Goal: {description}\nControls: {controls}"},
+                    {"role": "user", "content": content},
+                ]
+                raw = self._chat_text(self.coach_model, messages, self.coach_max_tokens, self.coach_timeout_s)
+                if raw:
+                    fields = parse_coach_reply(raw)
+                    adv = CoachAdvice(
+                        screen_state=fields["SCREEN"][:120],
+                        score_text=fields["SCORE"][:60],
+                        learned=fields["LEARNED"][:200],
+                        plan=fields["PLAN"][:280],
+                        act_line=fields["ACT"][:120],
+                        game_index=game_index,
+                        elapsed_s=elapsed_s,
+                        scene_hash=scene_hash,
+                    )
+                    with self._lock:
+                        self._latest_coach = adv
+            finally:
+                with self._lock:
+                    self._coach_busy = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True

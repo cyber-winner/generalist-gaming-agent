@@ -1,0 +1,23 @@
+[project]
+name = "gga-agent"
+version = "0.1.0"
+description = "Generalist Gaming Agent (GGA) competition workspace"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115.0",
+    "httpx>=0.28.0",
+    "kaggle>=2.0.0",
+    "numpy>=2.0.0",
+    "openai>=1.50.0",
+    "pandas>=2.2.0",
+    "pillow>=11.0.0",
+    "playwright==1.60.0",
+    "polars>=1.0.0",
+    "six>=1.16.0",
+    "uvicorn>=0.32.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]

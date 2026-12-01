@@ -1,0 +1,193 @@
+"""Compact 0-999 command DSL compiler for fast, low-token VLM action generation."""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from gga.protocol import Action, MAX_HOLD_MS, MAX_STEPS
+
+from .protocol_utils import build_sequence, clamp_xy, sanitize_keys
+
+_LMB_TOKENS = {"mouse", "lmb", "leftmouse", "mouseleft", "mouse1", "leftbutton", "lclick"}
+_RMB_TOKENS = {"rmb", "rightmouse", "mouseright", "mouse2", "rightbutton", "rclick"}
+_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+
+def _is_num(tok: str) -> bool:
+    return bool(_NUM_RE.match(tok))
+
+
+def _grid_to_px(x_999: float, y_999: float, width: int, height: int) -> tuple[int, int]:
+    gx = max(0.0, min(999.0, float(x_999)))
+    gy = max(0.0, min(999.0, float(y_999)))
+    px = round(gx * max(1, width - 1) / 999.0)
+    py = round(gy * max(1, height - 1) / 999.0)
+    return clamp_xy(px, py, width, height)
+
+
+def _parse_keys_and_buttons(spec: str) -> tuple[list[str], list[str]]:
+    keys: list[str] = []
+    buttons: list[str] = []
+    for part in spec.split("+"):
+        p = part.strip()
+        if not p:
+            continue
+        low = p.lower()
+        if low in _LMB_TOKENS:
+            if "left" not in buttons:
+                buttons.append("left")
+        elif low in _RMB_TOKENS:
+            if "right" not in buttons:
+                buttons.append("right")
+        else:
+            keys.extend(sanitize_keys([p]))
+    return sanitize_keys(keys), buttons
+
+
+def compile_dsl(
+    line: str,
+    width: int,
+    height: int,
+    default_hold_ms: int = 1200,
+    meta: dict[str, Any] | None = None,
+) -> Action | None:
+    """Compile a semicolon-separated command string into a validated sequence Action.
+
+    Returns None if no valid command could be parsed.
+    """
+    text = line.strip()
+    if not text:
+        return None
+    # Strip optional leading "ACT:" prefix or markdown backtick fences if echoed by model
+    if text.upper().startswith("ACT:"):
+        text = text[4:].strip()
+    text = re.sub(r"^```[A-Za-z0-9_-]*\s*|\s*```$", "", text).strip("`").strip()
+    if not text or text.lower() == "skip":
+        return Action("skip", {}, meta or {})
+
+    clauses = [c.strip() for c in text.split(";") if c.strip()]
+    steps: list[dict[str, Any]] = []
+    end_release_needed = False
+
+    for idx, clause in enumerate(clauses):
+        is_last = idx == len(clauses) - 1
+        parts = clause.split()
+        if not parts:
+            continue
+        cmd = parts[0].lower()
+        args = parts[1:]
+
+        if cmd in ("click", "rclick") and len(args) >= 2 and _is_num(args[0]) and _is_num(args[1]):
+            px, py = _grid_to_px(float(args[0]), float(args[1]), width, height)
+            btn = "right" if cmd == "rclick" else "left"
+            steps.append({"x": px, "y": py, "duration_frames": 1})
+            steps.append({"buttons": [btn], "x": px, "y": py, "duration_frames": 2})
+            steps.append({"keys": [], "buttons": [], "duration_frames": 1})
+            end_release_needed = False
+
+        elif cmd == "clicks" and len(args) >= 2 and _is_num(args[0]) and _is_num(args[1]):
+            px, py = _grid_to_px(float(args[0]), float(args[1]), width, height)
+            count = int(float(args[2])) if len(args) >= 3 and _is_num(args[2]) else 6
+            count = max(1, min(30, count))
+            steps.append({"x": px, "y": py, "duration_frames": 1})
+            for _ in range(count):
+                steps.append({"buttons": ["left"], "x": px, "y": py, "duration_frames": 1})
+                steps.append({"keys": [], "buttons": [], "x": px, "y": py, "duration_frames": 1})
+            end_release_needed = False
+
+        elif cmd == "move" and len(args) >= 2 and _is_num(args[0]) and _is_num(args[1]):
+            px, py = _grid_to_px(float(args[0]), float(args[1]), width, height)
+            ms = int(float(args[2])) if len(args) >= 3 and _is_num(args[2]) else 200
+            ms = max(50, min(MAX_HOLD_MS, ms))
+            steps.append({"x": px, "y": py, "duration_ms": ms})
+            end_release_needed = False
+
+        elif cmd == "drag" and len(args) >= 4 and all(_is_num(a) for a in args[:4]):
+            x1, y1 = _grid_to_px(float(args[0]), float(args[1]), width, height)
+            x2, y2 = _grid_to_px(float(args[2]), float(args[3]), width, height)
+            steps.append({"x": x1, "y": y1, "duration_frames": 1})
+            steps.append({"buttons": ["left"], "x": x1, "y": y1, "duration_frames": 2})
+            n_seg = 5
+            for s in range(1, n_seg + 1):
+                ix = round(x1 + (x2 - x1) * s / n_seg)
+                iy = round(y1 + (y2 - y1) * s / n_seg)
+                steps.append({"buttons": ["left"], "x": ix, "y": iy, "duration_frames": 2})
+            steps.append({"keys": [], "buttons": [], "duration_frames": 1})
+            end_release_needed = False
+
+        elif cmd == "tap" and len(args) >= 1:
+            keys, _ = _parse_keys_and_buttons(args[0])
+            if not keys:
+                continue
+            count = int(float(args[1])) if len(args) >= 2 and _is_num(args[1]) else 1
+            count = max(1, min(15, count))
+            for _ in range(count):
+                steps.append({"keys": keys, "duration_frames": 2})
+                steps.append({"keys": [], "buttons": [], "duration_frames": 2})
+            end_release_needed = False
+
+        elif cmd == "hold" and len(args) >= 1:
+            keys, buttons = _parse_keys_and_buttons(args[0])
+            if not keys and not buttons:
+                continue
+            rest = args[1:]
+            px: int | None = None
+            py: int | None = None
+            ms: int | None = None
+            if len(rest) >= 2 and _is_num(rest[0]) and _is_num(rest[1]):
+                px, py = _grid_to_px(float(rest[0]), float(rest[1]), width, height)
+                if len(rest) >= 3 and _is_num(rest[2]):
+                    ms = int(float(rest[2]))
+            elif len(rest) >= 1 and _is_num(rest[0]):
+                ms = int(float(rest[0]))
+
+            open_end = ms is None and is_last
+            dur_ms = default_hold_ms if open_end else max(50, min(MAX_HOLD_MS, ms if ms is not None else 400))
+
+            if px is not None and py is not None and buttons:
+                # Move pointer cleanly on its own frame before pressing mouse button
+                steps.append({"keys": keys, "x": px, "y": py, "duration_frames": 1})
+                step: dict[str, Any] = {"buttons": buttons, "x": px, "y": py, "duration_ms": dur_ms}
+                if keys:
+                    step["keys"] = keys
+                steps.append(step)
+            else:
+                step = {"duration_ms": dur_ms}
+                if keys:
+                    step["keys"] = keys
+                if buttons:
+                    step["buttons"] = buttons
+                if px is not None and py is not None:
+                    step["x"] = px
+                    step["y"] = py
+                steps.append(step)
+            end_release_needed = True
+
+        elif cmd == "wait":
+            ms = int(float(args[0])) if args and _is_num(args[0]) else 400
+            steps.append({"keys": [], "buttons": [], "duration_ms": max(50, min(MAX_HOLD_MS, ms))})
+            end_release_needed = False
+
+        elif cmd == "type" and args:
+            raw_txt = clause.split(None, 1)[1]
+            for ch in raw_txt[:24]:
+                if ch == " ":
+                    k_list = ["Space"]
+                elif "A" <= ch <= "Z":
+                    k_list = ["Shift", ch.lower()]
+                else:
+                    k_list = sanitize_keys([ch])
+                if not k_list:
+                    continue
+                steps.append({"keys": k_list, "duration_frames": 2})
+                steps.append({"keys": [], "buttons": [], "duration_frames": 1})
+            end_release_needed = False
+
+        if len(steps) >= MAX_STEPS - 1:
+            break
+
+    if not steps:
+        return None
+    if end_release_needed and len(steps) < MAX_STEPS:
+        steps.append({"keys": [], "buttons": [], "duration_ms": 0})
+    return build_sequence(steps[:MAX_STEPS], width, height, meta=meta)
