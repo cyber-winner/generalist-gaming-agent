@@ -35,7 +35,7 @@ def compute_dsl_start_token_ids(vocab: dict[str, int]) -> list[int]:
         if tok_str.startswith("<") and tok_str.endswith(">"):
             continue
         clean = tok_str.lstrip("\u2581\u0120 \t").lower()
-        if not clean or not clean.isascii() or not clean.isalpha():
+        if len(clean) < 2 or not clean.isascii() or not clean.isalpha():
             continue
         if any(verb.startswith(clean) for verb in _DSL_VERBS):
             allowed.append(int(tid))
