@@ -33,8 +33,8 @@ _DSL_GRAMMAR = (
     "  hold d+Mouse X Y [MS]    move to X Y and hold key+left button\n"
     "  wait MS                  idle MS\n"
     "  type TEXT                type text\n"
-    "Chain with ';', e.g. `hold Mouse 500 500 400; move 550 200 400` or `hold d 400; hold d+Space 400`. "
-    "Never prepend `move X Y` to `click X Y` at the same coords. Never write 'KEY', 'KEYS', or 'release'."
+    "Prefer ONE clean command; use ';' only for arm-and-move (`hold Mouse 500 500 400; move 550 200 400`) or multi-key combos. "
+    "Never prepend `move X Y` to `click`/`hold Mouse` at same coords. Never write 'KEY', 'KEYS', or 'release'."
 )
 
 ACTOR_SYSTEM_PROMPT = (
@@ -179,7 +179,7 @@ class VLMManager:
         self.model = os.environ.get("GGA_VLM_MODEL", "flashnext").strip()
         self.coach_model = os.environ.get("GGA_COACH_MODEL", self.model).strip()
         self.api_key = os.environ.get("GGA_VLM_API_KEY", "EMPTY").strip()
-        self.actor_max_tokens = int(os.environ.get("GGA_ACTOR_MAX_TOKENS", "42"))
+        self.actor_max_tokens = int(os.environ.get("GGA_ACTOR_MAX_TOKENS", "30"))
         self.coach_max_tokens = int(os.environ.get("GGA_COACH_MAX_TOKENS", "84"))
         self.actor_timeout_s = float(os.environ.get("GGA_ACTOR_TIMEOUT_S", "4.0"))
         self.coach_timeout_s = float(os.environ.get("GGA_COACH_TIMEOUT_S", "12.0"))

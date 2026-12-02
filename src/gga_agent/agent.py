@@ -21,7 +21,7 @@ class Agent:
         self.lifecycle = LifecycleTracker()
         self.vlm = VLMManager()
         self.actor_wait_s = float(os.environ.get("GGA_ACTOR_WAIT_S", "1.20"))
-        self.actor_moving_wait_s = float(os.environ.get("GGA_ACTOR_MOVING_WAIT_S", "0.28"))
+        self.actor_moving_wait_s = float(os.environ.get("GGA_ACTOR_MOVING_WAIT_S", "0.32"))
         self.coach_interval_s = float(os.environ.get("GGA_COACH_INTERVAL_S", "16.0"))
         self.coach_min_gap_s = float(os.environ.get("GGA_COACH_MIN_GAP_S", "8.0"))
         self._prev_raw_jpeg: bytes | None = None
