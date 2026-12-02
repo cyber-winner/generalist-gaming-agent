@@ -21,42 +21,42 @@ from .protocol_utils import validate_safe_action
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.S)
 
 _DSL_GRAMMAR = (
-    "Commands (coordinates are 0-999 across the magenta grid: 0=left/top, 999=right/bottom):\n"
-    "  click X Y                instant left click (for buttons/menus/tiles/targets)\n"
-    "  rclick X Y               right click\n"
-    "  clicks X Y N             N rapid left clicks (up to 30)\n"
-    "  move X Y [MS]            steer/aim pointer without holding button (default 450ms)\n"
-    "  drag X1 Y1 X2 Y2         press at X1 Y1, drag to X2 Y2, release\n"
-    "  tap Space [N]            quick key press N times (e.g. `tap Space 1`, `tap ArrowUp 3`, or hold MS if >=80)\n"
-    "  hold d [MS]              hold key(s) joined with '+' (e.g. `hold s+d 600`, `hold ArrowRight+Space 500`)\n"
-    "  hold Mouse X Y [MS]      press and hold left mouse button at X Y for MS (auto-releases)\n"
-    "  hold d+Mouse X Y [MS]    hold key and left mouse button together at X Y\n"
+    "Commands (0-999 magenta grid: 0=left/top, 999=right/bottom):\n"
+    "  click X Y                move+left click (menus/buttons/tiles/targets)\n"
+    "  rclick X Y               move+right click\n"
+    "  clicks X Y N             move+N rapid left clicks\n"
+    "  move X Y [MS]            steer/aim pointer WITHOUT clicking (default 450ms)\n"
+    "  drag X1 Y1 X2 Y2         move+press X1 Y1, drag to X2 Y2, release\n"
+    "  tap Space [N]            quick press (use N=1 on menus/turn-based grids; or MS hold if >=80)\n"
+    "  hold d [MS]              hold key(s) joined with '+' (e.g. `hold ArrowUp 350`, `hold d+Space 500`)\n"
+    "  hold Mouse X Y [MS]      auto-moves to X Y then holds left button MS ms\n"
+    "  hold d+Mouse X Y [MS]    auto-moves to X Y and holds key+left button\n"
     "  wait MS                  idle MS\n"
-    "  type TEXT                type letters\n"
-    "Chain with ';', e.g. `hold d 400; hold d+Space 300` or `click 500 620`.\n"
-    "Never output the literal words 'KEY', 'KEYS', or 'release'."
+    "  type TEXT                type text\n"
+    "Do NOT prepend `move X Y` before `click`/`hold Mouse`/`drag` (they already move first). "
+    "Never write 'KEY', 'KEYS', or 'release'."
 )
 
 ACTOR_SYSTEM_PROMPT = (
-    "You are a real-time browser game agent. The game never pauses (20 FPS, 200ms ticks).\n"
+    "You are a real-time browser game agent (20 FPS, 200ms ticks).\n"
     f"{_DSL_GRAMMAR}\n"
     "Rules:\n"
-    "- Escape title/menu/game-over screens immediately (click Play/Start/Retry/OK or tap Space/Enter/r).\n"
-    "- Never combine opposing directions simultaneously (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight) and never move Left then Right in one line.\n"
-    "- Match input style to controls: `click X Y` or `move X Y 500` for click/aim/pulse games; `hold Mouse X Y 500` ONLY when controls require holding mouse/touch (dive/bridge/charge).\n"
-    "- Commit to 1-2 purposeful commands (500-1200ms). Reply on ONE line starting directly with a command (<25 tokens, NO prose)."
+    "- Escape menus/game-over screens immediately (click Start/Play/Retry or tap key shown on screen like Space/Enter/r).\n"
+    "- Never combine opposing directions (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight).\n"
+    "- Match timing to game pace: 1 single `tap`/`click` on turn-based grids; short `250-450ms` `hold`/`move` in fast steering/dodge games; `500-1200ms` for bridge/dig/drill holds.\n"
+    "- Keep cursor inside active canvas. Reply ONE line starting directly with a DSL command (NO prose)."
 )
 
 COACH_SYSTEM_PROMPT = (
     "You are the strategic coach for a real-time browser game agent. "
-    "Analyze the brief, recent frames (oldest first, last is NOW), and the input/diff log.\n"
+    "Analyze the brief, frames (last is NOW), and input/diff log.\n"
     f"{_DSL_GRAMMAR}\n"
-    "Reply in 5 ultra-short lines (<10 words per line):\n"
-    "SCREEN: <menu|playing|game_over|paused + key element>\n"
-    "SCORE: <score/level/money seen, or ?>\n"
-    "LEARNED: <inputs that moved/scored vs failed>\n"
-    "PLAN: <concise tactic + 0-999 target coords>\n"
-    "ACT: <one short DSL command line now>"
+    "Reply in 5 terse lines (<6 words per line):\n"
+    "SCREEN: <menu|playing|game_over|paused + key object>\n"
+    "SCORE: <score/status or ?>\n"
+    "LEARNED: <what worked vs failed>\n"
+    "PLAN: <concise tactic + 0-999 coords>\n"
+    "ACT: <one short DSL command now>"
 )
 
 
@@ -179,8 +179,8 @@ class VLMManager:
         self.model = os.environ.get("GGA_VLM_MODEL", "flashnext").strip()
         self.coach_model = os.environ.get("GGA_COACH_MODEL", self.model).strip()
         self.api_key = os.environ.get("GGA_VLM_API_KEY", "EMPTY").strip()
-        self.actor_max_tokens = int(os.environ.get("GGA_ACTOR_MAX_TOKENS", "28"))
-        self.coach_max_tokens = int(os.environ.get("GGA_COACH_MAX_TOKENS", "130"))
+        self.actor_max_tokens = int(os.environ.get("GGA_ACTOR_MAX_TOKENS", "42"))
+        self.coach_max_tokens = int(os.environ.get("GGA_COACH_MAX_TOKENS", "84"))
         self.actor_timeout_s = float(os.environ.get("GGA_ACTOR_TIMEOUT_S", "4.0"))
         self.coach_timeout_s = float(os.environ.get("GGA_COACH_TIMEOUT_S", "12.0"))
         self.disable_thinking = os.environ.get("GGA_DISABLE_THINKING", "1").strip() in {"1", "true", "yes"}
@@ -327,6 +327,7 @@ class VLMManager:
         repeat_count: int = 0,
         last_dsl: str = "",
         cursor_xy_999: tuple[int, int] | None = None,
+        recent_noops: list[str] | None = None,
     ) -> bool:
         if not self.check_ready():
             return False
@@ -349,15 +350,22 @@ class VLMManager:
                 content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(grid_jpg)}})
 
                 warns: list[str] = []
+                noops = list(recent_noops or [])
                 if noop_streak >= 3:
-                    warns.append("WARNING: recent inputs produced zero screen change; switch target/key.")
+                    extra = f" Failed inputs: {noops[-4:]}" if noops else ""
+                    warns.append(
+                        f"WARNING: screen unchanged for {noop_streak} turns;{extra} "
+                        "check HUD for Press R/Start/Retry or switch target/key completely."
+                    )
+                elif len(noops) >= 3:
+                    warns.append(f"NOTE: zero effect from {noops[-3:]}; prefer other targets/keys.")
                 if repeat_count >= 3 and last_dsl:
                     warns.append(f"WARNING: repeated `{last_dsl}` {repeat_count}x; pick a DIFFERENT command/coords.")
                 warn = ("\n".join(warns) + "\n") if warns else ""
                 # Strip probe prefixes so Actor never echoes telemetry strings as DSL commands.
                 clean_diffs = [
                     e.replace("probe:", "").replace("unstuck:", "").replace("vlm:", "")
-                    for e in effect_log[-4:]
+                    for e in effect_log[-6:]
                 ]
                 ptr_str = f"last_ptr={cursor_xy_999[0]},{cursor_xy_999[1]} " if cursor_xy_999 is not None else ""
                 state_txt = (

@@ -64,8 +64,19 @@ class GameState:
     pending_action_label: str = ""
     active_action_label: str = ""
     _last_turn_skipped: bool = False
+    recent_noops: list[str] = field(default_factory=list)
     noop_streak: int = 0
     scene_changes: int = 0
+
+    def _note_noop_action(self, label: str) -> None:
+        clean = label.split(":", 1)[-1].strip()
+        if not clean or clean in ("wait", "skip", "vlm_wait_skip"):
+            return
+        if clean in self.recent_noops:
+            self.recent_noops.remove(clean)
+        self.recent_noops.append(clean)
+        if len(self.recent_noops) > 6:
+            del self.recent_noops[:-6]
 
     def record_action(self, label: str) -> None:
         self.last_sent_label = label
@@ -87,15 +98,24 @@ class GameState:
             self.effect_log.append(f"{elapsed_s:.1f}s {self.active_action_label} -> diff={step_diff:.1f}")
             if step_diff < 0.8:
                 self.noop_streak += 1
+                self._note_noop_action(self.active_action_label)
             else:
                 self.noop_streak = 0
+                if step_diff >= 2.0:
+                    self.recent_noops.clear()
         elif not refused:
-            self.noop_streak = self.noop_streak + 1 if step_diff < 0.8 else 0
+            if step_diff < 0.8:
+                self.noop_streak += 1
+            else:
+                self.noop_streak = 0
+                if step_diff >= 2.0:
+                    self.recent_noops.clear()
 
         if refused:
             ref_label = self.pending_action_label or self.last_sent_label or "action"
             self.effect_log.append(f"{elapsed_s:.1f}s {ref_label} -> REFUSED")
             self.noop_streak += 1
+            self._note_noop_action(ref_label)
             self.pending_action_label = ""
             if not self._last_turn_skipped:
                 self.active_action_label = ""
@@ -202,6 +222,7 @@ class LifecycleTracker:
                     self.state.pending_probe = None
                     self.state.active_probe = None
                     self.state._last_turn_skipped = False
+                    self.state.recent_noops.clear()
 
         self.last_elapsed = float(obs.elapsed_s)
         assert self.state is not None

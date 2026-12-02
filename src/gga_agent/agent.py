@@ -213,7 +213,14 @@ class Agent:
                 break
         return count, last[4:]
 
-    def _maybe_launch_coach(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
+    def _maybe_launch_coach(
+        self,
+        state: GameState,
+        obs: Observation,
+        vis: VisualMetrics,
+        *,
+        allow_periodic: bool = False,
+    ) -> None:
         if not self.vlm.configured or self.vlm.coach_busy or self.vlm.actor_busy:
             return
         # Let Actor run uncontested on the opening turns before starting slow Coach calls.
@@ -222,10 +229,15 @@ class Agent:
         since_last = obs.elapsed_s - self._last_coach_req_s
         if since_last < self.coach_min_gap_s:
             return
-        due = since_last >= self.coach_interval_s
-        if not due and not vis.is_scene_change and state.turn != 6 and state.noop_streak < 6:
+        # Only run periodic Coach during long active holds (`allow_periodic`) or when a real
+        # event happens (initial turn 6, scene transition, stall/no-op, or 45s safety heartbeat).
+        periodic_due = allow_periodic and (since_last >= self.coach_interval_s)
+        fallback_due = since_last >= max(45.0, self.coach_interval_s * 2.0)
+        initial_orientation = state.turn == 6 and not state.coach_notes
+        stuck_event = state.noop_streak >= 4 or state.static_steps >= 6
+        if not (periodic_due or fallback_due or initial_orientation or vis.is_scene_change or stuck_event):
             return
-        imgs = [jpg for _, jpg in (obs.history[-2:] if obs.history else [])] + [obs.image]
+        imgs = [jpg for _, jpg in (obs.history[-1:] if obs.history else [])] + [obs.image]
         probe_summary = ", ".join(
             f"{k}:diff={r.mean_diff:.1f}" for k, r in list(state.probe_stats.items())[:8]
         )
@@ -292,7 +304,7 @@ class Agent:
             description=state.description,
             controls=state.controls,
             image_bytes=obs.image,
-            prev_image_bytes=self._prev_raw_jpeg if step_diff >= 1.0 else None,
+            prev_image_bytes=self._prev_raw_jpeg if step_diff >= 1.2 else None,
             coach_summary=state.coach_notes,
             responsive_keys=state.responsive_keys(),
             effect_log=state.effect_log,
@@ -301,6 +313,7 @@ class Agent:
             repeat_count=rep_count,
             last_dsl=last_dsl,
             cursor_xy_999=self._last_ptr_999,
+            recent_noops=list(state.recent_noops),
         )
 
     def step(self, obs: Observation, tools: list[ToolSpec]) -> Action:
@@ -366,7 +379,7 @@ class Agent:
                 if prog_left <= 1.0 and vlm_ready and not self.vlm.actor_busy:
                     self._maybe_launch_actor(state, obs, vis.step_diff)
                 elif prog_left > 1.0:
-                    self._maybe_launch_coach(state, obs, vis)
+                    self._maybe_launch_coach(state, obs, vis, allow_periodic=True)
                 state.record_skip()
                 return self._dispatch(
                     state,
