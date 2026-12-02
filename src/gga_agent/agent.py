@@ -21,6 +21,7 @@ class Agent:
         self.lifecycle = LifecycleTracker()
         self.vlm = VLMManager()
         self.actor_wait_s = float(os.environ.get("GGA_ACTOR_WAIT_S", "1.20"))
+        self.actor_moving_wait_s = float(os.environ.get("GGA_ACTOR_MOVING_WAIT_S", "0.28"))
         self.coach_interval_s = float(os.environ.get("GGA_COACH_INTERVAL_S", "16.0"))
         self.coach_min_gap_s = float(os.environ.get("GGA_COACH_MIN_GAP_S", "8.0"))
         self._prev_raw_jpeg: bytes | None = None
@@ -402,7 +403,8 @@ class Agent:
                 if dec is None:
                     if not self.vlm.actor_busy:
                         self._maybe_launch_actor(state, obs, vis.step_diff)
-                    wait_budget = 1.5 if (state.turn <= 2 or vis.is_static) else self.actor_wait_s
+                    is_static_wait = state.turn == 1 or vis.is_static or not state.opening_escaped
+                    wait_budget = max(1.4, self.actor_wait_s) if is_static_wait else min(self.actor_wait_s, self.actor_moving_wait_s)
                     if wait_budget > 0:
                         deadline = t_start + wait_budget
                         while time.monotonic() < deadline:
@@ -427,6 +429,7 @@ class Agent:
                         obs,
                         vis,
                         Action("skip", {}, {**meta, "mode": "wait_vlm_skip"}),
+                        launch_coach=False,
                     )
 
             # 5. Fast System 1 reflex fallback (also breaks fixed-point VLM repeat stalls)

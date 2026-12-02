@@ -26,15 +26,15 @@ _DSL_GRAMMAR = (
     "  rclick X Y               move+right click\n"
     "  clicks X Y N             move+N rapid left clicks\n"
     "  move X Y [MS]            steer/aim pointer WITHOUT clicking (default 450ms)\n"
-    "  drag X1 Y1 X2 Y2         move+press X1 Y1, drag to X2 Y2, release\n"
-    "  tap Space [N]            quick press (use N=1 on menus/turn-based grids; or MS hold if >=80)\n"
-    "  hold d [MS]              hold key(s) joined with '+' (e.g. `hold ArrowUp 350`, `hold d+Space 500`)\n"
-    "  hold Mouse X Y [MS]      auto-moves to X Y then holds left button MS ms\n"
-    "  hold d+Mouse X Y [MS]    auto-moves to X Y and holds key+left button\n"
+    "  drag X1 Y1 X2 Y2         press at X1 Y1, drag to X2 Y2, release (shaping roads, aiming pulses)\n"
+    "  tap Space [N]            quick press (N=1 on menus/turn-based grids; or MS hold if >=80)\n"
+    "  hold d [MS]              hold key(s) joined with '+' (e.g. `hold d 800`, `hold d+Space 500`)\n"
+    "  hold Mouse X Y [MS]      move to X Y and hold left button MS ms (auto-releases)\n"
+    "  hold d+Mouse X Y [MS]    move to X Y and hold key+left button\n"
     "  wait MS                  idle MS\n"
     "  type TEXT                type text\n"
-    "Do NOT prepend `move X Y` before `click`/`hold Mouse`/`drag` (they already move first). "
-    "Never write 'KEY', 'KEYS', or 'release'."
+    "Chain with ';', e.g. `hold Mouse 500 500 400; move 550 200 400` or `hold d 400; hold d+Space 400`. "
+    "Never prepend `move X Y` to `click X Y` at the same coords. Never write 'KEY', 'KEYS', or 'release'."
 )
 
 ACTOR_SYSTEM_PROMPT = (
@@ -43,8 +43,8 @@ ACTOR_SYSTEM_PROMPT = (
     "Rules:\n"
     "- Escape menus/game-over screens immediately (click Start/Play/Retry or tap key shown on screen like Space/Enter/r).\n"
     "- Never combine opposing directions (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight).\n"
-    "- Match timing to game pace: 1 single `tap`/`click` on turn-based grids; short `250-450ms` `hold`/`move` in fast steering/dodge games; `500-1200ms` for bridge/dig/drill holds.\n"
-    "- Keep cursor inside active canvas. Reply ONE line starting directly with a DSL command (NO prose)."
+    "- Match input style to controls: use `move X Y 500` WITHOUT clicking when controls say ONLY move mouse; for arm-move-release/pulse/drag games use `drag X1 Y1 X2 Y2` or `hold Mouse X1 Y1 400; move X2 Y2 400`; for sliding grids try Arrow keys (`tap ArrowUp 1`) if clicking fails.\n"
+    "- Commit to purposeful 500-1200ms holds/drags for thrust/bridge/dig/road games, 300-450ms ONLY for tight steering, or 1 crisp tap/click on turn-based grids. Reply ONE line starting directly with a DSL command (NO prose)."
 )
 
 COACH_SYSTEM_PROMPT = (
