@@ -20,11 +20,12 @@ class Agent:
     def __init__(self) -> None:
         self.lifecycle = LifecycleTracker()
         self.vlm = VLMManager()
-        self.actor_wait_s = float(os.environ.get("GGA_ACTOR_WAIT_S", "0.10"))
-        self.coach_interval_s = float(os.environ.get("GGA_COACH_INTERVAL_S", "15.0"))
-        self.coach_min_gap_s = float(os.environ.get("GGA_COACH_MIN_GAP_S", "7.0"))
+        self.actor_wait_s = float(os.environ.get("GGA_ACTOR_WAIT_S", "1.20"))
+        self.coach_interval_s = float(os.environ.get("GGA_COACH_INTERVAL_S", "16.0"))
+        self.coach_min_gap_s = float(os.environ.get("GGA_COACH_MIN_GAP_S", "8.0"))
         self._prev_raw_jpeg: bytes | None = None
         self._last_opener_tried: str | None = None
+        self._active_opener_tried: str | None = None
         self._opener_idx: int = 0
         self._salient_idx: int = 0
         self._explore_idx: int = 0
@@ -35,23 +36,33 @@ class Agent:
     def _update_feedback(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
         last_action = obs.last_action or {}
         refused = last_action.get("ok") is False
-        state.record_effect(obs.elapsed_s, vis.step_diff, refused)
+
+        if state.active_probe is not None:
+            active_key = state.active_probe
+            state.active_probe = None
+            rec = state.probe_stats.setdefault(active_key, ProbeRecord(action_label=active_key))
+            rec.attempts += 1
+            rec.total_diff += vis.step_diff
+            rec.max_diff = max(rec.max_diff, vis.step_diff)
 
         if state.pending_probe is not None:
-            key = state.pending_probe
+            pending_key = state.pending_probe
             state.pending_probe = None
-            rec = state.probe_stats.setdefault(key, ProbeRecord(action_label=key))
             if refused:
+                rec = state.probe_stats.setdefault(pending_key, ProbeRecord(action_label=pending_key))
                 rec.refused += 1
             else:
-                rec.attempts += 1
-                rec.total_diff += vis.step_diff
-                rec.max_diff = max(rec.max_diff, vis.step_diff)
+                state.active_probe = pending_key
 
-        if self._last_opener_tried and vis.step_diff >= 3.0 and not state.opening_escaped:
+        if self._active_opener_tried and vis.step_diff >= 3.0 and not state.opening_escaped:
             state.opening_escaped = True
-            self.lifecycle.meta.note_opener_success(self._last_opener_tried)
-            self._last_opener_tried = None
+            self.lifecycle.meta.note_opener_success(self._active_opener_tried)
+            self._active_opener_tried = None
+
+        self._active_opener_tried = None if refused else self._last_opener_tried
+        self._last_opener_tried = None
+
+        state.record_effect(obs.elapsed_s, vis.step_diff, refused)
 
     def _opener_or_unstuck_action(self, state: GameState, obs: Observation, meta: dict[str, Any]) -> Action:
         """Generate menu-escape / Game-Over recovery actions without blocking."""
@@ -69,8 +80,16 @@ class Agent:
             state.record_action(f"open:salient_req({tx},{ty})")
             return make_click_sequence(tx, ty, state.width, state.height, meta={**meta, "mode": "opener_req_salient"})
 
+        safe_unstuck = [
+            ("key", "Space"),
+            ("click", 0.62),
+            ("key", "Enter"),
+            ("click", 0.38),
+            ("key", "ArrowRight"),
+            ("click", 0.76),
+        ]
         order = self.lifecycle.meta.preferred_opener_order()
-        step_mod = self._opener_idx % (len(order) + 4)
+        step_mod = self._opener_idx % (len(order) + len(safe_unstuck))
         self._opener_idx += 1
 
         if step_mod < len(order):
@@ -89,11 +108,14 @@ class Agent:
             state.record_action(f"open:salient({tx},{ty})")
             return make_click_sequence(tx, ty, state.width, state.height, meta={**meta, "mode": "opener_salient"})
 
-        extra_keys = ["r", "y", "Escape", "Space"]
-        k = extra_keys[(step_mod - len(order)) % len(extra_keys)]
+        kind, val = safe_unstuck[step_mod - len(order)]
         self._last_opener_tried = None
-        state.record_action(f"unstuck:{k}")
-        return Action("press_key", {"key": k, "hold_ms": 120}, {**meta, "mode": "unstuck_key"})
+        if kind == "click":
+            cx, cy = state.width // 2, int(state.height * float(val))
+            state.record_action(f"unstuck:click({cx},{cy})")
+            return make_click_sequence(cx, cy, state.width, state.height, meta={**meta, "mode": "unstuck_click"})
+        state.record_action(f"unstuck:{val}")
+        return Action("press_key", {"key": str(val), "hold_ms": 120}, {**meta, "mode": "unstuck_key"})
 
     def _probe_action(self, state: GameState, meta: dict[str, Any]) -> Action | None:
         if not state.probe_queue:
@@ -143,6 +165,7 @@ class Agent:
             return build_sequence(steps, state.width, state.height, meta={**meta, "mode": "reflex_mouse"})
 
         if not keys:
+            state.record_action("wait")
             return Action("wait", {"duration_ms": 200}, {**meta, "mode": "reflex_wait"})
         k1 = keys[idx % len(keys)]
         fire_keys = [k for k in ("Space", "z", "x", "Enter") if k in state.candidate_keys and k != k1]
@@ -164,7 +187,14 @@ class Agent:
         state.coach_updated_elapsed_s = obs.elapsed_s
         state.coach_scene_hash = adv.scene_hash
         if adv.act_line:
-            compiled = compile_dsl(adv.act_line, state.width, state.height, meta={**meta, "mode": "coach_act", "dsl": adv.act_line[:80]})
+            default_hold_ms = int(os.environ.get("GGA_DEFAULT_HOLD_MS", "1400"))
+            compiled = compile_dsl(
+                adv.act_line,
+                state.width,
+                state.height,
+                default_hold_ms=default_hold_ms,
+                meta={**meta, "mode": "coach_act", "dsl": adv.act_line[:80]},
+            )
             if compiled is not None:
                 self._pending_coach_act = compiled
 
@@ -280,6 +310,7 @@ class Agent:
             if is_new_game or is_reload:
                 self._prev_raw_jpeg = None
                 self._last_opener_tried = None
+                self._active_opener_tried = None
                 self._opener_idx = 0
                 self._salient_idx = 0
                 self._explore_idx = 0
@@ -319,13 +350,14 @@ class Agent:
 
             self._consume_coach(state, obs, meta)
 
-            # 1. Opening screen or prolonged freeze
+            # 1. Opening screen (offline VLM) or prolonged repeated stalemate
             vlm_ready = self.vlm.check_ready()
+            rep_count, _ = self._vlm_repeat_streak(state)
             if not vlm_ready:
                 need_click_start = state.require_click_start and state.click_start_attempts < 3 and state.turn <= 4
                 if need_click_start or (not state.opening_escaped and state.turn <= 8 and vis.opening_diff < 1.5) or state.static_steps >= 6:
                     return self._dispatch(state, obs, vis, self._opener_or_unstuck_action(state, obs, meta), launch_coach=False)
-            elif state.static_steps >= 8:
+            elif state.static_steps >= 16 and rep_count >= 5 and state.turn % 3 == 0:
                 return self._dispatch(state, obs, vis, self._opener_or_unstuck_action(state, obs, meta), launch_coach=False)
 
             # 2. Active sequence running cleanly -> pre-fetch Actor and skip without interrupting
@@ -335,6 +367,7 @@ class Agent:
                     self._maybe_launch_actor(state, obs, vis.step_diff)
                 elif prog_left > 1.0:
                     self._maybe_launch_coach(state, obs, vis)
+                state.record_skip()
                 return self._dispatch(
                     state,
                     obs,
@@ -349,15 +382,14 @@ class Agent:
                 if probe is not None:
                     return self._dispatch(state, obs, vis, probe, launch_coach=False)
 
-            # 4. System 2 Actor decision (or Coach fallback action)
-            rep_count, _ = self._vlm_repeat_streak(state)
-            stagnant_repeat = rep_count >= 6 and (state.noop_streak >= 4 or vis.step_diff < 2.5)
+            # 4. System 2 Actor decision (or Coach fallback / non-destructive VLM wait)
+            stagnant_repeat = rep_count >= 8 and (state.noop_streak >= 6 or vis.step_diff < 1.5)
             if vlm_ready and not stagnant_repeat:
                 dec = self.vlm.pop_actor_decision(state.game_index)
                 if dec is None:
                     if not self.vlm.actor_busy:
                         self._maybe_launch_actor(state, obs, vis.step_diff)
-                    wait_budget = 1.1 if (state.turn <= 2 or vis.is_static) else self.actor_wait_s
+                    wait_budget = 1.5 if (state.turn <= 2 or vis.is_static) else self.actor_wait_s
                     if wait_budget > 0:
                         deadline = t_start + wait_budget
                         while time.monotonic() < deadline:
@@ -375,6 +407,14 @@ class Agent:
                     self._pending_coach_act = None
                     state.record_action("coach_act")
                     return self._dispatch(state, obs, vis, act)
+                if self.vlm.actor_busy:
+                    state.record_skip()
+                    return self._dispatch(
+                        state,
+                        obs,
+                        vis,
+                        Action("skip", {}, {**meta, "mode": "wait_vlm_skip"}),
+                    )
 
             # 5. Fast System 1 reflex fallback (also breaks fixed-point VLM repeat stalls)
             if stagnant_repeat:

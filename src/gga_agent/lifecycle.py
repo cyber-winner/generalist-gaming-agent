@@ -50,6 +50,7 @@ class GameState:
     probe_queue: list[str] = field(default_factory=list)
     probe_stats: dict[str, ProbeRecord] = field(default_factory=dict)
     pending_probe: str | None = None
+    active_probe: str | None = None
     tried_clicks: list[tuple[int, int]] = field(default_factory=list)
     coach_notes: str = ""
     coach_goal: str = ""
@@ -60,28 +61,52 @@ class GameState:
     action_history: list[str] = field(default_factory=list)
     effect_log: list[str] = field(default_factory=list)
     last_sent_label: str = ""
+    pending_action_label: str = ""
+    active_action_label: str = ""
+    _last_turn_skipped: bool = False
     noop_streak: int = 0
     scene_changes: int = 0
 
     def record_action(self, label: str) -> None:
         self.last_sent_label = label
+        self.pending_action_label = label
+        self._last_turn_skipped = False
         self.action_history.append(label)
         if len(self.action_history) > 24:
             del self.action_history[:-24]
 
+    def record_skip(self) -> None:
+        """Mark current turn as continuing an already-running sequence without starting a new label."""
+        self._last_turn_skipped = True
+
     def record_effect(self, elapsed_s: float, step_diff: float, refused: bool) -> None:
-        if not self.last_sent_label:
-            return
-        if refused:
-            entry = f"{elapsed_s:.1f}s {self.last_sent_label} -> REFUSED"
-            self.noop_streak += 1
-        else:
-            entry = f"{elapsed_s:.1f}s {self.last_sent_label} -> diff={step_diff:.1f}"
+        # GGA runs with 1-turn pipeline lag (latency_frames=4): vis.step_diff at turn t
+        # measures execution of the prior active action, whereas obs.last_action.ok=False
+        # reports whether the newly dispatched pending action was refused.
+        if self.active_action_label:
+            self.effect_log.append(f"{elapsed_s:.1f}s {self.active_action_label} -> diff={step_diff:.1f}")
             if step_diff < 0.8:
                 self.noop_streak += 1
             else:
                 self.noop_streak = 0
-        self.effect_log.append(entry)
+        elif not refused:
+            self.noop_streak = self.noop_streak + 1 if step_diff < 0.8 else 0
+
+        if refused:
+            ref_label = self.pending_action_label or self.last_sent_label or "action"
+            self.effect_log.append(f"{elapsed_s:.1f}s {ref_label} -> REFUSED")
+            self.noop_streak += 1
+            self.pending_action_label = ""
+            if not self._last_turn_skipped:
+                self.active_action_label = ""
+        else:
+            if self.pending_action_label:
+                self.active_action_label = self.pending_action_label
+                self.pending_action_label = ""
+            elif not self._last_turn_skipped:
+                self.active_action_label = ""
+
+        self._last_turn_skipped = False
         if len(self.effect_log) > 14:
             del self.effect_log[:-14]
 
@@ -172,6 +197,11 @@ class LifecycleTracker:
                     self.state.restarts += 1
                     self.state.opening_escaped = False
                     self.state.static_steps = 0
+                    self.state.pending_action_label = ""
+                    self.state.active_action_label = ""
+                    self.state.pending_probe = None
+                    self.state.active_probe = None
+                    self.state._last_turn_skipped = False
 
         self.last_elapsed = float(obs.elapsed_s)
         assert self.state is not None

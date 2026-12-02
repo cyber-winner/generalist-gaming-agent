@@ -121,7 +121,8 @@ def parse_actor_reply(
         "",
     )
     if first_line and not first_line.startswith("{"):
-        act = compile_dsl(first_line, width, height, meta=meta)
+        default_hold_ms = int(os.environ.get("GGA_DEFAULT_HOLD_MS", "1400"))
+        act = compile_dsl(first_line, width, height, default_hold_ms=default_hold_ms, meta=meta)
         if act is not None:
             return act, first_line[:100]
 
