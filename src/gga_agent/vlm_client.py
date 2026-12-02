@@ -216,7 +216,7 @@ class VLMManager:
         if self._client is None:
             return False
         now = time.monotonic()
-        if not force and (now - self._last_health_check) < (10.0 if not self._server_up else 30.0):
+        if not force and (now - self._last_health_check) < (5.0 if not self._server_up else 30.0):
             return self._server_up
         self._last_health_check = now
         try:

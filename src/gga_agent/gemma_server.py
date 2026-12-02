@@ -27,17 +27,22 @@ _DSL_VERBS = ("click", "clicks", "rclick", "move", "drag", "tap", "hold", "wait"
 
 
 def compute_dsl_start_token_ids(vocab: dict[str, int]) -> list[int]:
-    """Return token IDs whose stripped text is a valid alphabetic prefix of a DSL verb."""
+    """Return token IDs whose stripped text is a lowercase prefix of a DSL verb."""
     allowed: list[int] = []
     for tok_str, tid in vocab.items():
         if not tok_str or "\n" in tok_str or "\r" in tok_str:
             continue
         if tok_str.startswith("<") and tok_str.endswith(">"):
             continue
-        clean = tok_str.lstrip("\u2581\u0120 \t").lower()
-        if len(clean) < 2 or not clean.isascii() or not clean.isalpha():
+        raw = tok_str.lstrip("\u2581\u0120 \t")
+        clean = raw.lower()
+        if len(clean) < 2 or not clean.isascii() or not clean.isalpha() or not raw.islower():
             continue
-        if any(verb.startswith(clean) for verb in _DSL_VERBS):
+        if (
+            clean in _DSL_VERBS
+            or any(verb != "type" and verb.startswith(clean) for verb in _DSL_VERBS)
+            or (len(clean) >= 3 and "type".startswith(clean))
+        ):
             allowed.append(int(tid))
     return sorted(set(allowed))
 
