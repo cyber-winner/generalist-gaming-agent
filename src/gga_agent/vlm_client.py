@@ -99,7 +99,7 @@ AUTOPILOT_COACH_PROMPT = (
     "- Racing / top-down driving: Left/Right often ROTATE heading rather than strafe; steer along the road angle, reverse briefly if off-road.\n"
     "- Shooter / arena / dodger: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups.\n"
     "- Tutorials / dialogs / menus / game-over: obey on-screen prompt or click Play/Start/Retry immediately.\n"
-    "Keep internal reasoning brief (<350 words) so replies arrive quickly, then output concisely in this exact format:\n"
+    "Verify coordinates and COLOURS carefully, then output concisely in this exact format:\n"
     "SCREEN: <menu|playing|game_over|paused + key object>\n"
     "SCORE: <score/money/level or ?>\n"
     "LEARNED: <rules established + what recent inputs changed or failed>\n"
@@ -719,8 +719,8 @@ class VLMManager:
                     adv = CoachAdvice(
                         screen_state=fields["SCREEN"][:120],
                         score_text=fields["SCORE"][:60],
-                        learned=fields["LEARNED"][:200],
-                        plan=fields["PLAN"][:280],
+                        learned=fields["LEARNED"][:280],
+                        plan=fields["PLAN"][:360],
                         act_line=fields["ACT"][:120],
                         game_index=game_index,
                         elapsed_s=elapsed_s,

@@ -57,6 +57,7 @@ class Agent:
         self.coach_interval_s = float(os.environ.get("GGA_COACH_INTERVAL_S", "24.0"))
         self.coach_ctl_interval_s = float(os.environ.get("GGA_COACH_CTL_INTERVAL_S", "6.0"))
         self.coach_min_gap_s = float(os.environ.get("GGA_COACH_MIN_GAP_S", "12.0"))
+        self.ctl_min_elapsed_s = float(os.environ.get("GGA_CTL_MIN_ELAPSED_S", "0.0"))
         self._prev_raw_jpeg: bytes | None = None
         self._last_opener_tried: str | None = None
         self._active_opener_tried: str | None = None
@@ -264,12 +265,17 @@ class Agent:
                     self._controller.dsl_errors = 0
                     state.ctl_note = ""
             else:
-                fn, err = compile_controller(code_raw)
-                if fn is not None:
-                    self._controller = Controller(fn=fn, src=code_raw, t0=obs.elapsed_s)
-                    state.ctl_note = ""
+                if obs.elapsed_s < self.ctl_min_elapsed_s and self._ctl_tracker.me() is None:
+                    state.ctl_note = (
+                        f"waiting for t>={self.ctl_min_elapsed_s:.0f}s or s.me() lock before installing CODE"
+                    )
                 else:
-                    state.ctl_note = f"previous CODE rejected: {err}"
+                    fn, err = compile_controller(code_raw)
+                    if fn is not None:
+                        self._controller = Controller(fn=fn, src=code_raw, t0=obs.elapsed_s)
+                        state.ctl_note = ""
+                    else:
+                        state.ctl_note = f"previous CODE rejected: {err}"
         if adv.act_line and self._controller is None and (obs.elapsed_s - adv.elapsed_s) <= 14.0:
             default_hold_ms = int(os.environ.get("GGA_DEFAULT_HOLD_MS", "1400"))
             compiled = compile_dsl(
@@ -669,8 +675,17 @@ class Agent:
                 if self._prev_raw_jpeg is not None:
                     state.big_before = (self._prev_elapsed_s, self._prev_raw_jpeg, obs.elapsed_s)
                 if self._controller is not None and self._controller.on:
-                    self._controller.on = False
-                    self._controller.stopped = "scene_change"
+                    life_s = obs.elapsed_s - self._controller.t0
+                    if life_s <= 6.0 and self._controller.n >= 3:
+                        recent_cmds = [c or "(keep)" for c, _ in list(self._controller.trace)[-4:]]
+                        state.ctl_note = (
+                            f"controller died quickly ({life_s:.1f}s) after cmds={recent_cmds}; "
+                            "inspect Big-Before frame and fix logic or write CODE: none"
+                        )
+                        self._controller = None
+                    else:
+                        self._controller.on = False
+                        self._controller.stopped = "scene_change"
 
             if getattr(self.vlm, "enable_autopilot", False):
                 ctl_view = ctl_view_from_bytes(obs.image, crop_box=state.crop_box)
