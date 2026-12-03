@@ -99,7 +99,7 @@ AUTOPILOT_COACH_PROMPT = (
     "- Racing / top-down driving: Left/Right often ROTATE heading rather than strafe; steer along the road angle, reverse briefly if off-road.\n"
     "- Shooter / arena / dodger: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups.\n"
     "- Tutorials / dialogs / menus / game-over: obey on-screen prompt or click Play/Start/Retry immediately.\n"
-    "Reply concisely in this exact format:\n"
+    "Keep internal reasoning brief (<350 words) so replies arrive quickly, then output concisely in this exact format:\n"
     "SCREEN: <menu|playing|game_over|paused + key object>\n"
     "SCORE: <score/money/level or ?>\n"
     "LEARNED: <rules established + what recent inputs changed or failed>\n"

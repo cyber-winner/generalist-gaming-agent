@@ -307,27 +307,30 @@ class Agent:
         allow_periodic: bool = False,
         controller_active: bool = False,
     ) -> None:
-        if not self.vlm.configured or self.vlm.coach_busy or (self.vlm.actor_busy and not controller_active):
+        enable_ap = bool(getattr(self.vlm, "enable_autopilot", False))
+        stateful_coach = bool(getattr(self.vlm, "coach_stateful", False))
+        allow_concurrent = enable_ap or stateful_coach
+        if not self.vlm.configured or self.vlm.coach_busy or (
+            self.vlm.actor_busy and not (controller_active or allow_concurrent)
+        ):
             return
-        # Let Actor run uncontested on the opening turns before starting slow Coach calls.
-        if state.turn < 6 and obs.elapsed_s < 3.0:
+        ctl_alert = enable_ap and bool(state.ctl_note)
+        # Let Actor gather opening movement/diff context before launching routine Coach calls.
+        if obs.elapsed_s < 3.0 and not ctl_alert:
             return
         since_last = obs.elapsed_s - self._last_coach_req_s
         if since_last < self.coach_min_gap_s:
             return
-        enable_ap = bool(getattr(self.vlm, "enable_autopilot", False))
-        stateful_coach = bool(getattr(self.vlm, "coach_stateful", False))
         # Fire Coach every ~6s while an AutoPILOT controller runs, else every coach_interval_s.
         interval = self.coach_ctl_interval_s if controller_active else self.coach_interval_s
-        periodic_due = (allow_periodic or controller_active) and (since_last >= interval)
+        periodic_due = (allow_periodic or controller_active or allow_concurrent) and (since_last >= interval)
         fallback_due = (
             since_last >= max(60.0, self.coach_interval_s * 2.5)
             if self._last_coach_req_s >= 0
             else obs.elapsed_s >= 60.0
         )
-        initial_orientation = state.turn == 6 and not state.coach_notes
+        initial_orientation = (not state.coach_notes) and (self._last_coach_req_s < 0)
         stuck_event = state.noop_streak >= 8 and since_last >= 24.0
-        ctl_alert = enable_ap and bool(state.ctl_note)
         if not (periodic_due or fallback_due or initial_orientation or vis.is_scene_change or stuck_event or ctl_alert):
             return
         need_hist = bool(obs.history) and (not state.coach_notes or vis.is_scene_change)
@@ -711,9 +714,12 @@ class Agent:
             # 2. Active sequence running cleanly -> pre-fetch Actor and skip without interrupting
             prog_left = float(getattr(obs, "program_left_s", 0.0) or 0.0)
             if prog_left > 0.25 and not vis.is_scene_change:
+                allow_concurrent = bool(
+                    getattr(self.vlm, "enable_autopilot", False) or getattr(self.vlm, "coach_stateful", False)
+                )
                 if prog_left <= 1.0 and vlm_ready and not self.vlm.actor_busy:
                     self._maybe_launch_actor(state, obs, vis.step_diff, vis.screen_key)
-                elif prog_left >= 1.8:
+                elif prog_left >= (0.35 if allow_concurrent else 1.8):
                     self._maybe_launch_coach(state, obs, vis, allow_periodic=True)
                 state.record_skip()
                 return self._dispatch(
