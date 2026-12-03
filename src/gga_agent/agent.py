@@ -82,6 +82,7 @@ class Agent:
         self._active_dispatched_act: Action | None = None
         self._last_moving_action: Action | None = None
         self._ctl_offered: bool = False
+        self._ctl_quick_deaths: int = 0
 
     def _update_feedback(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
         last_action = obs.last_action or {}
@@ -270,7 +271,10 @@ class Agent:
                     self._controller.idle_ticks = 0
                     state.ctl_note = ""
             else:
-                if obs.elapsed_s < self.ctl_min_elapsed_s and self._ctl_tracker.me() is None:
+                if self._ctl_quick_deaths >= 2:
+                    self._controller = None
+                    state.ctl_note = "controller failed 2x in this game; disabled CODE in favor of Actor"
+                elif obs.elapsed_s < self.ctl_min_elapsed_s and self._ctl_tracker.me() is None:
                     state.ctl_note = (
                         f"waiting for t>={self.ctl_min_elapsed_s:.0f}s or s.me() lock before installing CODE"
                     )
@@ -394,9 +398,15 @@ class Agent:
                 (not enable_ap)
                 or bool(state.ctl_note)
                 or (state.noop_streak >= 6)
-                or (not controller_active and not self._ctl_offered and obs.elapsed_s >= self.ctl_min_elapsed_s)
+                or (not controller_active and obs.elapsed_s >= self.ctl_min_elapsed_s)
             ),
-            allow_code=(not enable_ap) or (obs.elapsed_s >= self.ctl_min_elapsed_s) or (self._ctl_tracker.me() is not None),
+            allow_code=(
+                (not enable_ap)
+                or (
+                    self._ctl_quick_deaths < 2
+                    and (obs.elapsed_s >= self.ctl_min_elapsed_s or self._ctl_tracker.me() is not None)
+                )
+            ),
         )
         if launched:
             self._last_coach_req_s = obs.elapsed_s
@@ -568,6 +578,7 @@ class Agent:
         ctl.same_n = ctl.same_n + 1 if line == ctl.last else 1
         repeat_cap = 14 if "Mouse" in line else 8
         if ctl.still == 0 and ctl.same_n >= repeat_cap:
+            self._ctl_quick_deaths += 1
             ctl.on = False
             ctl.stopped = f"stuck_repeat {ctl.same_n}x"
             state.ctl_note = (
@@ -693,6 +704,7 @@ class Agent:
                 self._active_dispatched_act = None
                 self._last_moving_action = None
                 self._ctl_offered = False
+                self._ctl_quick_deaths = 0
                 self._ctl_tracker.reset()
                 if is_new_game:
                     self._ctl_tracker.prior = None
@@ -726,6 +738,7 @@ class Agent:
                 if self._controller is not None and self._controller.on:
                     life_s = obs.elapsed_s - self._controller.t0
                     if life_s <= 6.0 and self._controller.n >= 3:
+                        self._ctl_quick_deaths += 1
                         recent_cmds = [c or "(keep)" for c, _ in list(self._controller.trace)[-4:]]
                         state.ctl_note = (
                             f"controller died quickly ({life_s:.1f}s) after cmds={recent_cmds}; "
