@@ -394,7 +394,7 @@ class Agent:
                 (not enable_ap)
                 or bool(state.ctl_note)
                 or (state.noop_streak >= 6)
-                or (not controller_active and obs.elapsed_s >= self.ctl_min_elapsed_s)
+                or (not controller_active and not self._ctl_offered and obs.elapsed_s >= self.ctl_min_elapsed_s)
             ),
             allow_code=(not enable_ap) or (obs.elapsed_s >= self.ctl_min_elapsed_s) or (self._ctl_tracker.me() is not None),
         )
