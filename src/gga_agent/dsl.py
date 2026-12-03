@@ -64,6 +64,38 @@ def _parse_keys_and_buttons(spec: str) -> tuple[list[str], list[str]]:
     return filtered, buttons
 
 
+_BARE_CONTROL_KEYS = {
+    "space",
+    "spacebar",
+    "enter",
+    "return",
+    "tab",
+    "arrowup",
+    "arrowdown",
+    "arrowleft",
+    "arrowright",
+    "up",
+    "down",
+    "left",
+    "right",
+}
+
+
+def has_opposing_dirs(line: str) -> bool:
+    """Return True when opposing movement keys appear across clauses of one command."""
+    found: set[str] = set()
+    for clause in line.split(";"):
+        clean = re.sub(r"[,()=]", " ", clause).strip()
+        parts = clean.split()
+        if not parts:
+            continue
+        cmd = parts[0].lower()
+        if cmd in ("tap", "hold", "press", "key") and len(parts) >= 2:
+            keys, _ = _parse_keys_and_buttons(parts[1])
+            found.update(keys)
+    return any((a in found and b in found) for a, b in _OPPOSING_KEYS.items())
+
+
 def compile_dsl(
     line: str,
     width: int,
@@ -92,38 +124,42 @@ def compile_dsl(
 
     for idx, clause in enumerate(clauses):
         is_last = idx == len(clauses) - 1
+        head = (clause.split(None, 1)[0] if clause else "").lower()
+        if head != "type":
+            clause = re.sub(r"[,()=]", " ", clause)
         parts = clause.split()
         if not parts:
             continue
         cmd = parts[0].lower()
         args = parts[1:]
 
-        if cmd in ("click", "rclick") and len(args) >= 2 and _is_num(args[0]) and _is_num(args[1]):
+        if cmd in ("click", "lclick", "rclick", "rightclick") and len(args) >= 2 and _is_num(args[0]) and _is_num(args[1]):
             px, py = _grid_to_px(float(args[0]), float(args[1]), width, height, crop_box)
-            btn = "right" if cmd == "rclick" else "left"
+            btn = "right" if cmd in ("rclick", "rightclick") else "left"
             steps.append({"x": px, "y": py, "duration_frames": 1})
             steps.append({"buttons": [btn], "x": px, "y": py, "duration_frames": 2})
             steps.append({"keys": [], "buttons": [], "duration_frames": 1})
             end_release_needed = False
 
-        elif cmd == "clicks" and len(args) >= 2 and _is_num(args[0]) and _is_num(args[1]):
+        elif cmd in ("clicks", "dblclick", "doubleclick") and len(args) >= 2 and _is_num(args[0]) and _is_num(args[1]):
             px, py = _grid_to_px(float(args[0]), float(args[1]), width, height, crop_box)
-            count = int(float(args[2])) if len(args) >= 3 and _is_num(args[2]) else 6
-            count = max(1, min(30, count))
+            default_cnt = 2 if cmd in ("dblclick", "doubleclick") else 6
+            count = int(float(args[2])) if len(args) >= 3 and _is_num(args[2]) else default_cnt
+            count = max(1, min(40, count))
             steps.append({"x": px, "y": py, "duration_frames": 1})
             for _ in range(count):
                 steps.append({"buttons": ["left"], "x": px, "y": py, "duration_frames": 1})
                 steps.append({"keys": [], "buttons": [], "x": px, "y": py, "duration_frames": 1})
             end_release_needed = False
 
-        elif cmd == "move" and len(args) >= 2 and _is_num(args[0]) and _is_num(args[1]):
+        elif cmd in ("move", "hover", "aim") and len(args) >= 2 and _is_num(args[0]) and _is_num(args[1]):
             px, py = _grid_to_px(float(args[0]), float(args[1]), width, height, crop_box)
             ms = int(float(args[2])) if len(args) >= 3 and _is_num(args[2]) else 450
             ms = max(50, min(MAX_HOLD_MS, ms))
             steps.append({"x": px, "y": py, "duration_ms": ms})
             end_release_needed = False
 
-        elif cmd == "drag" and len(args) >= 4 and all(_is_num(a) for a in args[:4]):
+        elif cmd in ("drag", "swipe") and len(args) >= 4 and all(_is_num(a) for a in args[:4]):
             x1, y1 = _grid_to_px(float(args[0]), float(args[1]), width, height, crop_box)
             x2, y2 = _grid_to_px(float(args[2]), float(args[3]), width, height, crop_box)
             steps.append({"x": x1, "y": y1, "duration_frames": 1})
@@ -136,7 +172,7 @@ def compile_dsl(
             steps.append({"keys": [], "buttons": [], "duration_frames": 1})
             end_release_needed = False
 
-        elif cmd == "tap" and len(args) >= 1:
+        elif cmd in ("tap", "press", "key") and len(args) >= 1:
             if args[0].lower() in ("key", "keys") and len(args) >= 2:
                 args = args[1:]
             keys, _ = _parse_keys_and_buttons(args[0])
@@ -148,11 +184,18 @@ def compile_dsl(
                 steps.append({"keys": keys, "duration_ms": min(MAX_HOLD_MS, arg_val)})
                 steps.append({"keys": [], "buttons": [], "duration_frames": 1})
             else:
-                count = max(1, min(15, arg_val))
+                count = max(1, min(20, arg_val))
                 for _ in range(count):
                     steps.append({"keys": keys, "duration_frames": 2})
                     steps.append({"keys": [], "buttons": [], "duration_frames": 2})
             end_release_needed = False
+
+        elif cmd in _BARE_CONTROL_KEYS and not args:
+            keys, _ = _parse_keys_and_buttons(parts[0])
+            if keys:
+                steps.append({"keys": keys, "duration_frames": 2})
+                steps.append({"keys": [], "buttons": [], "duration_frames": 2})
+                end_release_needed = False
 
         elif cmd == "hold" and len(args) >= 1:
             if args[0].lower() in ("key", "keys") and len(args) >= 2:

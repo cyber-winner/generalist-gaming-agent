@@ -42,11 +42,11 @@ ACTOR_SYSTEM_PROMPT = (
     "You are a real-time browser game agent (20 FPS, 200ms ticks).\n"
     f"{_DSL_GRAMMAR}\n"
     "Rules:\n"
-    "- Escape menus/game-over screens immediately (click Start/Play/Retry or tap key shown on screen like Space/Enter).\n"
+    "- Escape menus/game-over screens immediately (click Start/Play/Retry/Next or tap key shown like Space/Enter).\n"
     "- Never combine opposing directions (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight, or Left;Right).\n"
-    "- Never idle with `wait` unless waiting out an active cutscene/cooldown; act on targets, tiles, controls, or upgrades.\n"
-    "- Match controls: use `move X Y 500` WITHOUT clicking when steering/aiming pointer (never follow with `click` at the same spot); use `drag X1 Y1 X2 Y2` when pointer must stay held while moving; try Arrow keys (`tap ArrowUp 1`) on sliding grids if clicks fail.\n"
-    "- Use 600-1000ms holds/drags for thrust/drive/bridge/road, 200-400ms for tight steering/rotation, or 1 tap/click on grids. Reply ONE concise DSL command (max 2 clauses, NO prose)."
+    "- Never idle with `wait` unless waiting out an active cutscene/cooldown; act decisively on targets, tiles, controls, or upgrades.\n"
+    "- Match controls: use `move X Y 500` WITHOUT clicking when steering/aiming pointer (never follow with `click` at the same spot); use `drag X1 Y1 X2 Y2` when pointer must stay held while moving; in grid/puzzle/turn-based games one `tap KEY 1` is one move (holding moves only once).\n"
+    "- Use 500-900ms holds/drags (or an open-ended final hold) in fast action games, 200-400ms for tight steering, or `tap`/`click` on grids. Reply ONE concise DSL command line (max 2 clauses, NO prose)."
 )
 
 COACH_SYSTEM_PROMPT = (
@@ -62,27 +62,48 @@ COACH_SYSTEM_PROMPT = (
 )
 
 AUTOPILOT_COACH_EXT = (
-    "\nFor fast real-time games (shooters, dodging, steering, paddle, runners, 2048-merge), VLM latency is too slow. "
-    "Also append `CODE:` with a short Python `def control(s):` running every 0.2s from pixels, returning one DSL line, "
-    "'' to keep input, or 'DONE' to exit. Pixel API (0-999 coords):\n"
-    "  s.me() -> player Blob or None; s.find((r,g,b), tol=30) -> Blobs largest-first (.x,.y,.w,.h,.n,.rgb,.static)\n"
-    "  s.moving(tol=30) -> moving Blobs; s.nearest(blobs, x, y=None); s.dist(a, b); s.pixel(x, y); s.mem (dict); math, random\n"
-    "Skip static blobs when finding enemies. No imports/while loops/comments. Menus/puzzles: `CODE: none`; working ctl: `CODE: keep`."
+    "\nFor fast real-time games (shooters, dodging, steering, paddle/catcher, runners, 2048-merge), VLM latency is too slow. "
+    "Append `CODE:` with a short Python `def control(s):` running every 0.2s from pixels, returning one full DSL line "
+    "(e.g. 'hold a+Mouse 600 300', 'hold ArrowLeft'), '' to keep current input, or 'DONE' to exit. Pixel API (0-999 grid):\n"
+    "  s.me() -> player Blob once tracking locks (COLOURS says `= s.me()`), else None -> find player by RGB!\n"
+    "  s.find((r,g,b), tol=30) -> Blobs largest-first (.x,.y,.w,.h,.n,.rgb,.static); skip `.static` for enemies/targets.\n"
+    "  s.moving(tol=30) -> changed Blobs; s.nearest(blobs, x, y=None); s.dist(a, b); s.pixel(x, y); s.mem (dict); math, random\n"
+    "Rules for `control(s)`:\n"
+    "- Use s.me() when COLOURS identifies it, else find by RGB from COLOURS (tol 30-55). If not found, return '' or fire rather than pinning into a corner.\n"
+    "- NEVER emit oscillating opposing holds in one command (never 'hold d 100; hold a 100' or 'Left;Right').\n"
+    "- Paddle/catcher/steering: return 'hold ArrowLeft' when left of target, 'hold ArrowRight' when right, '' when close.\n"
+    "- Shooter example:\n"
+    "```python\n"
+    "def control(s):\n"
+    "    p = s.me() or s.nearest(s.find((240, 240, 240)), 500, 500)\n"
+    "    foes = [f for f in s.find((200, 40, 40), tol=50) if not f.static]\n"
+    "    if not p or not foes:\n"
+    "        return 'hold Mouse 500 500'\n"
+    "    f = s.nearest(foes, p.x, p.y)\n"
+    "    away = 'a' if f.x > p.x else 'd'\n"
+    "    return f'hold {away}+Mouse {f.x} {f.y}'\n"
+    "```\n"
+    "- CRITICAL: On menus, game-over, dialog tutorials, clicker/idle/upgrade-buyer/strategy games, turn-based puzzles (except 2048-merge), and single-timed-hold timing/bridge games, ALWAYS write `CODE: none`!\n"
+    "- No imports/while loops/comments. To resume or preserve a working controller: `CODE: keep`."
 )
 
 AUTOPILOT_COACH_PROMPT = (
     "You are the strategic coach for a real-time browser game agent. "
     "Analyze the brief, frames, CHANGES diff image, COLOURS blobs, CONTROLLER telemetry, and recent_effects.\n"
     f"{_DSL_GRAMMAR}\n"
-    "Tactics by genre:\n"
-    "- Grids/sliding puzzles (2048, 15-puzzle, sokoban): single `tap` steps (`tap ArrowUp 1`), track zero-effect moves.\n"
-    "- Idle/RTS/strategy/upgrades: click affordable shop/unit/worker buttons proactively; never sit idle with `wait`.\n"
-    "- Arcade/shooter/dodger/steering/runner/timing: prefer a fast 5Hz Python controller (`CODE:`) over slow VLM steering.\n"
+    "Tactics by genre (score tracks best value reached; restart fast on game over and carry learned rules forward):\n"
+    "- Clicker / idle / strategy / tycoon / management: click main action fast (`clicks`), buy affordable upgrades/workers/units, explore panels/tabs; never wait idly or hit Prestige/Reset.\n"
+    "- Tower defence: place towers beside path bends, upgrade strong ones, send next wave early.\n"
+    "- Sliding / merge grids (`2048`, `15-puzzle`, `sokoban`): single `tap` steps (`tap ArrowUp 1`), track zero-effect moves; for 2048-merge lock one corner (e.g. Down/Left).\n"
+    "- Platformer / runner / bridge-timing: move right/up, jump gaps/hazards when close; on hold-to-extend bridges calibrate exact `hold MS`.\n"
+    "- Racing / top-down driving: Left/Right often ROTATE heading rather than strafe; steer along the road angle, reverse briefly if off-road.\n"
+    "- Shooter / arena / dodger: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups.\n"
+    "- Tutorials / dialogs / menus / game-over: obey on-screen prompt or click Play/Start/Retry immediately.\n"
     "Reply concisely in this exact format:\n"
     "SCREEN: <menu|playing|game_over|paused + key object>\n"
-    "SCORE: <score/status or ?>\n"
-    "LEARNED: <what inputs moved/failed and game rules observed>\n"
-    "PLAN: <actionable tactic with 0-999 coords/RGBs>\n"
+    "SCORE: <score/money/level or ?>\n"
+    "LEARNED: <rules established + what recent inputs changed or failed>\n"
+    "PLAN: <concrete tactic with 0-999 coords/RGBs for next 20s>\n"
     "ACT: <one valid DSL command>"
     f"{AUTOPILOT_COACH_EXT}"
 )
@@ -399,7 +420,7 @@ class VLMManager:
             payload["top_p"] = 0.95
             payload["top_k"] = 20
 
-        timeout_s = max(self.coach_timeout_s, 35.0 if use_think else self.coach_timeout_s)
+        timeout_s = max(self.coach_timeout_s, 90.0 if use_think else self.coach_timeout_s)
         try:
             self.total_calls += 1
             resp = self._client.post("/chat/completions", json=payload, timeout=timeout_s)
@@ -545,8 +566,8 @@ class VLMManager:
             try:
                 grid_jpg = annotate_grid_999_jpeg(
                     image_bytes,
-                    max_side=896,
-                    quality=86,
+                    max_side=1024,
+                    quality=88,
                     cursor_xy_999=cursor_xy_999,
                     crop_box=crop_box,
                 )
@@ -661,8 +682,8 @@ class VLMManager:
                     raw_imgs = [big_before_frame[1]] + raw_imgs
                 content: list[dict[str, Any]] = []
                 for idx, raw_jpg in enumerate(raw_imgs):
-                    max_s = 896 if idx == len(raw_imgs) - 1 else 512
-                    ann = annotate_grid_999_jpeg(raw_jpg, max_side=max_s, quality=82, crop_box=crop_box)
+                    max_s = 1024 if idx == len(raw_imgs) - 1 else 512
+                    ann = annotate_grid_999_jpeg(raw_jpg, max_side=max_s, quality=85, crop_box=crop_box)
                     content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(ann)}})
                 diff_note = ""
                 if (self.enable_autopilot or self.coach_stateful) and len(images) >= 2:

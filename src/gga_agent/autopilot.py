@@ -881,6 +881,7 @@ class Controller:
     mem: dict[str, Any] = field(default_factory=dict)
     n: int = 0
     errors: int = 0
+    dsl_errors: int = 0
     still: int = 0
     last: str = ""
     last_t: float = -1e9

@@ -1,7 +1,10 @@
 """Dual-loop Generalist Gaming Agent: System 0 (perception), System 1 (fast control), System 2 (async DSL VLM)."""
 from __future__ import annotations
 
+import collections
+import copy
 import os
+import re
 import time
 from typing import Any
 
@@ -21,7 +24,7 @@ from .autopilot import (
     ctl_still,
     ctl_view_from_bytes,
 )
-from .dsl import compile_dsl
+from .dsl import compile_dsl, has_opposing_dirs
 from .lifecycle import GameState, LifecycleTracker, ProbeRecord
 from .perception import (
     VisualMetrics,
@@ -33,6 +36,15 @@ from .perception import (
 from .protocol_utils import build_sequence, make_click_sequence
 from .vlm_client import VLMManager
 
+_MENU_SCREEN_RE = re.compile(
+    r"title|main menu|start menu|pause menu|game menu|menu screen|on the menu|"
+    r"start screen|splash|press (any key|a key|space|enter|start)|"
+    r"click (to |on )?(start|play|begin|continue)|tap to (start|play)|"
+    r"play button|start button|game ?over|you (died|lose|lost)|try again|retry|"
+    r"continue\?|paused|level (complete|cleared|select)|stage clear|victory|you win|loading",
+    re.I,
+)
+
 
 class Agent:
     """Real-time generalist game agent supporting offline VLM and fast reflex fallback."""
@@ -43,6 +55,7 @@ class Agent:
         self.actor_wait_s = float(os.environ.get("GGA_ACTOR_WAIT_S", "1.20"))
         self.actor_moving_wait_s = float(os.environ.get("GGA_ACTOR_MOVING_WAIT_S", "0.32"))
         self.coach_interval_s = float(os.environ.get("GGA_COACH_INTERVAL_S", "24.0"))
+        self.coach_ctl_interval_s = float(os.environ.get("GGA_COACH_CTL_INTERVAL_S", "6.0"))
         self.coach_min_gap_s = float(os.environ.get("GGA_COACH_MIN_GAP_S", "12.0"))
         self._prev_raw_jpeg: bytes | None = None
         self._last_opener_tried: str | None = None
@@ -63,6 +76,10 @@ class Agent:
         self._ctl_prev: np.ndarray | None = None
         self._last_ran_cmd: str = ""
         self._last_ran_mode: str = ""
+        self._coach_journal: collections.deque[str] = collections.deque(maxlen=4)
+        self._prev_dispatched_act: Action | None = None
+        self._active_dispatched_act: Action | None = None
+        self._last_moving_action: Action | None = None
 
     def _update_feedback(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
         last_action = obs.last_action or {}
@@ -92,6 +109,11 @@ class Agent:
 
         self._active_opener_tried = None if refused else self._last_opener_tried
         self._last_opener_tried = None
+
+        if not refused and self._active_dispatched_act is not None and vis.step_diff >= 1.5:
+            self._last_moving_action = self._active_dispatched_act
+        self._active_dispatched_act = None if refused else self._prev_dispatched_act
+        self._prev_dispatched_act = None
 
         state.record_effect(
             obs.elapsed_s,
@@ -221,6 +243,9 @@ class Agent:
             return
         state.coach_goal = adv.plan
         state.coach_notes = f"[{adv.screen_state} | score={adv.score_text}] LEARNED: {adv.learned} | PLAN: {adv.plan}"
+        self._coach_journal.append(
+            f"t={obs.elapsed_s:.0f}s [{adv.screen_state} score={adv.score_text}] {adv.learned[:95]} -> {adv.plan[:140]}"
+        )
         state.coach_updated_elapsed_s = obs.elapsed_s
         state.coach_scene_hash = adv.scene_hash
         code_raw = (getattr(adv, "code_text", "") or "").strip()
@@ -235,6 +260,8 @@ class Agent:
                     self._controller.renewed = obs.elapsed_s
                     self._controller.stopped = ""
                     self._controller.err = ""
+                    self._controller.errors = 0
+                    self._controller.dsl_errors = 0
                     state.ctl_note = ""
             else:
                 fn, err = compile_controller(code_raw)
@@ -290,8 +317,9 @@ class Agent:
             return
         enable_ap = bool(getattr(self.vlm, "enable_autopilot", False))
         stateful_coach = bool(getattr(self.vlm, "coach_stateful", False))
-        # Fire Coach for orientation, scene changes, controller updates, periodic windows, or stalls.
-        periodic_due = (allow_periodic or controller_active) and (since_last >= self.coach_interval_s)
+        # Fire Coach every ~6s while an AutoPILOT controller runs, else every coach_interval_s.
+        interval = self.coach_ctl_interval_s if controller_active else self.coach_interval_s
+        periodic_due = (allow_periodic or controller_active) and (since_last >= interval)
         fallback_due = (
             since_last >= max(60.0, self.coach_interval_s * 2.5)
             if self._last_coach_req_s >= 0
@@ -331,7 +359,7 @@ class Agent:
             images=imgs,
             probe_report=probe_summary or "none yet",
             effect_log=state.effect_log,
-            prev_notes=state.coach_notes,
+            prev_notes="\n".join(self._coach_journal) or state.coach_notes,
             crop_box=state.crop_box,
             palette_report=palette_report,
             controller_status=controller_status,
@@ -463,6 +491,15 @@ class Agent:
             skip_act = Action("skip", {}, {**meta, "mode": "ctl_keep", "ctl": (ctl.last or "keep")[:60]})
             return self._dispatch(state, obs, vis, skip_act, launch_coach=False)
 
+        if has_opposing_dirs(line):
+            ctl.dsl_errors += 1
+            ctl.err = f"bad DSL: opposing directions in {line[:40]}"
+            if ctl.dsl_errors >= CTL_MAX_ERR:
+                ctl.on = False
+                ctl.stopped = "bad DSL (opposing)"
+                state.ctl_note = ctl.err
+            return None
+
         default_hold_ms = int(os.environ.get("GGA_DEFAULT_HOLD_MS", "1400"))
         compiled = compile_dsl(
             line,
@@ -473,15 +510,16 @@ class Agent:
             crop_box=state.crop_box,
         )
         if compiled is None:
-            ctl.errors += 1
+            ctl.dsl_errors += 1
             ctl.err = f"bad DSL: {line[:60]}"
-            if ctl.errors >= CTL_MAX_ERR:
+            if ctl.dsl_errors >= CTL_MAX_ERR:
                 ctl.on = False
                 ctl.stopped = "bad DSL"
                 state.ctl_note = ctl.err
             return None
 
         ctl.errors = 0
+        ctl.dsl_errors = 0
         ctl.last = line
         ctl.last_t = obs.elapsed_s
         state.record_action(f"ctl:{line[:40]}", vis.screen_key)
@@ -504,6 +542,7 @@ class Agent:
         self._prev_raw_jpeg = obs.image
         self._prev_elapsed_s = obs.elapsed_s
         mode = str((act.meta or {}).get("mode", ""))
+        self._prev_dispatched_act = act if (act.tool != "skip" and mode == "vlm_actor") else None
         if act.tool != "skip":
             self._last_ran_cmd = self._action_cmd_hint(act)
         elif float(getattr(obs, "program_left_s", 0.0) or 0.0) <= 0.1:
@@ -592,6 +631,10 @@ class Agent:
                 self._ctl_prev = None
                 self._last_ran_cmd = ""
                 self._last_ran_mode = ""
+                self._coach_journal.clear()
+                self._prev_dispatched_act = None
+                self._active_dispatched_act = None
+                self._last_moving_action = None
                 self._ctl_tracker.reset()
                 if is_new_game:
                     self._ctl_tracker.prior = None
@@ -751,16 +794,28 @@ class Agent:
                     )
 
             # 5. Fast System 1 reflex fallback (also breaks fixed-point VLM repeat stalls)
+            in_menu_or_open = (
+                (not state.opening_escaped)
+                or obs.elapsed_s <= 15.0
+                or bool(_MENU_SCREEN_RE.search(state.coach_notes))
+            )
+            if vlm_ready and not stagnant_repeat and not in_menu_or_open and self._last_moving_action is not None and state.noop_streak < 3:
+                mv = self._last_moving_action
+                rep_act = Action(mv.tool, copy.deepcopy(mv.params), {**meta, "mode": "repeat_moving"})
+                state.record_action("repeat_moving", vis.screen_key)
+                return self._dispatch(state, obs, vis, rep_act)
+
             if stagnant_repeat:
                 state.noop_streak = 0
+                use_unstuck = vis.step_diff < 1.5 and (in_menu_or_open or state.noop_streak >= 8)
                 act = (
                     self._opener_or_unstuck_action(state, obs, meta)
-                    if vis.step_diff < 1.5
+                    if use_unstuck
                     else self._reflex_explore_action(state, obs, meta)
                 )
                 return self._dispatch(state, obs, vis, act)
 
-            if state.probe_queue:
+            if state.probe_queue and (not vlm_ready or in_menu_or_open):
                 probe = self._probe_action(state, meta)
                 if probe is not None:
                     return self._dispatch(state, obs, vis, probe)
