@@ -41,22 +41,22 @@ ACTOR_SYSTEM_PROMPT = (
     "You are a real-time browser game agent (20 FPS, 200ms ticks).\n"
     f"{_DSL_GRAMMAR}\n"
     "Rules:\n"
-    "- Escape menus/game-over screens immediately (click Start/Play/Retry or tap key shown on screen like Space/Enter/r).\n"
-    "- Never combine opposing directions (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight).\n"
-    "- Match input style to controls: use `move X Y 500` WITHOUT clicking when controls say ONLY move mouse; use `drag X1 Y1 X2 Y2` when pointer must stay held while moving (road-shaping/pulse sweeps); for sliding grids try Arrow keys (`tap ArrowUp 1`) if clicking fails.\n"
-    "- Commit to purposeful 500-1200ms holds/drags for thrust/bridge/dig/road games, 300-450ms ONLY for tight steering, or 1 crisp tap/click on turn-based grids. Reply ONE line starting directly with a DSL command (NO prose)."
+    "- Escape menus/game-over screens immediately (click Start/Play/Retry or tap key shown on screen like Space/Enter).\n"
+    "- Never combine opposing directions (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight, or Left;Right).\n"
+    "- Match controls: use `move X Y 500` WITHOUT clicking when steering/aiming pointer (never follow with `click` at the same spot); use `drag X1 Y1 X2 Y2` when pointer must stay held while moving; try Arrow keys (`tap ArrowUp 1`) on sliding grids if clicks fail.\n"
+    "- Use 600-1000ms holds/drags for thrust/drive/bridge/road, 200-400ms for tight steering/rotation, or 1 tap/click on grids. Reply ONE concise DSL command (max 2 clauses, NO prose)."
 )
 
 COACH_SYSTEM_PROMPT = (
     "You are the strategic coach for a real-time browser game agent. "
     "Analyze the brief, frames (last is NOW), and input/diff log.\n"
     f"{_DSL_GRAMMAR}\n"
-    "Reply in 5 terse lines (<6 words per line):\n"
+    "Reply in 5 ultra-terse lines (<5 words per line):\n"
     "SCREEN: <menu|playing|game_over|paused + key object>\n"
     "SCORE: <score/status or ?>\n"
     "LEARNED: <what worked vs failed>\n"
-    "PLAN: <concise tactic + 0-999 coords>\n"
-    "ACT: <one short DSL command now>"
+    "PLAN: <tactic + 0-999 coords>\n"
+    "ACT: <one short DSL command>"
 )
 
 
@@ -179,8 +179,8 @@ class VLMManager:
         self.model = os.environ.get("GGA_VLM_MODEL", "flashnext").strip()
         self.coach_model = os.environ.get("GGA_COACH_MODEL", self.model).strip()
         self.api_key = os.environ.get("GGA_VLM_API_KEY", "EMPTY").strip()
-        self.actor_max_tokens = int(os.environ.get("GGA_ACTOR_MAX_TOKENS", "42"))
-        self.coach_max_tokens = int(os.environ.get("GGA_COACH_MAX_TOKENS", "84"))
+        self.actor_max_tokens = int(os.environ.get("GGA_ACTOR_MAX_TOKENS", "34"))
+        self.coach_max_tokens = int(os.environ.get("GGA_COACH_MAX_TOKENS", "56"))
         self.actor_timeout_s = float(os.environ.get("GGA_ACTOR_TIMEOUT_S", "4.0"))
         self.coach_timeout_s = float(os.environ.get("GGA_COACH_TIMEOUT_S", "12.0"))
         self.disable_thinking = os.environ.get("GGA_DISABLE_THINKING", "1").strip() in {"1", "true", "yes"}
@@ -355,7 +355,7 @@ class VLMManager:
                     extra = f" Failed inputs: {noops[-4:]}" if noops else ""
                     warns.append(
                         f"WARNING: screen unchanged for {noop_streak} turns;{extra} "
-                        "check HUD for Press R/Start/Retry or switch target/key completely."
+                        "switch direction, target, or input type completely."
                     )
                 elif len(noops) >= 3:
                     warns.append(f"NOTE: zero effect from {noops[-3:]}; prefer other targets/keys.")
