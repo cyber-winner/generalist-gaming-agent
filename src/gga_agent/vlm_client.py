@@ -14,8 +14,9 @@ import httpx
 
 from gga.protocol import Action
 
+from .autopilot import extract_controller_source
 from .dsl import compile_dsl
-from .perception import annotate_grid_999_jpeg
+from .perception import annotate_grid_999_jpeg, make_diff_image_jpeg
 from .protocol_utils import validate_safe_action
 
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.S)
@@ -43,6 +44,7 @@ ACTOR_SYSTEM_PROMPT = (
     "Rules:\n"
     "- Escape menus/game-over screens immediately (click Start/Play/Retry or tap key shown on screen like Space/Enter).\n"
     "- Never combine opposing directions (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight, or Left;Right).\n"
+    "- Never idle with `wait` unless waiting out an active cutscene/cooldown; act on targets, tiles, controls, or upgrades.\n"
     "- Match controls: use `move X Y 500` WITHOUT clicking when steering/aiming pointer (never follow with `click` at the same spot); use `drag X1 Y1 X2 Y2` when pointer must stay held while moving; try Arrow keys (`tap ArrowUp 1`) on sliding grids if clicks fail.\n"
     "- Use 600-1000ms holds/drags for thrust/drive/bridge/road, 200-400ms for tight steering/rotation, or 1 tap/click on grids. Reply ONE concise DSL command (max 2 clauses, NO prose)."
 )
@@ -57,6 +59,32 @@ COACH_SYSTEM_PROMPT = (
     "LEARNED: <what worked vs failed>\n"
     "PLAN: <tactic + 0-999 coords>\n"
     "ACT: <one short DSL command>"
+)
+
+AUTOPILOT_COACH_EXT = (
+    "\nFor fast real-time games (shooters, dodging, steering, paddle, runners, 2048-merge), VLM latency is too slow. "
+    "Also append `CODE:` with a short Python `def control(s):` running every 0.2s from pixels, returning one DSL line, "
+    "'' to keep input, or 'DONE' to exit. Pixel API (0-999 coords):\n"
+    "  s.me() -> player Blob or None; s.find((r,g,b), tol=30) -> Blobs largest-first (.x,.y,.w,.h,.n,.rgb,.static)\n"
+    "  s.moving(tol=30) -> moving Blobs; s.nearest(blobs, x, y=None); s.dist(a, b); s.pixel(x, y); s.mem (dict); math, random\n"
+    "Skip static blobs when finding enemies. No imports/while loops/comments. Menus/puzzles: `CODE: none`; working ctl: `CODE: keep`."
+)
+
+AUTOPILOT_COACH_PROMPT = (
+    "You are the strategic coach for a real-time browser game agent. "
+    "Analyze the brief, frames, CHANGES diff image, COLOURS blobs, CONTROLLER telemetry, and recent_effects.\n"
+    f"{_DSL_GRAMMAR}\n"
+    "Tactics by genre:\n"
+    "- Grids/sliding puzzles (2048, 15-puzzle, sokoban): single `tap` steps (`tap ArrowUp 1`), track zero-effect moves.\n"
+    "- Idle/RTS/strategy/upgrades: click affordable shop/unit/worker buttons proactively; never sit idle with `wait`.\n"
+    "- Arcade/shooter/dodger/steering/runner/timing: prefer a fast 5Hz Python controller (`CODE:`) over slow VLM steering.\n"
+    "Reply concisely in this exact format:\n"
+    "SCREEN: <menu|playing|game_over|paused + key object>\n"
+    "SCORE: <score/status or ?>\n"
+    "LEARNED: <what inputs moved/failed and game rules observed>\n"
+    "PLAN: <actionable tactic with 0-999 coords/RGBs>\n"
+    "ACT: <one valid DSL command>"
+    f"{AUTOPILOT_COACH_EXT}"
 )
 
 
@@ -108,6 +136,7 @@ def parse_actor_reply(
     width: int,
     height: int,
     meta: dict[str, Any] | None = None,
+    crop_box: tuple[int, int, int, int] | None = None,
 ) -> tuple[Action, str] | None:
     """Parse either compact DSL command line or JSON tool reply into a validated Action."""
     cleaned = re.sub(r"(?s)<think>.*?</think>", "", raw_text).strip()
@@ -122,7 +151,7 @@ def parse_actor_reply(
     )
     if first_line and not first_line.startswith("{"):
         default_hold_ms = int(os.environ.get("GGA_DEFAULT_HOLD_MS", "1400"))
-        act = compile_dsl(first_line, width, height, default_hold_ms=default_hold_ms, meta=meta)
+        act = compile_dsl(first_line, width, height, default_hold_ms=default_hold_ms, meta=meta, crop_box=crop_box)
         if act is not None:
             return act, first_line[:100]
 
@@ -136,16 +165,27 @@ def parse_actor_reply(
 
 
 def parse_coach_reply(raw_text: str) -> dict[str, str]:
-    """Parse 5-line SCREEN/SCORE/LEARNED/PLAN/ACT coach output."""
+    """Parse 5-line SCREEN/SCORE/LEARNED/PLAN/ACT and optional CODE block coach output."""
     cleaned = re.sub(r"(?s)<think>.*?</think>", "", raw_text).strip()
-    fields = {"SCREEN": "", "SCORE": "", "LEARNED": "", "PLAN": "", "ACT": ""}
-    for line in cleaned.splitlines():
+    fields = {"SCREEN": "", "SCORE": "", "LEARNED": "", "PLAN": "", "ACT": "", "CODE": ""}
+    lines = cleaned.splitlines()
+    for idx, line in enumerate(lines):
         if ":" not in line:
             continue
         k, v = line.split(":", 1)
-        ku = k.strip().upper()
-        if ku in fields:
-            fields[ku] = v.strip()
+        ku = k.strip().strip("*").upper()
+        if ku not in fields:
+            continue
+        if ku == "CODE":
+            rest = v.strip()
+            low = rest.lower()
+            if low in ("none", "keep", "off"):
+                fields["CODE"] = low
+            else:
+                src = extract_controller_source(rest + "\n" + "\n".join(lines[idx + 1 :]))
+                fields["CODE"] = src or rest
+            break
+        fields[ku] = v.strip()
     return fields
 
 
@@ -169,6 +209,50 @@ class CoachAdvice:
     game_index: int
     elapsed_s: float
     scene_hash: str
+    crop_box: tuple[int, int, int, int] | None = None
+    code_text: str = ""
+
+
+class CoachConvo:
+    """Per-game stateful Coach conversation preserving reasoning prefix for KV reuse."""
+
+    def __init__(self, trim_tokens: int = 40000, keep_pairs: int = 3) -> None:
+        self.trim_tokens = trim_tokens
+        self.keep_pairs = keep_pairs
+        self.messages: list[dict[str, Any]] = []
+        self.turns: int = 0
+        self.tokens: int = 0
+        self.think_in_content: bool = False
+
+    def add(self, user_msg: dict[str, Any], reply_text: str, thought: str, total_tokens: int) -> None:
+        assistant: dict[str, Any] = {"role": "assistant", "content": reply_text}
+        if thought:
+            if self.think_in_content:
+                assistant["content"] = f"<think>\n{thought}\n</think>\n\n{reply_text}"
+            else:
+                assistant["reasoning_content"] = thought
+        self.messages.extend([user_msg, assistant])
+        self.turns += 1
+        self.tokens = total_tokens
+
+    def maybe_trim(self, head_summary: str) -> None:
+        if self.tokens < self.trim_tokens or len(self.messages) < 2 * (self.keep_pairs + 1):
+            return
+        kept = json.loads(json.dumps(self.messages[-2 * self.keep_pairs :]))
+        for m in kept[:-2]:
+            if m.get("role") == "user" and isinstance(m.get("content"), list):
+                m["content"] = [p for p in m["content"] if p.get("type") == "text"]
+        first = kept[0]
+        prefix = f"{head_summary}\n(Earlier turns omitted; build on your prior conclusions.)\n\n"
+        if isinstance(first.get("content"), list):
+            for part in first["content"]:
+                if part.get("type") == "text":
+                    part["text"] = prefix + part["text"]
+                    break
+        else:
+            first["content"] = prefix + str(first.get("content", ""))
+        self.messages = kept
+        self.tokens = 0
 
 
 class VLMManager:
@@ -184,6 +268,10 @@ class VLMManager:
         self.actor_timeout_s = float(os.environ.get("GGA_ACTOR_TIMEOUT_S", "4.0"))
         self.coach_timeout_s = float(os.environ.get("GGA_COACH_TIMEOUT_S", "12.0"))
         self.disable_thinking = os.environ.get("GGA_DISABLE_THINKING", "1").strip() in {"1", "true", "yes"}
+        self.coach_think_tokens = int(os.environ.get("GGA_COACH_THINK_TOKENS", "0"))
+        self.coach_stateful = os.environ.get("GGA_COACH_STATEFUL", "0").strip() in {"1", "true", "yes"}
+        self.enable_autopilot = os.environ.get("GGA_ENABLE_AUTOPILOT", "0").strip() in {"1", "true", "yes"}
+        self._coach_convo = CoachConvo()
 
         self._lock = threading.Lock()
         self._actor_busy = False
@@ -228,6 +316,22 @@ class VLMManager:
             self._server_up = False
         return self._server_up
 
+    def _post_chat_raw(self, payload: dict[str, Any], timeout_s: float) -> dict[str, Any] | None:
+        if self._client is None:
+            return None
+        try:
+            self.total_calls += 1
+            resp = self._client.post("/chat/completions", json=payload, timeout=timeout_s)
+            resp.raise_for_status()
+            self._consecutive_errors = 0
+            return resp.json()
+        except Exception as exc:
+            self._consecutive_errors += 1
+            self.last_error = repr(exc)[:100]
+            if self._consecutive_errors >= 5:
+                self._server_up = False
+            return None
+
     def _chat_text(
         self,
         model: str,
@@ -236,8 +340,6 @@ class VLMManager:
         timeout_s: float,
         stop: list[str] | None = None,
     ) -> str | None:
-        if self._client is None:
-            return None
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -248,26 +350,124 @@ class VLMManager:
             payload["stop"] = stop
         if self.disable_thinking:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
+        data = self._post_chat_raw(payload, timeout_s)
+        if not data:
+            return None
+        msg = data["choices"][0]["message"]
+        raw_text = (msg.get("content") or msg.get("reasoning_content") or "").strip()
+        if raw_text:
+            self.total_ok += 1
+            self.last_error = ""
+        else:
+            self.last_error = "empty_reply"
+        return raw_text
+
+    def _chat_coach(
+        self,
+        sys_prompt: str,
+        brief_text: str,
+        user_content: list[dict[str, Any]],
+        head_summary: str,
+    ) -> str | None:
+        if self.coach_think_tokens <= 0 and not self.coach_stateful:
+            messages = [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": brief_text},
+                {"role": "user", "content": user_content},
+            ]
+            return self._chat_text(self.coach_model, messages, self.coach_max_tokens, self.coach_timeout_s)
+
+        if self._client is None:
+            return None
+        convo = self._coach_convo
+        user_msg: dict[str, Any] = {
+            "role": "user",
+            "content": user_content if convo.turns else ([{"type": "text", "text": brief_text + "\n"}] + user_content),
+        }
+        convo.maybe_trim(head_summary)
+        hist = convo.messages if self.coach_stateful else []
+        messages = [{"role": "system", "content": sys_prompt}] + hist + [user_msg]
+        use_think = self.coach_think_tokens > 0
+        payload: dict[str, Any] = {
+            "model": self.coach_model,
+            "messages": messages,
+            "max_tokens": (self.coach_think_tokens if use_think else 0) + self.coach_max_tokens,
+            "temperature": 0.6 if use_think else 0.0,
+            "chat_template_kwargs": {"enable_thinking": use_think, "preserve_thinking": True},
+        }
+        if use_think:
+            payload["top_p"] = 0.95
+            payload["top_k"] = 20
+
+        timeout_s = max(self.coach_timeout_s, 35.0 if use_think else self.coach_timeout_s)
         try:
             self.total_calls += 1
             resp = self._client.post("/chat/completions", json=payload, timeout=timeout_s)
             resp.raise_for_status()
             data = resp.json()
-            msg = data["choices"][0]["message"]
-            raw_text = (msg.get("content") or msg.get("reasoning_content") or "").strip()
             self._consecutive_errors = 0
-            if raw_text:
-                self.total_ok += 1
-                self.last_error = ""
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (400, 422) and hist and not convo.think_in_content:
+                convo.think_in_content = True
+                for m in convo.messages:
+                    rc = m.pop("reasoning_content", None)
+                    if rc:
+                        m["content"] = f"<think>\n{rc}\n</think>\n\n{m.get('content', '')}"
+                payload["messages"] = [{"role": "system", "content": sys_prompt}] + convo.messages + [user_msg]
+                data = self._post_chat_raw(payload, timeout_s)
             else:
-                self.last_error = "empty_reply"
-            return raw_text
+                convo.tokens = 10**9
+                self.last_error = repr(exc)[:100]
+                return None
         except Exception as exc:
+            convo.tokens = 10**9
             self._consecutive_errors += 1
             self.last_error = repr(exc)[:100]
-            if self._consecutive_errors >= 5:
-                self._server_up = False
             return None
+
+        if not data:
+            convo.tokens = 10**9
+            return None
+        choice = data["choices"][0]
+        msg = choice.get("message") or {}
+        raw_content = msg.get("content") or ""
+        thought = (msg.get("reasoning_content") or "").strip()
+        if not thought and "<think>" in raw_content:
+            m_think = re.search(r"(?s)<think>(.*?)(?:</think>|$)", raw_content)
+            if m_think:
+                thought = m_think.group(1).strip()
+        out = re.sub(r"(?s)<think>.*?(?:</think>|$)", "", raw_content).strip()
+        usage = data.get("usage") or {}
+        tot_toks = int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
+
+        if use_think and (not out or choice.get("finish_reason") == "length" or "SCREEN" not in out.upper()):
+            fb_user = json.loads(json.dumps(user_msg))
+            fb_user["content"][-1]["text"] += (
+                f"\n\nANALYSIS SO FAR:\n{thought[-2500:]}\nReply concisely in the required format."
+            )
+            fb_msgs = [{"role": "system", "content": sys_prompt}] + hist + [fb_user]
+            fb_data = self._post_chat_raw(
+                {
+                    "model": self.coach_model,
+                    "messages": fb_msgs,
+                    "max_tokens": self.coach_max_tokens,
+                    "temperature": 0.0,
+                    "chat_template_kwargs": {"enable_thinking": False, "preserve_thinking": True},
+                },
+                max(self.coach_timeout_s, 20.0),
+            )
+            if fb_data:
+                fb_raw = (fb_data["choices"][0].get("message") or {}).get("content") or ""
+                out = re.sub(r"(?s)<think>.*?(?:</think>|$)", "", fb_raw).strip()
+                fb_u = fb_data.get("usage") or {}
+                tot_toks = max(tot_toks, int(fb_u.get("prompt_tokens") or 0) + int(fb_u.get("completion_tokens") or 0))
+
+        if out:
+            self.total_ok += 1
+            self.last_error = ""
+            if self.coach_stateful:
+                convo.add(user_msg, out, thought, tot_toks)
+        return out or None
 
     def reset_epoch(self) -> None:
         """Invalidate any buffered or in-flight decisions from before a game boundary or reload."""
@@ -275,6 +475,7 @@ class VLMManager:
             self._min_valid_wall_t = time.monotonic()
             self._latest_actor = None
             self._latest_coach = None
+            self._coach_convo = CoachConvo()
 
     def pop_actor_decision(self, game_index: int, max_age_s: float = 2.0) -> ActorDecision | None:
         with self._lock:
@@ -287,7 +488,7 @@ class VLMManager:
             return None
         return dec
 
-    def pop_coach_advice(self, game_index: int, cur_elapsed_s: float, max_game_lag_s: float = 14.0) -> CoachAdvice | None:
+    def pop_coach_advice(self, game_index: int, cur_elapsed_s: float, max_game_lag_s: float = 45.0) -> CoachAdvice | None:
         with self._lock:
             adv = self._latest_coach
             if adv is None:
@@ -328,6 +529,8 @@ class VLMManager:
         last_dsl: str = "",
         cursor_xy_999: tuple[int, int] | None = None,
         recent_noops: list[str] | None = None,
+        dead_on_screen: list[str] | None = None,
+        crop_box: tuple[int, int, int, int] | None = None,
     ) -> bool:
         if not self.check_ready():
             return False
@@ -341,16 +544,21 @@ class VLMManager:
             t0 = time.monotonic()
             try:
                 grid_jpg = annotate_grid_999_jpeg(
-                    image_bytes, max_side=896, quality=86, cursor_xy_999=cursor_xy_999
+                    image_bytes,
+                    max_side=896,
+                    quality=86,
+                    cursor_xy_999=cursor_xy_999,
+                    crop_box=crop_box,
                 )
                 content: list[dict[str, Any]] = []
                 if prev_image_bytes is not None:
-                    prev_jpg = annotate_grid_999_jpeg(prev_image_bytes, max_side=512, quality=72)
+                    prev_jpg = annotate_grid_999_jpeg(prev_image_bytes, max_side=512, quality=72, crop_box=crop_box)
                     content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(prev_jpg)}})
                 content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(grid_jpg)}})
 
                 warns: list[str] = []
                 noops = list(recent_noops or [])
+                dead_here = list(dead_on_screen or [])
                 if noop_streak >= 3:
                     extra = f" Failed inputs: {noops[-4:]}" if noops else ""
                     warns.append(
@@ -359,6 +567,8 @@ class VLMManager:
                     )
                 elif len(noops) >= 3:
                     warns.append(f"NOTE: zero effect from {noops[-3:]}; prefer other targets/keys.")
+                if dead_here:
+                    warns.append(f"AVOID dead inputs on this screen: {dead_here[-4:]}")
                 if repeat_count >= 3 and last_dsl:
                     warns.append(f"WARNING: repeated `{last_dsl}` {repeat_count}x; pick a DIFFERENT command/coords.")
                 warn = ("\n".join(warns) + "\n") if warns else ""
@@ -393,7 +603,7 @@ class VLMManager:
                     stop=["\n"],
                 )
                 if raw:
-                    parsed = parse_actor_reply(raw, width, height)
+                    parsed = parse_actor_reply(raw, width, height, crop_box=crop_box)
                     if parsed is not None:
                         act, summary = parsed
                         dec = ActorDecision(
@@ -430,6 +640,11 @@ class VLMManager:
         probe_report: str,
         effect_log: list[str],
         prev_notes: str,
+        crop_box: tuple[int, int, int, int] | None = None,
+        palette_report: str = "",
+        controller_status: str = "",
+        ctl_note: str = "",
+        big_before_frame: tuple[float, bytes] | None = None,
     ) -> bool:
         if not self.check_ready():
             return False
@@ -441,28 +656,43 @@ class VLMManager:
 
         def _worker() -> None:
             try:
+                raw_imgs = list(images[-2:])
+                if big_before_frame is not None and raw_imgs:
+                    raw_imgs = [big_before_frame[1]] + raw_imgs
                 content: list[dict[str, Any]] = []
-                for idx, raw_jpg in enumerate(images[-3:]):
-                    max_s = 896 if idx == len(images[-3:]) - 1 else 512
-                    ann = annotate_grid_999_jpeg(raw_jpg, max_side=max_s, quality=82)
+                for idx, raw_jpg in enumerate(raw_imgs):
+                    max_s = 896 if idx == len(raw_imgs) - 1 else 512
+                    ann = annotate_grid_999_jpeg(raw_jpg, max_side=max_s, quality=82, crop_box=crop_box)
                     content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(ann)}})
-                content.append(
-                    {
-                        "type": "text",
-                        "text": (
-                            f"t={elapsed_s:.1f}s viewport={width}x{height}\n"
-                            f"probed_keys={probe_report}\n"
-                            f"recent_effects={effect_log[-10:]}\n"
-                            f"prev_notes={prev_notes or 'none'}"
-                        ),
-                    }
+                diff_note = ""
+                if (self.enable_autopilot or self.coach_stateful) and len(images) >= 2:
+                    diff_jpg = make_diff_image_jpeg(images[-2], images[-1], crop_box=crop_box)
+                    if diff_jpg is not None:
+                        content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(diff_jpg)}})
+                        diff_note = "\nLast image highlights changed pixels in color on dark grey."
+                if big_before_frame is not None:
+                    diff_note += f"\nFirst image is frame at t={big_before_frame[0]:.1f}s right before scene change."
+                extra_blocks: list[str] = []
+                if palette_report:
+                    extra_blocks.append(f"COLOURS:\n{palette_report}")
+                if controller_status:
+                    extra_blocks.append(f"CONTROLLER:\n{controller_status}")
+                if ctl_note:
+                    extra_blocks.append(f"CTL_NOTE: {ctl_note}")
+                extra_str = ("\n" + "\n".join(extra_blocks)) if extra_blocks else ""
+                state_txt = (
+                    f"t={elapsed_s:.1f}s viewport={width}x{height}\n"
+                    f"probed_keys={probe_report}\n"
+                    f"recent_effects={effect_log[-10:]}\n"
+                    f"prev_notes={prev_notes or 'none'}{extra_str}{diff_note}"
                 )
-                messages = [
-                    {"role": "system", "content": COACH_SYSTEM_PROMPT},
-                    {"role": "user", "content": f"Goal: {description}\nControls: {controls}"},
-                    {"role": "user", "content": content},
-                ]
-                raw = self._chat_text(self.coach_model, messages, self.coach_max_tokens, self.coach_timeout_s)
+                content.append({"type": "text", "text": state_txt})
+                sys_prompt = (
+                    AUTOPILOT_COACH_PROMPT if self.enable_autopilot else COACH_SYSTEM_PROMPT
+                )
+                brief_text = f"Goal: {description}\nControls: {controls}"
+                head_summary = f"{brief_text}\nNotes: {prev_notes or 'none'}"
+                raw = self._chat_coach(sys_prompt, brief_text, content, head_summary)
                 if raw:
                     fields = parse_coach_reply(raw)
                     adv = CoachAdvice(
@@ -474,6 +704,8 @@ class VLMManager:
                         game_index=game_index,
                         elapsed_s=elapsed_s,
                         scene_hash=scene_hash,
+                        crop_box=crop_box,
+                        code_text=fields.get("CODE", ""),
                     )
                     with self._lock:
                         if req_start_t >= self._min_valid_wall_t:

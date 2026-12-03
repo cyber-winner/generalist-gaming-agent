@@ -5,11 +5,31 @@ import os
 import time
 from typing import Any
 
+import numpy as np
+
 from gga.protocol import Action, Observation, ToolSpec, fallback_action
 
+from .autopilot import (
+    CTL_MAX_ERR,
+    CTL_MAX_S,
+    CTL_RESEND_S,
+    CTL_STILL,
+    Controller,
+    CtlTracker,
+    compile_controller,
+    ctl_palette,
+    ctl_still,
+    ctl_view_from_bytes,
+)
 from .dsl import compile_dsl
 from .lifecycle import GameState, LifecycleTracker, ProbeRecord
-from .perception import VisualMetrics, compute_visual_metrics, find_salient_targets
+from .perception import (
+    VisualMetrics,
+    compute_visual_metrics,
+    find_salient_targets,
+    inspect_game_crop,
+    px_to_grid_999,
+)
 from .protocol_utils import build_sequence, make_click_sequence
 from .vlm_client import VLMManager
 
@@ -32,10 +52,17 @@ class Agent:
         self._explore_idx: int = 0
         self._last_coach_req_s: float = -999.0
         self._pending_coach_act: Action | None = None
-        self._last_ptr_999: tuple[int, int] | None = None
+        self._last_ptr_px: tuple[int, int] | None = None
         self._actor_launches: int = 0
         self._last_bridge_step: dict[str, Any] | None = None
-        self._wait_bridged: bool = False
+        self._bridge_count: int = 0
+        self._prev_elapsed_s: float = 0.0
+        self._ctl_tracker = CtlTracker()
+        self._controller: Controller | None = None
+        self._ctl_cur: np.ndarray | None = None
+        self._ctl_prev: np.ndarray | None = None
+        self._last_ran_cmd: str = ""
+        self._last_ran_mode: str = ""
 
     def _update_feedback(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
         last_action = obs.last_action or {}
@@ -66,7 +93,13 @@ class Agent:
         self._active_opener_tried = None if refused else self._last_opener_tried
         self._last_opener_tried = None
 
-        state.record_effect(obs.elapsed_s, vis.step_diff, refused)
+        state.record_effect(
+            obs.elapsed_s,
+            vis.step_diff,
+            refused,
+            diff_bbox_999=vis.diff_bbox_999,
+            screen_key=vis.screen_key,
+        )
 
     def _opener_or_unstuck_action(self, state: GameState, obs: Observation, meta: dict[str, Any]) -> Action:
         """Generate menu-escape / Game-Over recovery actions without blocking."""
@@ -190,7 +223,27 @@ class Agent:
         state.coach_notes = f"[{adv.screen_state} | score={adv.score_text}] LEARNED: {adv.learned} | PLAN: {adv.plan}"
         state.coach_updated_elapsed_s = obs.elapsed_s
         state.coach_scene_hash = adv.scene_hash
-        if adv.act_line:
+        code_raw = (getattr(adv, "code_text", "") or "").strip()
+        if code_raw:
+            low = code_raw.strip("`., ").lower()
+            if low in ("none", "off", "stop"):
+                self._controller = None
+                state.ctl_note = ""
+            elif low in ("keep", "resume", "continue"):
+                if self._controller is not None:
+                    self._controller.on = True
+                    self._controller.renewed = obs.elapsed_s
+                    self._controller.stopped = ""
+                    self._controller.err = ""
+                    state.ctl_note = ""
+            else:
+                fn, err = compile_controller(code_raw)
+                if fn is not None:
+                    self._controller = Controller(fn=fn, src=code_raw, t0=obs.elapsed_s)
+                    state.ctl_note = ""
+                else:
+                    state.ctl_note = f"previous CODE rejected: {err}"
+        if adv.act_line and self._controller is None and (obs.elapsed_s - adv.elapsed_s) <= 14.0:
             default_hold_ms = int(os.environ.get("GGA_DEFAULT_HOLD_MS", "1400"))
             compiled = compile_dsl(
                 adv.act_line,
@@ -198,6 +251,7 @@ class Agent:
                 state.height,
                 default_hold_ms=default_hold_ms,
                 meta={**meta, "mode": "coach_act", "dsl": adv.act_line[:80]},
+                crop_box=adv.crop_box,
             )
             if compiled is not None:
                 self._pending_coach_act = compiled
@@ -224,8 +278,9 @@ class Agent:
         vis: VisualMetrics,
         *,
         allow_periodic: bool = False,
+        controller_active: bool = False,
     ) -> None:
-        if not self.vlm.configured or self.vlm.coach_busy or self.vlm.actor_busy:
+        if not self.vlm.configured or self.vlm.coach_busy or (self.vlm.actor_busy and not controller_active):
             return
         # Let Actor run uncontested on the opening turns before starting slow Coach calls.
         if state.turn < 6 and obs.elapsed_s < 3.0:
@@ -233,8 +288,10 @@ class Agent:
         since_last = obs.elapsed_s - self._last_coach_req_s
         if since_last < self.coach_min_gap_s:
             return
-        # Fire Coach only for initial orientation, true scene changes, safe long-hold windows, or sustained stalls.
-        periodic_due = allow_periodic and (since_last >= self.coach_interval_s)
+        enable_ap = bool(getattr(self.vlm, "enable_autopilot", False))
+        stateful_coach = bool(getattr(self.vlm, "coach_stateful", False))
+        # Fire Coach for orientation, scene changes, controller updates, periodic windows, or stalls.
+        periodic_due = (allow_periodic or controller_active) and (since_last >= self.coach_interval_s)
         fallback_due = (
             since_last >= max(60.0, self.coach_interval_s * 2.5)
             if self._last_coach_req_s >= 0
@@ -242,13 +299,27 @@ class Agent:
         )
         initial_orientation = state.turn == 6 and not state.coach_notes
         stuck_event = state.noop_streak >= 8 and since_last >= 24.0
-        if not (periodic_due or fallback_due or initial_orientation or vis.is_scene_change or stuck_event):
+        ctl_alert = enable_ap and bool(state.ctl_note)
+        if not (periodic_due or fallback_due or initial_orientation or vis.is_scene_change or stuck_event or ctl_alert):
             return
         need_hist = bool(obs.history) and (not state.coach_notes or vis.is_scene_change)
-        imgs = ([obs.history[-1][1]] if need_hist else []) + [obs.image]
+        if (enable_ap or stateful_coach) and (self._prev_raw_jpeg is not None or obs.history):
+            prev_img = self._prev_raw_jpeg or obs.history[-1][1]
+            imgs = [prev_img, obs.image]
+        else:
+            imgs = ([obs.history[-1][1]] if need_hist else []) + [obs.image]
         probe_summary = ", ".join(
             f"{k}:diff={r.mean_diff:.1f}" for k, r in list(state.probe_stats.items())[:8]
         )
+        palette_report = (
+            ctl_palette(self._ctl_cur, self._ctl_prev, tracker=self._ctl_tracker)
+            if (enable_ap and self._ctl_cur is not None)
+            else ""
+        )
+        controller_status = self._controller.status(obs.elapsed_s) if self._controller is not None else ""
+        big_before_frame: tuple[float, bytes] | None = None
+        if state.big_before is not None and (obs.elapsed_s - state.big_before[2]) <= 18.0:
+            big_before_frame = (state.big_before[0], state.big_before[1])
         launched = self.vlm.trigger_coach(
             game_index=state.game_index,
             elapsed_s=obs.elapsed_s,
@@ -261,9 +332,16 @@ class Agent:
             probe_report=probe_summary or "none yet",
             effect_log=state.effect_log,
             prev_notes=state.coach_notes,
+            crop_box=state.crop_box,
+            palette_report=palette_report,
+            controller_status=controller_status,
+            ctl_note=state.ctl_note,
+            big_before_frame=big_before_frame,
         )
         if launched:
             self._last_coach_req_s = obs.elapsed_s
+            state.big_before = None
+            state.ctl_note = ""
 
     @staticmethod
     def _extract_bridge_step(act: Action) -> dict[str, Any] | None:
@@ -291,20 +369,125 @@ class Agent:
         return chosen
 
     @staticmethod
-    def _extract_ptr_999(act: Action, width: int, height: int) -> tuple[int, int] | None:
+    def _extract_ptr_px(act: Action) -> tuple[int, int] | None:
         p = act.params or {}
         if "x" in p and "y" in p:
-            px, py = p["x"], p["y"]
-        elif isinstance(p.get("steps"), list):
+            return int(round(float(p["x"]))), int(round(float(p["y"])))
+        if isinstance(p.get("steps"), list):
             pts = [(s["x"], s["y"]) for s in p["steps"] if isinstance(s, dict) and "x" in s and "y" in s]
-            if not pts:
-                return None
-            px, py = pts[-1]
+            if pts:
+                return int(round(float(pts[-1][0]))), int(round(float(pts[-1][1])))
+        return None
+
+    @staticmethod
+    def _update_crop(state: GameState, image_bytes: bytes) -> None:
+        if state.crop_full:
+            state.crop_box = None
+            return
+        kind, box = inspect_game_crop(image_bytes)
+        if kind == "full":
+            state.crop_full = True
+            state.crop_union = None
+            state.crop_box = None
+            return
+        if kind == "blank" or box is None:
+            return
+        if state.crop_union is None:
+            state.crop_union = box
         else:
+            u0, u1, u2, u3 = state.crop_union
+            state.crop_union = (min(u0, box[0]), min(u1, box[1]), max(u2, box[2]), max(u3, box[3]))
+        ux0, uy0, ux1, uy1 = state.crop_union
+        if (ux1 - ux0) * (uy1 - uy0) > 0.85 * max(1, state.width * state.height):
+            state.crop_box = None
+        else:
+            state.crop_box = state.crop_union
+
+    @staticmethod
+    def _action_cmd_hint(act: Action) -> str:
+        if act.tool == "press_key":
+            return str((act.params or {}).get("key", ""))
+        if act.tool == "sequence":
+            keys: list[str] = []
+            for st in (act.params or {}).get("steps") or []:
+                if isinstance(st, dict):
+                    keys.extend(str(k) for k in (st.get("keys") or []))
+            return " ".join(keys)
+        return ""
+
+    def _step_controller(
+        self,
+        state: GameState,
+        obs: Observation,
+        vis: VisualMetrics,
+        meta: dict[str, Any],
+    ) -> Action | None:
+        ctl = self._controller
+        if ctl is None or not ctl.on or self._ctl_cur is None:
             return None
-        gx = max(0, min(999, int(round(float(px) * 999.0 / max(1, width - 1)))))
-        gy = max(0, min(999, int(round(float(py) * 999.0 / max(1, height - 1)))))
-        return (gx, gy)
+        if (obs.last_action or {}).get("ok") is False and self._last_ran_mode in ("controller", "ctl_keep"):
+            ctl.on = False
+            ctl.stopped = "refused"
+            state.ctl_note = f"controller cmd refused: {(obs.last_action or {}).get('error', 'refused')}"
+            return None
+        if ctl.n >= 2:
+            ctl.still = ctl.still + 1 if ctl_still(self._ctl_cur, self._ctl_prev) else 0
+            if ctl.still >= CTL_STILL:
+                ctl.on = False
+                ctl.stopped = f"still {CTL_STILL}x"
+                state.ctl_note = ctl.stopped
+                return None
+        if (obs.elapsed_s - ctl.renewed) > CTL_MAX_S:
+            ctl.on = False
+            ctl.stopped = f"timeout {CTL_MAX_S:.0f}s"
+            state.ctl_note = ctl.stopped
+            return None
+
+        line, why = ctl.call(self._ctl_cur, self._ctl_prev, obs.elapsed_s, tracker=self._ctl_tracker)
+        if why:
+            if ctl.errors >= CTL_MAX_ERR:
+                ctl.on = False
+                ctl.stopped = f"errors ({why})"
+                state.ctl_note = f"controller errors: {why}"
+            return None
+        if line and line.upper() == "DONE":
+            ctl.on = False
+            ctl.stopped = "DONE"
+            state.ctl_note = "controller returned DONE"
+            return None
+
+        prog_left = float(getattr(obs, "program_left_s", 0.0) or 0.0)
+        if line == "" or (line == ctl.last and (obs.elapsed_s - ctl.last_t) < CTL_RESEND_S and prog_left > 0.25):
+            if self.vlm.check_ready():
+                self._maybe_launch_coach(state, obs, vis, allow_periodic=True, controller_active=True)
+            skip_act = Action("skip", {}, {**meta, "mode": "ctl_keep", "ctl": (ctl.last or "keep")[:60]})
+            return self._dispatch(state, obs, vis, skip_act, launch_coach=False)
+
+        default_hold_ms = int(os.environ.get("GGA_DEFAULT_HOLD_MS", "1400"))
+        compiled = compile_dsl(
+            line,
+            state.width,
+            state.height,
+            default_hold_ms=default_hold_ms,
+            meta={**meta, "mode": "controller", "ctl": line[:70]},
+            crop_box=state.crop_box,
+        )
+        if compiled is None:
+            ctl.errors += 1
+            ctl.err = f"bad DSL: {line[:60]}"
+            if ctl.errors >= CTL_MAX_ERR:
+                ctl.on = False
+                ctl.stopped = "bad DSL"
+                state.ctl_note = ctl.err
+            return None
+
+        ctl.errors = 0
+        ctl.last = line
+        ctl.last_t = obs.elapsed_s
+        state.record_action(f"ctl:{line[:40]}", vis.screen_key)
+        if self.vlm.check_ready():
+            self._maybe_launch_coach(state, obs, vis, allow_periodic=True, controller_active=True)
+        return self._dispatch(state, obs, vis, compiled, launch_coach=False)
 
     def _dispatch(
         self,
@@ -315,15 +498,29 @@ class Agent:
         *,
         launch_coach: bool = True,
     ) -> Action:
-        ptr = self._extract_ptr_999(act, state.width, state.height)
+        ptr = self._extract_ptr_px(act)
         if ptr is not None:
-            self._last_ptr_999 = ptr
+            self._last_ptr_px = ptr
         self._prev_raw_jpeg = obs.image
+        self._prev_elapsed_s = obs.elapsed_s
+        mode = str((act.meta or {}).get("mode", ""))
+        if act.tool != "skip":
+            self._last_ran_cmd = self._action_cmd_hint(act)
+        elif float(getattr(obs, "program_left_s", 0.0) or 0.0) <= 0.1:
+            self._last_ran_cmd = ""
+        if mode != "ctl_keep" and (act.tool != "skip" or mode != "skip_running"):
+            self._last_ran_mode = mode
         if launch_coach:
             self._maybe_launch_coach(state, obs, vis)
         return act
 
-    def _maybe_launch_actor(self, state: GameState, obs: Observation, step_diff: float = 999.0) -> bool:
+    def _maybe_launch_actor(
+        self,
+        state: GameState,
+        obs: Observation,
+        step_diff: float = 999.0,
+        screen_key: str = "",
+    ) -> bool:
         last_err = None
         if obs.last_action and obs.last_action.get("ok") is False:
             last_err = str(obs.last_action.get("error", "refused"))
@@ -334,6 +531,17 @@ class Agent:
             self._prev_raw_jpeg is not None
             and step_diff >= 1.2
             and (state.turn <= 6 or state.noop_streak >= 1 or step_diff >= 6.0 or (next_launch % 3 == 0))
+        )
+        cursor_xy_999 = (
+            px_to_grid_999(
+                self._last_ptr_px[0],
+                self._last_ptr_px[1],
+                state.width,
+                state.height,
+                crop_box=state.crop_box,
+            )
+            if self._last_ptr_px is not None
+            else None
         )
         launched = self.vlm.trigger_actor(
             game_index=state.game_index,
@@ -352,8 +560,10 @@ class Agent:
             last_action_err=last_err,
             repeat_count=rep_count,
             last_dsl=last_dsl,
-            cursor_xy_999=self._last_ptr_999,
+            cursor_xy_999=cursor_xy_999,
             recent_noops=list(state.recent_noops),
+            dead_on_screen=list(state.screen_noops.get(screen_key, ())) if screen_key else None,
+            crop_box=state.crop_box,
         )
         if launched:
             self._actor_launches = next_launch
@@ -365,6 +575,7 @@ class Agent:
             state, is_new_game, is_reload = self.lifecycle.update(obs)
             if is_new_game or is_reload:
                 self._prev_raw_jpeg = None
+                self._prev_elapsed_s = 0.0
                 self._last_opener_tried = None
                 self._active_opener_tried = None
                 self._opener_idx = 0
@@ -372,14 +583,28 @@ class Agent:
                 self._explore_idx = 0
                 self._last_coach_req_s = -999.0
                 self._pending_coach_act = None
-                self._last_ptr_999 = None
+                self._last_ptr_px = None
                 self._actor_launches = 0
                 self._last_bridge_step = None
-                self._wait_bridged = False
+                self._bridge_count = 0
+                self._controller = None
+                self._ctl_cur = None
+                self._ctl_prev = None
+                self._last_ran_cmd = ""
+                self._last_ran_mode = ""
+                self._ctl_tracker.reset()
+                if is_new_game:
+                    self._ctl_tracker.prior = None
                 self.vlm.reset_epoch()
 
+            self._update_crop(state, obs.image)
             vis, cur_vec = compute_visual_metrics(
-                obs.image, obs.frames, state.last_frame_vec, state.opening_frame_vec
+                obs.image,
+                obs.frames,
+                state.last_frame_vec,
+                state.opening_frame_vec,
+                crop_box=state.crop_box,
+                viewport_size=(state.width, state.height),
             )
             if is_new_game or state.opening_frame_vec is None:
                 state.opening_frame_vec = cur_vec
@@ -395,6 +620,22 @@ class Agent:
                     state.opening_escaped = True
             if vis.is_scene_change:
                 state.scene_changes += 1
+                if self._prev_raw_jpeg is not None:
+                    state.big_before = (self._prev_elapsed_s, self._prev_raw_jpeg, obs.elapsed_s)
+                if self._controller is not None and self._controller.on:
+                    self._controller.on = False
+                    self._controller.stopped = "scene_change"
+
+            if getattr(self.vlm, "enable_autopilot", False):
+                ctl_view = ctl_view_from_bytes(obs.image, crop_box=state.crop_box)
+                if ctl_view is not None:
+                    self._ctl_prev, self._ctl_cur = self._ctl_cur, ctl_view
+                    self._ctl_tracker.update(
+                        self._ctl_cur,
+                        obs.elapsed_s,
+                        cmd=self._last_ran_cmd,
+                        scene_change=vis.is_scene_change,
+                    )
 
             meta: dict[str, Any] = {
                 "g": state.game_index,
@@ -419,11 +660,16 @@ class Agent:
             elif state.static_steps >= 16 and rep_count >= 5 and state.turn % 3 == 0:
                 return self._dispatch(state, obs, vis, self._opener_or_unstuck_action(state, obs, meta), launch_coach=False)
 
+            # 1b. Closed-loop 5Hz AutoPILOT pixel controller (runs before skip_running for real-time reaction)
+            ctl_act = self._step_controller(state, obs, vis, meta)
+            if ctl_act is not None:
+                return ctl_act
+
             # 2. Active sequence running cleanly -> pre-fetch Actor and skip without interrupting
             prog_left = float(getattr(obs, "program_left_s", 0.0) or 0.0)
             if prog_left > 0.25 and not vis.is_scene_change:
                 if prog_left <= 1.0 and vlm_ready and not self.vlm.actor_busy:
-                    self._maybe_launch_actor(state, obs, vis.step_diff)
+                    self._maybe_launch_actor(state, obs, vis.step_diff, vis.screen_key)
                 elif prog_left >= 1.8:
                     self._maybe_launch_coach(state, obs, vis, allow_periodic=True)
                 state.record_skip()
@@ -448,7 +694,7 @@ class Agent:
                 dec = self.vlm.pop_actor_decision(state.game_index)
                 if dec is None:
                     if not self.vlm.actor_busy:
-                        self._maybe_launch_actor(state, obs, vis.step_diff)
+                        self._maybe_launch_actor(state, obs, vis.step_diff, vis.screen_key)
                     if not truly_static:
                         wait_budget = min(self.actor_wait_s, self.actor_moving_wait_s)
                     elif state.turn == 1 or not state.opening_escaped:
@@ -463,8 +709,8 @@ class Agent:
                                 break
                             time.sleep(0.01)
                 if dec is not None:
-                    state.record_action(f"vlm:{dec.summary[:40]}")
-                    self._wait_bridged = False
+                    state.record_action(f"vlm:{dec.summary[:40]}", vis.screen_key)
+                    self._bridge_count = 0
                     self._last_bridge_step = self._extract_bridge_step(dec.action)
                     act = dec.action
                     act.meta = {**meta, "mode": "vlm_actor", "vlm_lat": round(dec.latency_s, 3), "dsl": dec.summary[:80]}
@@ -472,9 +718,9 @@ class Agent:
                 if self._pending_coach_act is not None:
                     act = self._pending_coach_act
                     self._pending_coach_act = None
-                    self._wait_bridged = False
+                    self._bridge_count = 0
                     self._last_bridge_step = self._extract_bridge_step(act)
-                    state.record_action("coach_act")
+                    state.record_action("coach_act", vis.screen_key)
                     return self._dispatch(state, obs, vis, act)
                 if self.vlm.actor_busy:
                     state.record_skip()
@@ -485,10 +731,10 @@ class Agent:
                         and prog_left <= 0.05
                         and vis.step_diff >= 1.2
                         and not vis.is_scene_change
-                        and not self._wait_bridged
+                        and self._bridge_count < 1
                         and self._last_bridge_step is not None
                     ):
-                        self._wait_bridged = True
+                        self._bridge_count += 1
                         bridge_act = build_sequence(
                             [dict(self._last_bridge_step), {"keys": [], "buttons": [], "duration_ms": 0}],
                             state.width,

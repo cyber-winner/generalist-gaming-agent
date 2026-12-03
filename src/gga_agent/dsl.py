@@ -6,6 +6,7 @@ from typing import Any
 
 from gga.protocol import Action, MAX_HOLD_MS, MAX_STEPS
 
+from .perception import map_grid_999_to_px
 from .protocol_utils import build_sequence, clamp_xy, sanitize_keys
 
 _LMB_TOKENS = {"mouse", "lmb", "leftmouse", "mouseleft", "mouse1", "leftbutton", "lclick"}
@@ -27,12 +28,14 @@ def _is_num(tok: str) -> bool:
     return bool(_NUM_RE.match(tok))
 
 
-def _grid_to_px(x_999: float, y_999: float, width: int, height: int) -> tuple[int, int]:
-    gx = max(0.0, min(999.0, float(x_999)))
-    gy = max(0.0, min(999.0, float(y_999)))
-    px = round(gx * max(1, width - 1) / 999.0)
-    py = round(gy * max(1, height - 1) / 999.0)
-    return clamp_xy(px, py, width, height)
+def _grid_to_px(
+    x_999: float,
+    y_999: float,
+    width: int,
+    height: int,
+    crop_box: tuple[int, int, int, int] | None = None,
+) -> tuple[int, int]:
+    return map_grid_999_to_px(x_999, y_999, width, height, crop_box=crop_box)
 
 
 def _parse_keys_and_buttons(spec: str) -> tuple[list[str], list[str]]:
@@ -67,6 +70,7 @@ def compile_dsl(
     height: int,
     default_hold_ms: int = 1200,
     meta: dict[str, Any] | None = None,
+    crop_box: tuple[int, int, int, int] | None = None,
 ) -> Action | None:
     """Compile a semicolon-separated command string into a validated sequence Action.
 
@@ -95,7 +99,7 @@ def compile_dsl(
         args = parts[1:]
 
         if cmd in ("click", "rclick") and len(args) >= 2 and _is_num(args[0]) and _is_num(args[1]):
-            px, py = _grid_to_px(float(args[0]), float(args[1]), width, height)
+            px, py = _grid_to_px(float(args[0]), float(args[1]), width, height, crop_box)
             btn = "right" if cmd == "rclick" else "left"
             steps.append({"x": px, "y": py, "duration_frames": 1})
             steps.append({"buttons": [btn], "x": px, "y": py, "duration_frames": 2})
@@ -103,7 +107,7 @@ def compile_dsl(
             end_release_needed = False
 
         elif cmd == "clicks" and len(args) >= 2 and _is_num(args[0]) and _is_num(args[1]):
-            px, py = _grid_to_px(float(args[0]), float(args[1]), width, height)
+            px, py = _grid_to_px(float(args[0]), float(args[1]), width, height, crop_box)
             count = int(float(args[2])) if len(args) >= 3 and _is_num(args[2]) else 6
             count = max(1, min(30, count))
             steps.append({"x": px, "y": py, "duration_frames": 1})
@@ -113,15 +117,15 @@ def compile_dsl(
             end_release_needed = False
 
         elif cmd == "move" and len(args) >= 2 and _is_num(args[0]) and _is_num(args[1]):
-            px, py = _grid_to_px(float(args[0]), float(args[1]), width, height)
+            px, py = _grid_to_px(float(args[0]), float(args[1]), width, height, crop_box)
             ms = int(float(args[2])) if len(args) >= 3 and _is_num(args[2]) else 450
             ms = max(50, min(MAX_HOLD_MS, ms))
             steps.append({"x": px, "y": py, "duration_ms": ms})
             end_release_needed = False
 
         elif cmd == "drag" and len(args) >= 4 and all(_is_num(a) for a in args[:4]):
-            x1, y1 = _grid_to_px(float(args[0]), float(args[1]), width, height)
-            x2, y2 = _grid_to_px(float(args[2]), float(args[3]), width, height)
+            x1, y1 = _grid_to_px(float(args[0]), float(args[1]), width, height, crop_box)
+            x2, y2 = _grid_to_px(float(args[2]), float(args[3]), width, height, crop_box)
             steps.append({"x": x1, "y": y1, "duration_frames": 1})
             steps.append({"buttons": ["left"], "x": x1, "y": y1, "duration_frames": 2})
             n_seg = 5
@@ -161,7 +165,7 @@ def compile_dsl(
             py: int | None = None
             ms: int | None = None
             if len(rest) >= 2 and _is_num(rest[0]) and _is_num(rest[1]):
-                px, py = _grid_to_px(float(rest[0]), float(rest[1]), width, height)
+                px, py = _grid_to_px(float(rest[0]), float(rest[1]), width, height, crop_box)
                 if len(rest) >= 3 and _is_num(rest[2]):
                     ms = int(float(rest[2]))
             elif len(rest) >= 1 and _is_num(rest[0]):

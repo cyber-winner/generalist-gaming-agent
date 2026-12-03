@@ -63,12 +63,20 @@ class GameState:
     last_sent_label: str = ""
     pending_action_label: str = ""
     active_action_label: str = ""
+    pending_screen_key: str = ""
+    active_screen_key: str = ""
     _last_turn_skipped: bool = False
     recent_noops: list[str] = field(default_factory=list)
+    screen_noops: dict[str, list[str]] = field(default_factory=dict)
     noop_streak: int = 0
     scene_changes: int = 0
+    crop_union: tuple[int, int, int, int] | None = None
+    crop_full: bool = False
+    crop_box: tuple[int, int, int, int] | None = None
+    ctl_note: str = ""
+    big_before: tuple[float, bytes, float] | None = None
 
-    def _note_noop_action(self, label: str) -> None:
+    def _note_noop_action(self, label: str, screen_key: str = "") -> None:
         clean = label.split(":", 1)[-1].strip()
         if not clean or clean in ("wait", "skip", "vlm_wait_skip"):
             return
@@ -77,10 +85,21 @@ class GameState:
         self.recent_noops.append(clean)
         if len(self.recent_noops) > 6:
             del self.recent_noops[:-6]
+        if screen_key:
+            bucket = self.screen_noops.setdefault(screen_key, [])
+            if clean not in bucket:
+                bucket.append(clean)
+                if len(bucket) > 5:
+                    del bucket[:-5]
+            if len(self.screen_noops) > 24:
+                oldest = next(iter(self.screen_noops))
+                if oldest != screen_key:
+                    self.screen_noops.pop(oldest, None)
 
-    def record_action(self, label: str) -> None:
+    def record_action(self, label: str, screen_key: str = "") -> None:
         self.last_sent_label = label
         self.pending_action_label = label
+        self.pending_screen_key = screen_key
         self._last_turn_skipped = False
         self.action_history.append(label)
         if len(self.action_history) > 24:
@@ -90,15 +109,26 @@ class GameState:
         """Mark current turn as continuing an already-running sequence without starting a new label."""
         self._last_turn_skipped = True
 
-    def record_effect(self, elapsed_s: float, step_diff: float, refused: bool) -> None:
+    def record_effect(
+        self,
+        elapsed_s: float,
+        step_diff: float,
+        refused: bool,
+        diff_bbox_999: tuple[int, int, int, int] | None = None,
+        screen_key: str = "",
+    ) -> None:
         # GGA runs with 1-turn pipeline lag (latency_frames=4): vis.step_diff at turn t
         # measures execution of the prior active action, whereas obs.last_action.ok=False
         # reports whether the newly dispatched pending action was refused.
         if self.active_action_label:
-            self.effect_log.append(f"{elapsed_s:.1f}s {self.active_action_label} -> diff={step_diff:.1f}")
+            loc = ""
+            if diff_bbox_999 is not None and step_diff >= 1.2:
+                x0, y0, x1, y1 = diff_bbox_999
+                loc = f"@({x0}..{x1},{y0}..{y1})"
+            self.effect_log.append(f"{elapsed_s:.1f}s {self.active_action_label} -> diff={step_diff:.1f}{loc}")
             if step_diff < 0.8:
                 self.noop_streak += 1
-                self._note_noop_action(self.active_action_label)
+                self._note_noop_action(self.active_action_label, self.active_screen_key or screen_key)
             else:
                 self.noop_streak = 0
                 if step_diff >= 2.0:
@@ -115,16 +145,21 @@ class GameState:
             ref_label = self.pending_action_label or self.last_sent_label or "action"
             self.effect_log.append(f"{elapsed_s:.1f}s {ref_label} -> REFUSED")
             self.noop_streak += 1
-            self._note_noop_action(ref_label)
+            self._note_noop_action(ref_label, self.pending_screen_key or screen_key)
             self.pending_action_label = ""
+            self.pending_screen_key = ""
             if not self._last_turn_skipped:
                 self.active_action_label = ""
+                self.active_screen_key = ""
         else:
             if self.pending_action_label:
                 self.active_action_label = self.pending_action_label
+                self.active_screen_key = self.pending_screen_key
                 self.pending_action_label = ""
+                self.pending_screen_key = ""
             elif not self._last_turn_skipped:
                 self.active_action_label = ""
+                self.active_screen_key = ""
 
         self._last_turn_skipped = False
         if len(self.effect_log) > 14:
@@ -219,10 +254,13 @@ class LifecycleTracker:
                     self.state.static_steps = 0
                     self.state.pending_action_label = ""
                     self.state.active_action_label = ""
+                    self.state.pending_screen_key = ""
+                    self.state.active_screen_key = ""
                     self.state.pending_probe = None
                     self.state.active_probe = None
                     self.state._last_turn_skipped = False
                     self.state.recent_noops.clear()
+                    self.state.screen_noops.clear()
 
         self.last_elapsed = float(obs.elapsed_s)
         assert self.state is not None
