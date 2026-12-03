@@ -254,7 +254,8 @@ class Agent:
         if code_raw:
             low = code_raw.strip("`., ").lower()
             if low in ("none", "off", "stop"):
-                self._ctl_offered = True
+                if obs.elapsed_s >= self.ctl_min_elapsed_s or self._ctl_tracker.me() is not None:
+                    self._ctl_offered = True
                 self._controller = None
                 state.ctl_note = ""
             elif low in ("keep", "resume", "continue"):
@@ -332,15 +333,18 @@ class Agent:
         since_last = obs.elapsed_s - self._last_coach_req_s
         if since_last < self.coach_min_gap_s:
             return
-        # Fire Coach every ~6s while controller runs or when s.me() locks pre-CODE, else coach_interval_s.
-        me_ready_for_ctl = (
+        # Fire Coach every ~6s while controller runs or until post-maturity CODE decision, else coach_interval_s.
+        post_maturity_ctl_due = (
             enable_ap
             and not self._ctl_offered
             and self._controller is None
-            and obs.elapsed_s >= self.ctl_min_elapsed_s
-            and self._ctl_tracker.me() is not None
+            and (obs.elapsed_s >= self.ctl_min_elapsed_s or self._ctl_tracker.me() is not None)
         )
-        interval = self.coach_ctl_interval_s if (controller_active or me_ready_for_ctl) else self.coach_interval_s
+        interval = (
+            min(self.coach_interval_s, self.coach_ctl_interval_s)
+            if (controller_active or post_maturity_ctl_due)
+            else self.coach_interval_s
+        )
         periodic_due = (allow_periodic or controller_active or allow_concurrent) and (since_last >= interval)
         fallback_due = (
             since_last >= max(60.0, self.coach_interval_s * 2.5)
@@ -392,6 +396,7 @@ class Agent:
                 or (state.noop_streak >= 6)
                 or (not controller_active and obs.elapsed_s >= self.ctl_min_elapsed_s)
             ),
+            allow_code=(not enable_ap) or (obs.elapsed_s >= self.ctl_min_elapsed_s) or (self._ctl_tracker.me() is not None),
         )
         if launched:
             self._last_coach_req_s = obs.elapsed_s

@@ -64,7 +64,7 @@ COACH_SYSTEM_PROMPT = (
 AUTOPILOT_COACH_EXT = (
     "\nFor fast reflex games (shooters, arcade dodgers, catchers, paddle/pong, line-followers) where VLM latency is too slow, "
     "append `CODE:` with a short Python `def control(s):` running every 0.2s from pixels, returning one full DSL line "
-    "(e.g. 'hold a+Mouse 600 300', 'hold ArrowLeft'), '' to keep current input, or 'DONE' to exit. Pixel API (0-999 grid):\n"
+    "(e.g. 'hold a+Mouse 600 300', 'hold ArrowLeft'), '' to keep current hold, 'release' to stop moving, or 'DONE' to exit. Pixel API (0-999 grid):\n"
     "  s.me() -> player Blob once tracking locks (COLOURS says `= s.me()`), else None -> find player by RGB!\n"
     "  s.find((r,g,b), tol=30) -> Blobs largest-first (.x,.y,.w,.h,.n,.rgb,.static); skip `.static` for enemies/targets.\n"
     "  s.moving(tol=30) -> changed Blobs; s.nearest(blobs, x, y=None); s.dist(a, b); s.pixel(x, y); s.mem (dict); math, random\n"
@@ -72,7 +72,7 @@ AUTOPILOT_COACH_EXT = (
     "- Use s.me() when COLOURS identifies it, else find by RGB from COLOURS (tol 30-55). If not found, return '' or fire rather than pinning into a corner.\n"
     "- NEVER return an unconditional constant movement hold (like `return 'hold ArrowRight'`); always branch on live `s.me()`, `s.find(...)`, or `s.moving()` positions relative to targets/line/hazards, else return '' or 'DONE'.\n"
     "- NEVER emit oscillating opposing holds in one command (never 'hold d 100; hold a 100' or 'Left;Right').\n"
-    "- Paddle/catcher/line-follower: return 'hold ArrowLeft' when left of target, 'hold ArrowRight' when right, '' when close.\n"
+    "- Paddle/catcher/line-follower: return 'hold ArrowLeft' when left of target, 'hold ArrowRight' when right, 'release' when aligned (never return '' to stop; '' keeps the previous hold running!).\n"
     "- Shooter example:\n"
     "```python\n"
     "def control(s):\n"
@@ -673,6 +673,7 @@ class VLMManager:
         ctl_note: str = "",
         big_before_frame: tuple[float, bytes] | None = None,
         allow_think: bool = True,
+        allow_code: bool = True,
     ) -> bool:
         if not self.check_ready():
             return False
@@ -708,11 +709,16 @@ class VLMManager:
                 if ctl_note:
                     extra_blocks.append(f"CTL_NOTE: {ctl_note}")
                 extra_str = ("\n" + "\n".join(extra_blocks)) if extra_blocks else ""
+                warmup_note = (
+                    "\nWarmup orientation turn: reply 5 terse lines + CODE: none."
+                    if (self.enable_autopilot and not allow_code)
+                    else ""
+                )
                 state_txt = (
                     f"t={elapsed_s:.1f}s viewport={width}x{height}\n"
                     f"probed_keys={probe_report}\n"
                     f"recent_effects={effect_log[-10:]}\n"
-                    f"prev_notes={prev_notes or 'none'}{extra_str}{diff_note}"
+                    f"prev_notes={prev_notes or 'none'}{extra_str}{diff_note}{warmup_note}"
                 )
                 content.append({"type": "text", "text": state_txt})
                 sys_prompt = (
