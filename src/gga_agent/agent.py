@@ -738,11 +738,15 @@ class Agent:
                 if self._controller is not None and self._controller.on:
                     life_s = obs.elapsed_s - self._controller.t0
                     if life_s <= 6.0 and self._controller.n >= 3:
-                        self._ctl_quick_deaths += 1
+                        self._ctl_quick_deaths += 2 if self._ctl_tracker.me() is None else 1
                         recent_cmds = [c or "(keep)" for c, _ in list(self._controller.trace)[-4:]]
                         state.ctl_note = (
                             f"controller died quickly ({life_s:.1f}s) after cmds={recent_cmds}; "
-                            "inspect Big-Before frame and fix logic or write CODE: none"
+                            + (
+                                "s.me() unlocked — disabled CODE in favor of Actor"
+                                if self._ctl_quick_deaths >= 2
+                                else "inspect Big-Before frame and fix logic or write CODE: none"
+                            )
                         )
                         self._controller = None
                     else:
