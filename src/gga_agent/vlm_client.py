@@ -62,16 +62,17 @@ COACH_SYSTEM_PROMPT = (
 )
 
 AUTOPILOT_COACH_EXT = (
-    "\nFor fast real-time games (shooters, dodging, steering, paddle/catcher, runners, 2048-merge), VLM latency is too slow. "
-    "Append `CODE:` with a short Python `def control(s):` running every 0.2s from pixels, returning one full DSL line "
+    "\nFor fast reflex games (shooters, arcade dodgers, catchers, paddle/pong, line-followers) where VLM latency is too slow, "
+    "append `CODE:` with a short Python `def control(s):` running every 0.2s from pixels, returning one full DSL line "
     "(e.g. 'hold a+Mouse 600 300', 'hold ArrowLeft'), '' to keep current input, or 'DONE' to exit. Pixel API (0-999 grid):\n"
     "  s.me() -> player Blob once tracking locks (COLOURS says `= s.me()`), else None -> find player by RGB!\n"
     "  s.find((r,g,b), tol=30) -> Blobs largest-first (.x,.y,.w,.h,.n,.rgb,.static); skip `.static` for enemies/targets.\n"
     "  s.moving(tol=30) -> changed Blobs; s.nearest(blobs, x, y=None); s.dist(a, b); s.pixel(x, y); s.mem (dict); math, random\n"
     "Rules for `control(s)`:\n"
     "- Use s.me() when COLOURS identifies it, else find by RGB from COLOURS (tol 30-55). If not found, return '' or fire rather than pinning into a corner.\n"
+    "- NEVER return an unconditional constant movement hold (like `return 'hold ArrowRight'`); always branch on live `s.me()`, `s.find(...)`, or `s.moving()` positions relative to targets/line/hazards, else return '' or 'DONE'.\n"
     "- NEVER emit oscillating opposing holds in one command (never 'hold d 100; hold a 100' or 'Left;Right').\n"
-    "- Paddle/catcher/steering: return 'hold ArrowLeft' when left of target, 'hold ArrowRight' when right, '' when close.\n"
+    "- Paddle/catcher/line-follower: return 'hold ArrowLeft' when left of target, 'hold ArrowRight' when right, '' when close.\n"
     "- Shooter example:\n"
     "```python\n"
     "def control(s):\n"
@@ -83,7 +84,7 @@ AUTOPILOT_COACH_EXT = (
     "    away = 'a' if f.x > p.x else 'd'\n"
     "    return f'hold {away}+Mouse {f.x} {f.y}'\n"
     "```\n"
-    "- CRITICAL: On menus, game-over, dialog tutorials, clicker/idle/upgrade-buyer/strategy games, turn-based puzzles (except 2048-merge), and single-timed-hold timing/bridge games, ALWAYS write `CODE: none`!\n"
+    "- CRITICAL: On menus, game-over, tutorials, strategy/artillery/network, puzzle/tile-sliding/rotation, road/terrain `drag` games, timed hold-to-extend bridges, platformer jump-timing, clicker/upgrade-buyer, and tower defence, ALWAYS write `CODE: none`!\n"
     "- No imports/while loops/comments. To resume or preserve a working controller: `CODE: keep`."
 )
 
@@ -94,10 +95,10 @@ AUTOPILOT_COACH_PROMPT = (
     "Tactics by genre (score tracks best value reached; restart fast on game over and carry learned rules forward):\n"
     "- Clicker / idle / strategy / tycoon / management: click main action fast (`clicks`), buy affordable upgrades/workers/units, explore panels/tabs; never wait idly or hit Prestige/Reset.\n"
     "- Tower defence: place towers beside path bends, upgrade strong ones, send next wave early.\n"
-    "- Sliding / merge grids (`2048`, `15-puzzle`, `sokoban`): single `tap` steps (`tap ArrowUp 1`), track zero-effect moves; for 2048-merge lock one corner (e.g. Down/Left).\n"
-    "- Platformer / runner / bridge-timing: move right/up, jump gaps/hazards when close; on hold-to-extend bridges calibrate exact `hold MS`.\n"
-    "- Racing / top-down driving: Left/Right often ROTATE heading rather than strafe; steer along the road angle, reverse briefly if off-road.\n"
-    "- Shooter / arena / dodger: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups.\n"
+    "- Sliding / merge / rotation puzzles (`2048`, `15-puzzle`, `sokoban`, element-drop): single `tap` steps (`tap ArrowUp 1`), track zero-effect moves; for 2048 lock one corner.\n"
+    "- Platformer / runner / bridge-timing: move right/up, jump hazards; on hold-to-extend bridges estimate gap width vs screen (`400ms`~short, `700ms`~medium) and command `hold Mouse 500 500 MS`, adjusting MS from diff (`CODE: none`).\n"
+    "- Racing / road-shaping: on `drag` road games draw gentle paths ahead of the vehicle (`CODE: none`); if Arrow keys rotate heading, steer along road angle.\n"
+    "- Shooter / arena / dodger / line-follower: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups.\n"
     "- Tutorials / dialogs / menus / game-over: obey on-screen prompt or click Play/Start/Retry immediately.\n"
     "Verify coordinates and COLOURS carefully, then output concisely in this exact format:\n"
     "SCREEN: <menu|playing|game_over|paused + key object>\n"
@@ -171,7 +172,7 @@ def parse_actor_reply(
         "",
     )
     if first_line and not first_line.startswith("{"):
-        default_hold_ms = int(os.environ.get("GGA_DEFAULT_HOLD_MS", "1400"))
+        default_hold_ms = int(os.environ.get("GGA_ACTOR_DEFAULT_HOLD_MS", os.environ.get("GGA_DEFAULT_HOLD_MS", "900")))
         act = compile_dsl(first_line, width, height, default_hold_ms=default_hold_ms, meta=meta, crop_box=crop_box)
         if act is not None:
             return act, first_line[:100]
@@ -389,8 +390,10 @@ class VLMManager:
         brief_text: str,
         user_content: list[dict[str, Any]],
         head_summary: str,
+        *,
+        allow_think: bool = True,
     ) -> str | None:
-        if self.coach_think_tokens <= 0 and not self.coach_stateful:
+        if (self.coach_think_tokens <= 0 or not allow_think) and not self.coach_stateful:
             messages = [
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": brief_text},
@@ -408,7 +411,7 @@ class VLMManager:
         convo.maybe_trim(head_summary)
         hist = convo.messages if self.coach_stateful else []
         messages = [{"role": "system", "content": sys_prompt}] + hist + [user_msg]
-        use_think = self.coach_think_tokens > 0
+        use_think = allow_think and self.coach_think_tokens > 0
         payload: dict[str, Any] = {
             "model": self.coach_model,
             "messages": messages,
@@ -464,7 +467,9 @@ class VLMManager:
         if use_think and (not out or choice.get("finish_reason") == "length" or "SCREEN" not in out.upper()):
             fb_user = json.loads(json.dumps(user_msg))
             fb_user["content"][-1]["text"] += (
-                f"\n\nANALYSIS SO FAR:\n{thought[-2500:]}\nReply concisely in the required format."
+                f"\n\nANALYSIS SO FAR:\n{thought[-2500:]}\n"
+                "Reply concisely now starting with SCREEN:, SCORE:, LEARNED:, PLAN:, ACT:"
+                + (", CODE:" if self.enable_autopilot else ".")
             )
             fb_msgs = [{"role": "system", "content": sys_prompt}] + hist + [fb_user]
             fb_data = self._post_chat_raw(
@@ -666,6 +671,7 @@ class VLMManager:
         controller_status: str = "",
         ctl_note: str = "",
         big_before_frame: tuple[float, bytes] | None = None,
+        allow_think: bool = True,
     ) -> bool:
         if not self.check_ready():
             return False
@@ -713,7 +719,7 @@ class VLMManager:
                 )
                 brief_text = f"Goal: {description}\nControls: {controls}"
                 head_summary = f"{brief_text}\nNotes: {prev_notes or 'none'}"
-                raw = self._chat_coach(sys_prompt, brief_text, content, head_summary)
+                raw = self._chat_coach(sys_prompt, brief_text, content, head_summary, allow_think=allow_think)
                 if raw:
                     fields = parse_coach_reply(raw)
                     adv = CoachAdvice(

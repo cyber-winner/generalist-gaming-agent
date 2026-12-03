@@ -81,6 +81,7 @@ class Agent:
         self._prev_dispatched_act: Action | None = None
         self._active_dispatched_act: Action | None = None
         self._last_moving_action: Action | None = None
+        self._ctl_offered: bool = False
 
     def _update_feedback(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
         last_action = obs.last_action or {}
@@ -253,6 +254,7 @@ class Agent:
         if code_raw:
             low = code_raw.strip("`., ").lower()
             if low in ("none", "off", "stop"):
+                self._ctl_offered = True
                 self._controller = None
                 state.ctl_note = ""
             elif low in ("keep", "resume", "continue"):
@@ -263,6 +265,8 @@ class Agent:
                     self._controller.err = ""
                     self._controller.errors = 0
                     self._controller.dsl_errors = 0
+                    self._controller.same_n = 0
+                    self._controller.idle_ticks = 0
                     state.ctl_note = ""
             else:
                 if obs.elapsed_s < self.ctl_min_elapsed_s and self._ctl_tracker.me() is None:
@@ -272,6 +276,7 @@ class Agent:
                 else:
                     fn, err = compile_controller(code_raw)
                     if fn is not None:
+                        self._ctl_offered = True
                         self._controller = Controller(fn=fn, src=code_raw, t0=obs.elapsed_s)
                         state.ctl_note = ""
                     else:
@@ -327,8 +332,15 @@ class Agent:
         since_last = obs.elapsed_s - self._last_coach_req_s
         if since_last < self.coach_min_gap_s:
             return
-        # Fire Coach every ~6s while an AutoPILOT controller runs, else every coach_interval_s.
-        interval = self.coach_ctl_interval_s if controller_active else self.coach_interval_s
+        # Fire Coach every ~6s while controller runs or when s.me() locks pre-CODE, else coach_interval_s.
+        me_ready_for_ctl = (
+            enable_ap
+            and not self._ctl_offered
+            and self._controller is None
+            and obs.elapsed_s >= self.ctl_min_elapsed_s
+            and self._ctl_tracker.me() is not None
+        )
+        interval = self.coach_ctl_interval_s if (controller_active or me_ready_for_ctl) else self.coach_interval_s
         periodic_due = (allow_periodic or controller_active or allow_concurrent) and (since_last >= interval)
         fallback_due = (
             since_last >= max(60.0, self.coach_interval_s * 2.5)
@@ -374,6 +386,7 @@ class Agent:
             controller_status=controller_status,
             ctl_note=state.ctl_note,
             big_before_frame=big_before_frame,
+            allow_think=(not enable_ap) or (obs.elapsed_s >= self.ctl_min_elapsed_s) or bool(state.ctl_note) or (state.noop_streak >= 6),
         )
         if launched:
             self._last_coach_req_s = obs.elapsed_s
@@ -494,7 +507,22 @@ class Agent:
             return None
 
         prog_left = float(getattr(obs, "program_left_s", 0.0) or 0.0)
-        if line == "" or (line == ctl.last and (obs.elapsed_s - ctl.last_t) < CTL_RESEND_S and prog_left > 0.25):
+        if line == "":
+            if prog_left <= 0.20:
+                ctl.idle_ticks += 1
+                if ctl.idle_ticks >= 3:
+                    if ctl.idle_ticks >= 10:
+                        state.ctl_note = "controller idle with no running input; fix detection or write CODE: none"
+                    return None
+            else:
+                ctl.idle_ticks = 0
+            if self.vlm.check_ready():
+                self._maybe_launch_coach(state, obs, vis, allow_periodic=True, controller_active=True)
+            skip_act = Action("skip", {}, {**meta, "mode": "ctl_keep", "ctl": (ctl.last or "keep")[:60]})
+            return self._dispatch(state, obs, vis, skip_act, launch_coach=False)
+
+        ctl.idle_ticks = 0
+        if line == ctl.last and (obs.elapsed_s - ctl.last_t) < CTL_RESEND_S and prog_left > 0.25:
             if self.vlm.check_ready():
                 self._maybe_launch_coach(state, obs, vis, allow_periodic=True, controller_active=True)
             skip_act = Action("skip", {}, {**meta, "mode": "ctl_keep", "ctl": (ctl.last or "keep")[:60]})
@@ -525,6 +553,16 @@ class Agent:
                 ctl.on = False
                 ctl.stopped = "bad DSL"
                 state.ctl_note = ctl.err
+            return None
+
+        ctl.same_n = ctl.same_n + 1 if line == ctl.last else 1
+        repeat_cap = 14 if "Mouse" in line else 8
+        if ctl.still == 0 and ctl.same_n >= repeat_cap:
+            ctl.on = False
+            ctl.stopped = f"stuck_repeat {ctl.same_n}x"
+            state.ctl_note = (
+                f"controller looped identical cmd {line!r} ({ctl.same_n}x); write pixel-reactive branching or CODE: none"
+            )
             return None
 
         ctl.errors = 0
@@ -644,6 +682,7 @@ class Agent:
                 self._prev_dispatched_act = None
                 self._active_dispatched_act = None
                 self._last_moving_action = None
+                self._ctl_offered = False
                 self._ctl_tracker.reset()
                 if is_new_game:
                     self._ctl_tracker.prior = None

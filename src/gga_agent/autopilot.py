@@ -883,6 +883,8 @@ class Controller:
     errors: int = 0
     dsl_errors: int = 0
     still: int = 0
+    same_n: int = 0
+    idle_ticks: int = 0
     last: str = ""
     last_t: float = -1e9
     err: str = ""
