@@ -386,7 +386,12 @@ class Agent:
             controller_status=controller_status,
             ctl_note=state.ctl_note,
             big_before_frame=big_before_frame,
-            allow_think=(not enable_ap) or (obs.elapsed_s >= self.ctl_min_elapsed_s) or bool(state.ctl_note) or (state.noop_streak >= 6),
+            allow_think=(
+                (not enable_ap)
+                or bool(state.ctl_note)
+                or (state.noop_streak >= 6)
+                or (not controller_active and obs.elapsed_s >= self.ctl_min_elapsed_s)
+            ),
         )
         if launched:
             self._last_coach_req_s = obs.elapsed_s

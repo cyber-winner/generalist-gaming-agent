@@ -100,6 +100,7 @@ AUTOPILOT_COACH_PROMPT = (
     "- Racing / road-shaping: on `drag` road games draw gentle paths ahead of the vehicle (`CODE: none`); if Arrow keys rotate heading, steer along road angle.\n"
     "- Shooter / arena / dodger / line-follower: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups.\n"
     "- Tutorials / dialogs / menus / game-over: obey on-screen prompt or click Play/Start/Retry immediately.\n"
+    "Keep internal thinking brief (<450 words) so replies finish cleanly without truncating.\n"
     "Verify coordinates and COLOURS carefully, then output concisely in this exact format:\n"
     "SCREEN: <menu|playing|game_over|paused + key object>\n"
     "SCORE: <score/money/level or ?>\n"
