@@ -334,16 +334,18 @@ class Agent:
         # Let Actor gather opening movement/diff context before launching routine Coach calls.
         if obs.elapsed_s < 3.0 and not ctl_alert:
             return
-        since_last = obs.elapsed_s - self._last_coach_req_s
-        if since_last < self.coach_min_gap_s:
-            return
         # Fire Coach every ~6s while controller runs or until post-maturity CODE decision, else coach_interval_s.
         post_maturity_ctl_due = (
             enable_ap
             and not self._ctl_offered
             and self._controller is None
+            and self._ctl_quick_deaths < 2
             and (obs.elapsed_s >= self.ctl_min_elapsed_s or self._ctl_tracker.me() is not None)
         )
+        since_last = obs.elapsed_s - self._last_coach_req_s
+        min_gap = min(self.coach_min_gap_s, 3.5) if post_maturity_ctl_due else self.coach_min_gap_s
+        if since_last < min_gap:
+            return
         interval = (
             min(self.coach_interval_s, self.coach_ctl_interval_s)
             if (controller_active or post_maturity_ctl_due)
