@@ -964,3 +964,54 @@ class Controller:
         if self.err:
             out.append(f"  last_error: {self.err}")
         return "\n".join(out)
+
+
+def trial_controller(
+    fn: Any,
+    src: str,
+    samples: list[tuple[float, np.ndarray]],
+    tracker: CtlTracker | None,
+    width: int,
+    height: int,
+    crop_box: tuple[int, int, int, int] | None = None,
+) -> str:
+    """Dry-run a compiled controller on up to 3 recent frames before installing it; returns '' if healthy."""
+    if not samples:
+        return ""
+    from .dsl import compile_dsl, has_opposing_dirs
+
+    shadow = Controller(fn=fn, src=src, t0=samples[0][0])
+    prev: np.ndarray | None = None
+    outputs: list[str] = []
+    for t, view in samples:
+        line, err = shadow.call(view, prev, t, tracker)
+        if err:
+            shadow = Controller(fn=fn, src=src, t0=t)
+            line2, err2 = shadow.call(view, None, t, tracker)
+            if err2:
+                return err2
+            line = line2
+        if line is None:
+            return "returned None"
+        up = line.upper()
+        if line and up != "DONE" and not up.startswith("DONE"):
+            if has_opposing_dirs(line):
+                return f"opposing directions: {line[:40]}"
+            if compile_dsl(line, width, height, default_hold_ms=1400, crop_box=crop_box) is None:
+                return f"unreadable DSL: {line[:40]}"
+        outputs.append(line)
+        if line:
+            shadow.last = line
+        prev = view
+    # Reject blind open-loop key scripts that ignore pixels across multiple distinct recent frames.
+    used_pixels = any(bool(q) for _, q in shadow.trace) or (".pixel" in src)
+    if (
+        len(outputs) >= 3
+        and outputs[0]
+        and len(set(outputs)) == 1
+        and "Mouse" not in outputs[0]
+        and not used_pixels
+        and any(float(np.abs(samples[i][1].astype(np.int16) - samples[0][1].astype(np.int16)).max(-1).mean()) > 1.5 for i in range(1, len(samples)))
+    ):
+        return f"constant open-loop cmd {outputs[0]!r} with no pixel queries; branch on pixels"
+    return ""

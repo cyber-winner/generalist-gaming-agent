@@ -1,6 +1,7 @@
 """Fast CPU visual perception (System 0): frame diffs, stall detection, and UI target extraction."""
 from __future__ import annotations
 
+import collections
 import hashlib
 import io
 from dataclasses import dataclass
@@ -341,3 +342,37 @@ def make_diff_image_jpeg(
 def annotate_grid_jpeg(image_bytes: bytes, max_side: int = 768, quality: int = 85) -> bytes:
     """Backward-compatible alias returning the 0-999 annotated grid JPEG."""
     return annotate_grid_999_jpeg(image_bytes, max_side=max_side, quality=quality)
+
+
+class ScreenTrail:
+    """Detect repeated 2-to-5-step ping-pong cycles across non-static visual states."""
+
+    def __init__(self, maxlen: int = 11) -> None:
+        self.rows: collections.deque[tuple[float, np.ndarray, str]] = collections.deque(maxlen=maxlen)
+
+    def clear(self) -> None:
+        self.rows.clear()
+
+    def observe(self, t: float, vec: np.ndarray, cmd: str) -> None:
+        if self.rows and (t < self.rows[-1][0] or (t - self.rows[-1][0]) > 10.0 or vec.shape != self.rows[-1][1].shape):
+            self.rows.clear()
+        if not self.rows:
+            self.rows.append((t, vec, ""))
+            return
+        if float(np.abs(vec - self.rows[-1][1]).mean()) < 1.0:
+            return
+        self.rows.append((t, vec, cmd or ""))
+
+    def route(self, t: float) -> str:
+        a = list(self.rows)
+        if not a or (t - a[-1][0]) > 4.0:
+            return ""
+        for k in range(2, 6):
+            if len(a) < 2 * k + 1:
+                break
+            cmds = [x[2] for x in a[-k:]]
+            if not all(cmds) or cmds != [x[2] for x in a[-2 * k : -k]]:
+                continue
+            if all(float(np.abs(a[-1 - i][1] - a[-1 - i - k][1]).mean()) < 0.8 for i in range(k + 1)):
+                return " -> ".join(c[:36] for c in cmds)
+        return ""

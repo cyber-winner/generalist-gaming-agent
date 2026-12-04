@@ -23,10 +23,12 @@ from .autopilot import (
     ctl_palette,
     ctl_still,
     ctl_view_from_bytes,
+    trial_controller,
 )
 from .dsl import compile_dsl, has_opposing_dirs
 from .lifecycle import GameState, LifecycleTracker, ProbeRecord
 from .perception import (
+    ScreenTrail,
     VisualMetrics,
     compute_visual_metrics,
     find_salient_targets,
@@ -95,6 +97,10 @@ class Agent:
         self._frame_ring: collections.deque[tuple[float, bytes]] = collections.deque(maxlen=25)
         self._actor_prev_frame: tuple[float, bytes] | None = None
         self._reflections: collections.deque[str] = collections.deque(maxlen=3)
+        self._parked_ctl: Controller | None = None
+        self._ctl_samples: collections.deque[tuple[float, np.ndarray]] = collections.deque(maxlen=3)
+        self._trail = ScreenTrail()
+        self._trail_route: str = ""
 
     def _code_allowed(self, elapsed_s: float) -> bool:
         """Gate AutoPILOT CODE installs with a 45s cooldown after 2x quick failures (max 4 per game)."""
@@ -293,8 +299,14 @@ class Agent:
                 if obs.elapsed_s >= self.ctl_min_elapsed_s or self._ctl_tracker.me() is not None:
                     self._ctl_offered = True
                 self._controller = None
+                self._parked_ctl = None
                 state.ctl_note = ""
             elif low in ("keep", "resume", "continue"):
+                if self._controller is None and self._parked_ctl is not None:
+                    self._controller = Controller(
+                        fn=self._parked_ctl.fn, src=self._parked_ctl.src, t0=obs.elapsed_s
+                    )
+                    self._parked_ctl = None
                 if self._controller is not None:
                     self._controller.on = True
                     self._controller.renewed = obs.elapsed_s
@@ -308,6 +320,7 @@ class Agent:
             else:
                 if not self._code_allowed(obs.elapsed_s):
                     self._controller = None
+                    self._parked_ctl = None
                     state.ctl_note = "controller failed in this game; disabled CODE in favor of Actor"
                 elif obs.elapsed_s < self.ctl_min_elapsed_s and self._ctl_tracker.me() is None:
                     state.ctl_note = (
@@ -316,9 +329,22 @@ class Agent:
                 else:
                     fn, err = compile_controller(code_raw)
                     if fn is not None:
-                        self._ctl_offered = True
-                        self._controller = Controller(fn=fn, src=code_raw, t0=obs.elapsed_s)
-                        state.ctl_note = ""
+                        trial_err = trial_controller(
+                            fn,
+                            code_raw,
+                            list(self._ctl_samples),
+                            self._ctl_tracker,
+                            state.width,
+                            state.height,
+                            crop_box=state.crop_box,
+                        )
+                        if trial_err:
+                            state.ctl_note = f"previous CODE failed trial: {trial_err}"
+                        else:
+                            self._ctl_offered = True
+                            self._parked_ctl = None
+                            self._controller = Controller(fn=fn, src=code_raw, t0=obs.elapsed_s)
+                            state.ctl_note = ""
                     else:
                         state.ctl_note = f"previous CODE rejected: {err}"
         if adv.act_line and self._controller is None and (obs.elapsed_s - adv.elapsed_s) <= 10.0:
@@ -422,7 +448,15 @@ class Agent:
             if (enable_ap and self._ctl_cur is not None)
             else ""
         )
-        controller_status = self._controller.status(obs.elapsed_s) if self._controller is not None else ""
+        controller_status = (
+            self._controller.status(obs.elapsed_s)
+            if self._controller is not None
+            else (
+                "parked across round/menu boundary; reply CODE: keep once live play resumes"
+                if self._parked_ctl is not None
+                else ""
+            )
+        )
         big_before_frame: tuple[float, bytes] | None = None
         if state.big_before is not None and (obs.elapsed_s - state.big_before[2]) <= 18.0:
             big_before_frame = (state.big_before[0], state.big_before[1])
@@ -460,6 +494,7 @@ class Agent:
             prev_age_s=prev_age_s,
             reflections=list(self._reflections) if self._reflections else None,
             ask_reflect=ask_reflect,
+            cycle_warning=self._trail_route,
         )
         if launched:
             self._last_coach_req_s = obs.elapsed_s
@@ -692,7 +727,9 @@ class Agent:
         next_launch = self._actor_launches + 1
         pa = self._actor_prev_frame
         use_aprev = pa is not None and 0.0 < (obs.elapsed_s - pa[0]) <= 8.0
-        static_settled = bool(truly_static and state.static_steps >= 2)
+        static_settled = bool(
+            truly_static and state.static_steps >= 2 and (state.noop_streak >= 1 or state.turn % 2 == 1)
+        )
         send_prev = (
             (use_aprev or (self._prev_raw_jpeg is not None and step_diff >= 1.2))
             and (
@@ -743,6 +780,7 @@ class Agent:
             crop_box=state.crop_box,
             prev_age_s=prev_age_s,
             reflections=list(self._reflections) if self._reflections else None,
+            cycle_warning=self._trail_route,
         )
         if launched:
             self._actor_launches = next_launch
@@ -770,6 +808,9 @@ class Agent:
                 self._controller = None
                 self._ctl_cur = None
                 self._ctl_prev = None
+                self._ctl_samples.clear()
+                self._trail.clear()
+                self._trail_route = ""
                 self._last_ran_cmd = ""
                 self._last_ran_mode = ""
                 self._coach_journal.clear()
@@ -783,12 +824,18 @@ class Agent:
                 self._actor_prev_frame = None
                 self._ctl_tracker.reset()
                 if is_new_game:
+                    self._parked_ctl = None
                     self._ctl_tracker.prior = None
                     self._ctl_life_deaths = 0
                     self._reflections.clear()
                 self.vlm.reset_epoch()
 
+            old_crop = state.crop_box
             self._update_crop(state, obs.image)
+            if state.crop_box != old_crop:
+                self._ctl_samples.clear()
+                self._trail.clear()
+                self._trail_route = ""
             vis, cur_vec = compute_visual_metrics(
                 obs.image,
                 obs.frames,
@@ -811,6 +858,9 @@ class Agent:
                     state.opening_escaped = True
             if vis.is_scene_change:
                 state.scene_changes += 1
+                self._ctl_samples.clear()
+                self._trail.clear()
+                self._trail_route = ""
                 if self._prev_raw_jpeg is not None:
                     state.big_before = (self._prev_elapsed_s, self._prev_raw_jpeg, obs.elapsed_s)
                 if self._controller is not None and self._controller.on:
@@ -830,11 +880,20 @@ class Agent:
                     else:
                         self._controller.on = False
                         self._controller.stopped = "scene_change"
+                        if self._controller.n >= 5 and not self._controller.err:
+                            self._parked_ctl = self._controller
+                            self._controller = None
+                            if not state.ctl_note:
+                                state.ctl_note = "working controller parked across round/menu; reply CODE: keep to resume"
+            else:
+                self._trail.observe(obs.elapsed_s, cur_vec, self._last_ran_cmd)
+                self._trail_route = self._trail.route(obs.elapsed_s)
 
             if getattr(self.vlm, "enable_autopilot", False):
                 ctl_view = ctl_view_from_bytes(obs.image, crop_box=state.crop_box)
                 if ctl_view is not None:
                     self._ctl_prev, self._ctl_cur = self._ctl_cur, ctl_view
+                    self._ctl_samples.append((obs.elapsed_s, ctl_view))
                     self._ctl_tracker.update(
                         self._ctl_cur,
                         obs.elapsed_s,

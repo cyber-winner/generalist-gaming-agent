@@ -209,6 +209,15 @@ def parse_coach_reply(raw_text: str) -> dict[str, str]:
                 fields["CODE"] = src or rest
             break
         fields[ku] = v.strip()
+    if not fields["CODE"] and fields["ACT"]:
+        m_act = re.search(r"(?im)^\s*\**\s*ACT\s*\**\s*:[^\n]*\n(.*)$", cleaned, re.S)
+        if m_act and "def control" in m_act.group(1):
+            tail = m_act.group(1).strip()
+            blk = re.fullmatch(r"```(?:python|py)?\s*\n(.*?)\n```", tail, re.I | re.S)
+            if blk and "```" not in blk.group(1):
+                src = extract_controller_source(blk.group(1))
+                if src:
+                    fields["CODE"] = src
     return fields
 
 
@@ -561,6 +570,7 @@ class VLMManager:
         crop_box: tuple[int, int, int, int] | None = None,
         prev_age_s: float | None = None,
         reflections: list[str] | None = None,
+        cycle_warning: str = "",
     ) -> bool:
         if not self.check_ready():
             return False
@@ -575,8 +585,8 @@ class VLMManager:
             try:
                 grid_jpg = annotate_grid_999_jpeg(
                     image_bytes,
-                    max_side=1024,
-                    quality=88,
+                    max_side=768,
+                    quality=82,
                     cursor_xy_999=cursor_xy_999,
                     crop_box=crop_box,
                 )
@@ -601,6 +611,10 @@ class VLMManager:
                     warns.append(f"AVOID dead inputs on this screen: {dead_here[-4:]}")
                 if repeat_count >= 3 and last_dsl:
                     warns.append(f"WARNING: repeated `{last_dsl}` {repeat_count}x; pick a DIFFERENT command/coords.")
+                if cycle_warning:
+                    warns.append(
+                        f"LOOP WARNING: repeating `{cycle_warning}` returned to same view; break cycle with a different first move."
+                    )
                 warn = ("\n".join(warns) + "\n") if warns else ""
                 # Strip probe prefixes so Actor never echoes telemetry strings as DSL commands.
                 clean_diffs = [
@@ -692,6 +706,7 @@ class VLMManager:
         prev_age_s: float | None = None,
         reflections: list[str] | None = None,
         ask_reflect: bool = False,
+        cycle_warning: str = "",
     ) -> bool:
         if not self.check_ready():
             return False
@@ -723,6 +738,8 @@ class VLMManager:
                 extra_blocks: list[str] = []
                 if reflections:
                     extra_blocks.append("LESSONS (apply these changes on retry):\n- " + "\n- ".join(reflections))
+                if cycle_warning:
+                    extra_blocks.append(f"LOOP_WARNING: repeating route `{cycle_warning}` without progress; break loop.")
                 if palette_report:
                     extra_blocks.append(f"COLOURS:\n{palette_report}")
                 if controller_status:
