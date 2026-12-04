@@ -585,8 +585,8 @@ class VLMManager:
             try:
                 grid_jpg = annotate_grid_999_jpeg(
                     image_bytes,
-                    max_side=768,
-                    quality=82,
+                    max_side=1024,
+                    quality=88,
                     cursor_xy_999=cursor_xy_999,
                     crop_box=crop_box,
                 )

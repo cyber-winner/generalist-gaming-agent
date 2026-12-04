@@ -1003,13 +1003,16 @@ def trial_controller(
         if line:
             shadow.last = line
         prev = view
-    # Reject blind open-loop key scripts that ignore pixels across multiple distinct recent frames.
+    # Reject blind open-loop keyboard scripts that ignore pixels, timer, tick count, and memory.
     used_pixels = any(bool(q) for _, q in shadow.trace) or (".pixel" in src)
+    has_mouse_or_state = any(
+        k in outputs[0].lower() for k in ("mouse", "click", "drag", "move", "rclick", "clicks")
+    ) or bool(re.search(r"\bs\.(?:t|n|mem)\b", src))
     if (
         len(outputs) >= 3
         and outputs[0]
         and len(set(outputs)) == 1
-        and "Mouse" not in outputs[0]
+        and not has_mouse_or_state
         and not used_pixels
         and any(float(np.abs(samples[i][1].astype(np.int16) - samples[0][1].astype(np.int16)).max(-1).mean()) > 1.5 for i in range(1, len(samples)))
     ):

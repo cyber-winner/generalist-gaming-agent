@@ -28,7 +28,6 @@ from .autopilot import (
 from .dsl import compile_dsl, has_opposing_dirs
 from .lifecycle import GameState, LifecycleTracker, ProbeRecord
 from .perception import (
-    ScreenTrail,
     VisualMetrics,
     compute_visual_metrics,
     find_salient_targets,
@@ -44,13 +43,6 @@ _MENU_SCREEN_RE = re.compile(
     r"click (to |on )?(start|play|begin|continue)|tap to (start|play)|"
     r"play button|start button|game ?over|you (died|lose|lost)|try again|retry|"
     r"continue\?|paused|level (complete|cleared|select)|stage clear|victory|you win|loading",
-    re.I,
-)
-
-
-_DEATH_RE = re.compile(
-    r"game ?over|you (died|lose|lost)|try again|retry|restart|level failed|failed|"
-    r"lost a life|life lost|dead|killed|out of (lives|time)",
     re.I,
 )
 
@@ -92,33 +84,7 @@ class Agent:
         self._last_moving_action: Action | None = None
         self._ctl_offered: bool = False
         self._ctl_quick_deaths: int = 0
-        self._ctl_cooldown_until: float = 0.0
-        self._ctl_life_deaths: int = 0
-        self._frame_ring: collections.deque[tuple[float, bytes]] = collections.deque(maxlen=25)
-        self._actor_prev_frame: tuple[float, bytes] | None = None
-        self._reflections: collections.deque[str] = collections.deque(maxlen=3)
-        self._parked_ctl: Controller | None = None
         self._ctl_samples: collections.deque[tuple[float, np.ndarray]] = collections.deque(maxlen=3)
-        self._trail = ScreenTrail()
-        self._trail_route: str = ""
-
-    def _code_allowed(self, elapsed_s: float) -> bool:
-        """Gate AutoPILOT CODE installs with a 45s cooldown after 2x quick failures (max 4 per game)."""
-        if self._ctl_life_deaths >= 4:
-            return False
-        if self._ctl_quick_deaths >= 2:
-            if self._ctl_cooldown_until > 0.0 and elapsed_s >= self._ctl_cooldown_until:
-                self._ctl_quick_deaths = 0
-                self._ctl_cooldown_until = 0.0
-                return True
-            return False
-        return True
-
-    def _record_ctl_failure(self, elapsed_s: float, inc: int) -> None:
-        self._ctl_quick_deaths += inc
-        self._ctl_life_deaths += 1
-        if self._ctl_quick_deaths >= 2:
-            self._ctl_cooldown_until = elapsed_s + 45.0
 
     def _update_feedback(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
         last_action = obs.last_action or {}
@@ -287,11 +253,6 @@ class Agent:
         )
         state.coach_updated_elapsed_s = obs.elapsed_s
         state.coach_scene_hash = adv.scene_hash
-        rf = (getattr(adv, "reflect_line", "") or "").strip().strip("'\"")
-        if rf and not re.match(r"(?i)^(none|n/?a|-|no\b|nothing)", rf):
-            rf_clean = rf[:180]
-            if rf_clean not in self._reflections:
-                self._reflections.append(rf_clean)
         code_raw = (getattr(adv, "code_text", "") or "").strip()
         if code_raw:
             low = code_raw.strip("`., ").lower()
@@ -299,14 +260,8 @@ class Agent:
                 if obs.elapsed_s >= self.ctl_min_elapsed_s or self._ctl_tracker.me() is not None:
                     self._ctl_offered = True
                 self._controller = None
-                self._parked_ctl = None
                 state.ctl_note = ""
             elif low in ("keep", "resume", "continue"):
-                if self._controller is None and self._parked_ctl is not None:
-                    self._controller = Controller(
-                        fn=self._parked_ctl.fn, src=self._parked_ctl.src, t0=obs.elapsed_s
-                    )
-                    self._parked_ctl = None
                 if self._controller is not None:
                     self._controller.on = True
                     self._controller.renewed = obs.elapsed_s
@@ -318,10 +273,9 @@ class Agent:
                     self._controller.idle_ticks = 0
                     state.ctl_note = ""
             else:
-                if not self._code_allowed(obs.elapsed_s):
+                if self._ctl_quick_deaths >= 2:
                     self._controller = None
-                    self._parked_ctl = None
-                    state.ctl_note = "controller failed in this game; disabled CODE in favor of Actor"
+                    state.ctl_note = "controller failed 2x in this game; disabled CODE in favor of Actor"
                 elif obs.elapsed_s < self.ctl_min_elapsed_s and self._ctl_tracker.me() is None:
                     state.ctl_note = (
                         f"waiting for t>={self.ctl_min_elapsed_s:.0f}s or s.me() lock before installing CODE"
@@ -342,7 +296,6 @@ class Agent:
                             state.ctl_note = f"previous CODE failed trial: {trial_err}"
                         else:
                             self._ctl_offered = True
-                            self._parked_ctl = None
                             self._controller = Controller(fn=fn, src=code_raw, t0=obs.elapsed_s)
                             state.ctl_note = ""
                     else:
@@ -399,11 +352,10 @@ class Agent:
         since_last = obs.elapsed_s - self._last_coach_req_s
         if since_last < self.coach_min_gap_s:
             return
-        code_ok = self._code_allowed(obs.elapsed_s)
         # Fire Coach every ~6s while controller runs or until post-maturity CODE decision, else coach_interval_s.
         post_maturity_ctl_due = (
             enable_ap
-            and code_ok
+            and self._ctl_quick_deaths < 2
             and not self._ctl_offered
             and self._controller is None
             and (obs.elapsed_s >= self.ctl_min_elapsed_s or self._ctl_tracker.me() is not None)
@@ -424,20 +376,9 @@ class Agent:
         if not (periodic_due or fallback_due or initial_orientation or vis.is_scene_change or stuck_event or ctl_alert):
             return
         need_hist = bool(obs.history) and (not state.coach_notes or vis.is_scene_change)
-        prev_age_s: float | None = None
-        if enable_ap or stateful_coach:
-            older_pair = next(
-                ((t, img) for t, img in reversed(self._frame_ring) if (obs.elapsed_s - t) >= 2.2),
-                None,
-            )
-            if older_pair is not None:
-                imgs = [older_pair[1], obs.image]
-                prev_age_s = obs.elapsed_s - older_pair[0]
-            elif self._prev_raw_jpeg is not None or obs.history:
-                prev_img = self._prev_raw_jpeg or obs.history[-1][1]
-                imgs = [prev_img, obs.image]
-            else:
-                imgs = [obs.image]
+        if (enable_ap or stateful_coach) and (self._prev_raw_jpeg is not None or obs.history):
+            prev_img = self._prev_raw_jpeg or obs.history[-1][1]
+            imgs = [prev_img, obs.image]
         else:
             imgs = ([obs.history[-1][1]] if need_hist else []) + [obs.image]
         probe_summary = ", ".join(
@@ -448,19 +389,10 @@ class Agent:
             if (enable_ap and self._ctl_cur is not None)
             else ""
         )
-        controller_status = (
-            self._controller.status(obs.elapsed_s)
-            if self._controller is not None
-            else (
-                "parked across round/menu boundary; reply CODE: keep once live play resumes"
-                if self._parked_ctl is not None
-                else ""
-            )
-        )
+        controller_status = self._controller.status(obs.elapsed_s) if self._controller is not None else ""
         big_before_frame: tuple[float, bytes] | None = None
         if state.big_before is not None and (obs.elapsed_s - state.big_before[2]) <= 18.0:
             big_before_frame = (state.big_before[0], state.big_before[1])
-        ask_reflect = bool(enable_ap and (big_before_frame is not None or _DEATH_RE.search(state.coach_notes or "")))
         launched = self.vlm.trigger_coach(
             game_index=state.game_index,
             elapsed_s=obs.elapsed_s,
@@ -487,14 +419,10 @@ class Agent:
             allow_code=(
                 (not enable_ap)
                 or (
-                    code_ok
+                    self._ctl_quick_deaths < 2
                     and (obs.elapsed_s >= self.ctl_min_elapsed_s or self._ctl_tracker.me() is not None)
                 )
             ),
-            prev_age_s=prev_age_s,
-            reflections=list(self._reflections) if self._reflections else None,
-            ask_reflect=ask_reflect,
-            cycle_warning=self._trail_route,
         )
         if launched:
             self._last_coach_req_s = obs.elapsed_s
@@ -666,7 +594,7 @@ class Agent:
         ctl.same_n = ctl.same_n + 1 if line == ctl.last else 1
         repeat_cap = 14 if "Mouse" in line else 8
         if ctl.still == 0 and ctl.same_n >= repeat_cap:
-            self._record_ctl_failure(obs.elapsed_s, 1)
+            self._ctl_quick_deaths += 1
             ctl.on = False
             ctl.stopped = f"stuck_repeat {ctl.same_n}x"
             state.ctl_note = (
@@ -697,8 +625,6 @@ class Agent:
             self._last_ptr_px = ptr
         self._prev_raw_jpeg = obs.image
         self._prev_elapsed_s = obs.elapsed_s
-        if not self._frame_ring or (obs.elapsed_s - self._frame_ring[-1][0]) >= 0.4:
-            self._frame_ring.append((obs.elapsed_s, obs.image))
         mode = str((act.meta or {}).get("mode", ""))
         self._prev_dispatched_act = act if (act.tool != "skip" and mode == "vlm_actor") else None
         if act.tool != "skip":
@@ -717,35 +643,18 @@ class Agent:
         obs: Observation,
         step_diff: float = 999.0,
         screen_key: str = "",
-        *,
-        truly_static: bool = False,
     ) -> bool:
         last_err = None
         if obs.last_action and obs.last_action.get("ok") is False:
             last_err = str(obs.last_action.get("error", "refused"))
         rep_count, last_dsl = self._vlm_repeat_streak(state)
         next_launch = self._actor_launches + 1
-        pa = self._actor_prev_frame
-        use_aprev = pa is not None and 0.0 < (obs.elapsed_s - pa[0]) <= 8.0
-        static_settled = bool(
-            truly_static and state.static_steps >= 2 and (state.noop_streak >= 1 or state.turn % 2 == 1)
-        )
+        # Attach previous frame only when starting gameplay, after no-ops, on jumps, or every 3rd moving turn.
         send_prev = (
-            (use_aprev or (self._prev_raw_jpeg is not None and step_diff >= 1.2))
-            and (
-                static_settled
-                or (
-                    step_diff >= 1.2
-                    and (state.turn <= 6 or state.noop_streak >= 1 or step_diff >= 6.0 or (next_launch % 3 == 0))
-                )
-            )
+            self._prev_raw_jpeg is not None
+            and step_diff >= 1.2
+            and (state.turn <= 6 or state.noop_streak >= 1 or step_diff >= 6.0 or (next_launch % 3 == 0))
         )
-        prev_bytes = (
-            pa[1]
-            if (send_prev and use_aprev and pa is not None)
-            else (self._prev_raw_jpeg if send_prev else None)
-        )
-        prev_age_s = (obs.elapsed_s - pa[0]) if (send_prev and use_aprev and pa is not None) else None
         cursor_xy_999 = (
             px_to_grid_999(
                 self._last_ptr_px[0],
@@ -766,7 +675,7 @@ class Agent:
             description=state.description,
             controls=state.controls,
             image_bytes=obs.image,
-            prev_image_bytes=prev_bytes,
+            prev_image_bytes=self._prev_raw_jpeg if send_prev else None,
             coach_summary=state.coach_notes,
             responsive_keys=state.responsive_keys(),
             effect_log=state.effect_log,
@@ -778,13 +687,9 @@ class Agent:
             recent_noops=list(state.recent_noops),
             dead_on_screen=list(state.screen_noops.get(screen_key, ())) if screen_key else None,
             crop_box=state.crop_box,
-            prev_age_s=prev_age_s,
-            reflections=list(self._reflections) if self._reflections else None,
-            cycle_warning=self._trail_route,
         )
         if launched:
             self._actor_launches = next_launch
-            self._actor_prev_frame = (obs.elapsed_s, obs.image)
         return launched
 
     def step(self, obs: Observation, tools: list[ToolSpec]) -> Action:
@@ -809,8 +714,6 @@ class Agent:
                 self._ctl_cur = None
                 self._ctl_prev = None
                 self._ctl_samples.clear()
-                self._trail.clear()
-                self._trail_route = ""
                 self._last_ran_cmd = ""
                 self._last_ran_mode = ""
                 self._coach_journal.clear()
@@ -819,23 +722,15 @@ class Agent:
                 self._last_moving_action = None
                 self._ctl_offered = False
                 self._ctl_quick_deaths = 0
-                self._ctl_cooldown_until = 0.0
-                self._frame_ring.clear()
-                self._actor_prev_frame = None
                 self._ctl_tracker.reset()
                 if is_new_game:
-                    self._parked_ctl = None
                     self._ctl_tracker.prior = None
-                    self._ctl_life_deaths = 0
-                    self._reflections.clear()
                 self.vlm.reset_epoch()
 
             old_crop = state.crop_box
             self._update_crop(state, obs.image)
             if state.crop_box != old_crop:
                 self._ctl_samples.clear()
-                self._trail.clear()
-                self._trail_route = ""
             vis, cur_vec = compute_visual_metrics(
                 obs.image,
                 obs.frames,
@@ -859,20 +754,18 @@ class Agent:
             if vis.is_scene_change:
                 state.scene_changes += 1
                 self._ctl_samples.clear()
-                self._trail.clear()
-                self._trail_route = ""
                 if self._prev_raw_jpeg is not None:
                     state.big_before = (self._prev_elapsed_s, self._prev_raw_jpeg, obs.elapsed_s)
                 if self._controller is not None and self._controller.on:
                     life_s = obs.elapsed_s - self._controller.t0
                     if life_s <= 6.0 and self._controller.n >= 3:
-                        self._record_ctl_failure(obs.elapsed_s, 2 if self._ctl_tracker.me() is None else 1)
+                        self._ctl_quick_deaths += 2 if self._ctl_tracker.me() is None else 1
                         recent_cmds = [c or "(keep)" for c, _ in list(self._controller.trace)[-4:]]
                         state.ctl_note = (
                             f"controller died quickly ({life_s:.1f}s) after cmds={recent_cmds}; "
                             + (
                                 "s.me() unlocked — disabled CODE in favor of Actor"
-                                if not self._code_allowed(obs.elapsed_s)
+                                if self._ctl_quick_deaths >= 2
                                 else "inspect Big-Before frame and fix logic or write CODE: none"
                             )
                         )
@@ -880,14 +773,6 @@ class Agent:
                     else:
                         self._controller.on = False
                         self._controller.stopped = "scene_change"
-                        if self._controller.n >= 5 and not self._controller.err:
-                            self._parked_ctl = self._controller
-                            self._controller = None
-                            if not state.ctl_note:
-                                state.ctl_note = "working controller parked across round/menu; reply CODE: keep to resume"
-            else:
-                self._trail.observe(obs.elapsed_s, cur_vec, self._last_ran_cmd)
-                self._trail_route = self._trail.route(obs.elapsed_s)
 
             if getattr(self.vlm, "enable_autopilot", False):
                 ctl_view = ctl_view_from_bytes(obs.image, crop_box=state.crop_box)
@@ -961,9 +846,7 @@ class Agent:
                 dec = self.vlm.pop_actor_decision(state.game_index)
                 if dec is None:
                     if not self.vlm.actor_busy:
-                        self._maybe_launch_actor(
-                            state, obs, vis.step_diff, vis.screen_key, truly_static=truly_static
-                        )
+                        self._maybe_launch_actor(state, obs, vis.step_diff, vis.screen_key)
                     if not truly_static:
                         wait_budget = min(self.actor_wait_s, self.actor_moving_wait_s)
                     elif state.turn == 1 or not state.opening_escaped:
@@ -988,15 +871,10 @@ class Agent:
                     p_act, p_line, p_t, p_sc = self._pending_coach_act
                     self._pending_coach_act = None
                     dead_here = state.screen_noops.get(vis.screen_key, ())
-                    if (
-                        (obs.elapsed_s - p_t) <= 10.0
-                        and state.scene_changes == p_sc
-                        and (truly_static or state.noop_streak >= 1)
-                        and p_line[:40] not in dead_here
-                    ):
+                    if (obs.elapsed_s - p_t) <= 10.0 and state.scene_changes == p_sc and p_line[:40] not in dead_here:
                         self._bridge_count = 0
                         self._last_bridge_step = self._extract_bridge_step(p_act)
-                        state.record_action(f"coach:{p_line[:40]}", vis.screen_key)
+                        state.record_action("coach_act", vis.screen_key)
                         return self._dispatch(state, obs, vis, p_act)
                 if self.vlm.actor_busy:
                     state.record_skip()
