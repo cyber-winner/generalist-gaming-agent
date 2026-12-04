@@ -376,3 +376,157 @@ class ScreenTrail:
             if all(float(np.abs(a[-1 - i][1] - a[-1 - i - k][1]).mean()) < 0.8 for i in range(k + 1)):
                 return " -> ".join(c[:36] for c in cmds)
         return ""
+
+
+@dataclass
+class MenuSignature:
+    """Quantized non-background layout ('ink') of a menu or game-over screen."""
+
+    buckets: np.ndarray
+    ink_idx: np.ndarray
+    is_opening: bool = False
+    first_seen_s: float = 0.0
+    was_left: bool = False
+    worked: tuple[Any, str] | None = None
+
+
+class MenuMemory:
+    """Remember menu/game-over screens via ink layout matching and replay actions that escaped them."""
+
+    GRID_W = 96
+    GRID_H = 60
+    INK_SHARE = 0.10
+    MIN_INK = 0.01
+    MATCH_THRESH = 0.60
+    MAX_MENUS = 3
+
+    def __init__(self) -> None:
+        self.menus: list[MenuSignature] = []
+        self.opening_captured: bool = False
+        self.active_menu: MenuSignature | None = None
+        self.menu_since: float = 0.0
+        self.replays_here: int = 0
+        self.last_replay_turn: int = -99
+        self.visit_confirmed: bool = False
+
+    def reset(self) -> None:
+        self.menus.clear()
+        self.opening_captured = False
+        self.active_menu = None
+        self.menu_since = 0.0
+        self.replays_here = 0
+        self.last_replay_turn = -99
+        self.visit_confirmed = False
+
+    def reset(self) -> None:
+        self.menus.clear()
+        self.opening_captured = False
+        self.active_menu = None
+        self.menu_since = 0.0
+        self.replays_here = 0
+        self.last_replay_turn = -99
+
+    @classmethod
+    def _extract_sig(cls, image_bytes: bytes) -> tuple[np.ndarray, np.ndarray] | None:
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as im:
+                im.draft("RGB", (cls.GRID_W * 4, cls.GRID_H * 4))
+                small = im.convert("RGB").resize((cls.GRID_W, cls.GRID_H), Image.Resampling.NEAREST)
+                arr = np.asarray(small, dtype=np.uint16)
+        except Exception:  # noqa: BLE001
+            return None
+        q = arr >> 5
+        buckets = ((q[:, :, 0] << 10) | (q[:, :, 1] << 5) | q[:, :, 2]).reshape(-1)
+        counts = np.bincount(buckets, minlength=32768)
+        limit = cls.INK_SHARE * len(buckets)
+        ink_idx = np.flatnonzero(counts[buckets] < limit)
+        return buckets, ink_idx
+
+    @classmethod
+    def _ink_match(cls, cur_buckets: np.ndarray, menu: MenuSignature) -> float:
+        if len(menu.ink_idx) < cls.MIN_INK * len(cur_buckets):
+            return 0.0
+        return float((cur_buckets[menu.ink_idx] == menu.buckets[menu.ink_idx]).mean())
+
+    def observe(
+        self,
+        image_bytes: bytes,
+        elapsed_s: float,
+        last_active_act: Any | None,
+        last_active_label: str = "",
+        *,
+        is_static: bool = False,
+        is_scene_change: bool = False,
+        confirmed_menu: bool = False,
+    ) -> MenuSignature | None:
+        sig = self._extract_sig(image_bytes)
+        if sig is None:
+            return None
+        buckets, ink_idx = sig
+        if not self.opening_captured and elapsed_s <= 3.0 and len(ink_idx) >= self.MIN_INK * len(buckets):
+            self.opening_captured = True
+            self.menus.append(
+                MenuSignature(buckets=buckets, ink_idx=ink_idx, is_opening=True, first_seen_s=elapsed_s)
+            )
+
+        matched = next((m for m in self.menus if self._ink_match(buckets, m) >= self.MATCH_THRESH), None)
+        if self.active_menu is not None and matched is None:
+            self.active_menu.was_left = True
+            if last_active_act is not None and getattr(last_active_act, "tool", "skip") != "skip":
+                self.active_menu.worked = (last_active_act, last_active_label)
+
+        # Require an actual still menu/game-over screen on return (never mid-animation gameplay).
+        if matched is not None and matched is not self.active_menu:
+            self.menu_since = elapsed_s
+            self.replays_here = 0
+            self.last_replay_turn = -99
+            self.visit_confirmed = is_static and ((not matched.is_opening) or is_scene_change or confirmed_menu)
+        elif matched is not None and is_static and ((not matched.is_opening) or is_scene_change or confirmed_menu):
+            self.visit_confirmed = True
+
+        reentered = (
+            is_static
+            and matched is not None
+            and (not matched.is_opening or matched.was_left)
+            and self.visit_confirmed
+        )
+
+        if matched is not None and not matched.is_opening and matched is self.active_menu:
+            if (elapsed_s - self.menu_since) >= 8.0:
+                if matched in self.menus:
+                    self.menus.remove(matched)
+                matched = None
+                reentered = False
+
+        if matched is None:
+            self.visit_confirmed = False
+        self.active_menu = matched
+        return matched if reentered else None
+
+    def learn_menu(self, image_bytes: bytes, elapsed_s: float, static_steps: int) -> bool:
+        if static_steps < 3 or len(self.menus) >= self.MAX_MENUS:
+            return False
+        sig = self._extract_sig(image_bytes)
+        if sig is None:
+            return False
+        buckets, ink_idx = sig
+        if len(ink_idx) < self.MIN_INK * len(buckets):
+            return False
+        if any(self._ink_match(buckets, m) >= self.MATCH_THRESH for m in self.menus):
+            return False
+        self.menus.append(
+            MenuSignature(buckets=buckets, ink_idx=ink_idx, is_opening=False, first_seen_s=elapsed_s)
+        )
+        return True
+
+    def next_replay(self, turn: int) -> tuple[Any, str] | None:
+        m = self.active_menu
+        if m is None or m.worked is None:
+            return None
+        if self.replays_here < 2 and (turn - self.last_replay_turn) >= 2:
+            self.replays_here += 1
+            self.last_replay_turn = turn
+            return m.worked
+        if self.replays_here >= 2 and (turn - self.last_replay_turn) >= 3:
+            m.worked = None
+        return None

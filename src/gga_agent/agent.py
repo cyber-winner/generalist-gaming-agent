@@ -28,6 +28,7 @@ from .autopilot import (
 from .dsl import compile_dsl, has_opposing_dirs
 from .lifecycle import GameState, LifecycleTracker, ProbeRecord
 from .perception import (
+    MenuMemory,
     VisualMetrics,
     compute_visual_metrics,
     find_salient_targets,
@@ -85,6 +86,10 @@ class Agent:
         self._ctl_offered: bool = False
         self._ctl_quick_deaths: int = 0
         self._ctl_samples: collections.deque[tuple[float, np.ndarray]] = collections.deque(maxlen=3)
+        self._menu_memory = MenuMemory()
+        self._prev_any_act: tuple[Action, str] | None = None
+        self._active_any_act: tuple[Action, str] | None = None
+        self._last_non_skip_act: tuple[Action, str] | None = None
 
     def _update_feedback(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
         last_action = obs.last_action or {}
@@ -119,6 +124,10 @@ class Agent:
             self._last_moving_action = self._active_dispatched_act
         self._active_dispatched_act = None if refused else self._prev_dispatched_act
         self._prev_dispatched_act = None
+        self._active_any_act = None if refused else self._prev_any_act
+        self._prev_any_act = None
+        if self._active_any_act is not None:
+            self._last_non_skip_act = self._active_any_act
 
         state.record_effect(
             obs.elapsed_s,
@@ -255,6 +264,8 @@ class Agent:
             return
         state.coach_goal = adv.plan
         state.coach_notes = f"[{adv.screen_state} | score={adv.score_text}] LEARNED: {adv.learned} | PLAN: {adv.plan}"
+        if _MENU_SCREEN_RE.search(adv.screen_state or ""):
+            self._menu_memory.learn_menu(obs.image, obs.elapsed_s, state.static_steps)
         self._coach_journal.append(
             f"t={obs.elapsed_s:.0f}s [{adv.screen_state} score={adv.score_text}] {adv.learned[:95]} -> {adv.plan[:140]}"
         )
@@ -635,6 +646,11 @@ class Agent:
         mode = str((act.meta or {}).get("mode", ""))
         self._prev_dispatched_act = act if (act.tool != "skip" and mode == "vlm_actor") else None
         if act.tool != "skip":
+            lbl = str((act.meta or {}).get("dsl") or mode or act.tool)[:48]
+            self._prev_any_act = (act, lbl)
+        else:
+            self._prev_any_act = None
+        if act.tool != "skip":
             self._last_ran_cmd = self._action_cmd_hint(act)
         elif float(getattr(obs, "program_left_s", 0.0) or 0.0) <= 0.1:
             self._last_ran_cmd = ""
@@ -733,6 +749,10 @@ class Agent:
                 self._prev_dispatched_act = None
                 self._active_dispatched_act = None
                 self._last_moving_action = None
+                self._menu_memory.reset()
+                self._prev_any_act = None
+                self._active_any_act = None
+                self._last_non_skip_act = None
                 self._ctl_offered = False
                 self._ctl_quick_deaths = 0
                 self._ctl_tracker.reset()
@@ -812,6 +832,35 @@ class Agent:
 
             self._consume_coach(state, obs, meta)
 
+            replay_src_act = self._last_non_skip_act[0] if self._last_non_skip_act else None
+            replay_src_lbl = self._last_non_skip_act[1] if self._last_non_skip_act else ""
+            confirmed_menu = bool(state.require_click_start or _MENU_SCREEN_RE.search(state.coach_notes))
+            is_static_screen = bool(vis.is_static or (len(obs.frames) >= 2 and vis.intra_diff < 0.8))
+            matched_menu = self._menu_memory.observe(
+                obs.image,
+                obs.elapsed_s,
+                replay_src_act,
+                replay_src_lbl,
+                is_static=is_static_screen,
+                is_scene_change=vis.is_scene_change,
+                confirmed_menu=confirmed_menu,
+            )
+            if matched_menu is not None:
+                if self._controller is not None and self._controller.on:
+                    self._controller.on = False
+                    self._controller.stopped = "on_menu"
+                if state.turn >= 2:
+                    rep = self._menu_memory.next_replay(state.turn)
+                    if rep is not None:
+                        rep_act, rep_lbl = rep
+                        act = Action(
+                            rep_act.tool,
+                            copy.deepcopy(rep_act.params),
+                            {**meta, "mode": "menu_replay", "dsl": rep_lbl[:40]},
+                        )
+                        state.record_action("menu_replay", vis.screen_key)
+                        return self._dispatch(state, obs, vis, act, launch_coach=False)
+
             # 1. Opening screen (offline VLM) or prolonged repeated stalemate
             vlm_ready = self.vlm.check_ready()
             rep_count, _ = self._vlm_repeat_streak(state)
@@ -831,7 +880,7 @@ class Agent:
 
             # 2. Active sequence running cleanly -> pre-fetch Actor and skip without interrupting
             prog_left = float(getattr(obs, "program_left_s", 0.0) or 0.0)
-            if prog_left > 0.25 and not vis.is_scene_change:
+            if prog_left > 0.25 and not vis.is_scene_change and matched_menu is None:
                 allow_concurrent = bool(
                     getattr(self.vlm, "enable_autopilot", False) or getattr(self.vlm, "coach_stateful", False)
                 )
