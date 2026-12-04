@@ -152,7 +152,14 @@ class Agent:
             ("key", "ArrowRight"),
             ("click", 0.76),
         ]
-        order = self.lifecycle.meta.preferred_opener_order()
+        order = list(self.lifecycle.meta.preferred_opener_order())
+        if state.candidate_keys == [] and state.uses_mouse:
+            order = [c for c in order if c.startswith("click")] or ["click_center", "click_salient"]
+            safe_unstuck = [x for x in safe_unstuck if x[0] == "click"]
+        elif not state.uses_mouse and not state.require_click_start and self._opener_idx < 8:
+            order = [c for c in order if not c.startswith("click")] or ["Space", "Enter"]
+            extra_keys = [("key", k) for k in state.candidate_keys[:2] if k not in ("Space", "Enter", "ArrowRight")]
+            safe_unstuck = [x for x in safe_unstuck if x[0] == "key"] + extra_keys
         step_mod = self._opener_idx % (len(order) + len(safe_unstuck))
         self._opener_idx += 1
 

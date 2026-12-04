@@ -39,14 +39,20 @@ _DSL_GRAMMAR = (
 )
 
 ACTOR_SYSTEM_PROMPT = (
-    "You are a real-time browser game agent (20 FPS, 200ms ticks).\n"
-    f"{_DSL_GRAMMAR}\n"
+    "Real-time browser game agent (20 FPS, 200ms ticks). Reply ONE concise DSL line (max 2 clauses, NO prose).\n"
+    "DSL (0-999 magenta grid, 0=left/top, 999=right/bottom):\n"
+    "  click X Y | rclick X Y | clicks X Y N\n"
+    "  move X Y [MS]            aim/steer WITHOUT clicking (default 450ms; never follow with click at same spot)\n"
+    "  drag X1 Y1 X2 Y2         press X1 Y1, drag, release\n"
+    "  tap Space [N]            quick press (N=1 on grids/menus; >=80 means MS hold)\n"
+    "  hold d [MS]              hold key(s) joined with '+' (e.g. `hold d 800`, `hold d+Space 500`)\n"
+    "  hold Mouse X Y [MS]      hold left button at X Y for MS ms (exact 350-750ms for charge gauges)\n"
+    "  hold d+Mouse X Y [MS] | wait MS | type TEXT\n"
+    "Chain with ';' (e.g. `hold d 400; hold d+Space 400`). Never write 'KEY', 'KEYS', or 'release'.\n"
     "Rules:\n"
-    "- Escape menus/game-over screens immediately (click Start/Play/Retry/Next or tap key shown like Space/Enter).\n"
-    "- Never combine opposing directions (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight, or Left;Right).\n"
-    "- Never idle with `wait` unless waiting out an active cutscene/cooldown; act decisively on targets, tiles, controls, or upgrades.\n"
-    "- Match controls: use `move X Y 500` WITHOUT clicking when steering/aiming pointer (never follow with `click` at the same spot); use `drag X1 Y1 X2 Y2` when pointer must stay held while moving; in grid/puzzle/turn-based games one `tap KEY 1` is one move (holding moves only once).\n"
-    "- Use 500-900ms holds/drags (or an open-ended final hold) in fast action games, 200-400ms for tight steering, exact 350-750ms `hold Mouse X Y MS` for hold-and-release timing/charge gauges, or `tap`/`click` on grids. Reply ONE concise DSL command line (max 2 clauses, NO prose)."
+    "- Escape menus/game-over immediately (click Start/Play/Retry/Next or tap Space/Enter).\n"
+    "- Never combine opposing directions (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight, Left;Right).\n"
+    "- Never `wait` unless waiting out a cutscene/cooldown; use `drag` if button stays held while moving, `tap KEY 1` on turn-based grids, `500-900ms` holds in action games."
 )
 
 COACH_SYSTEM_PROMPT = (
@@ -585,8 +591,8 @@ class VLMManager:
             try:
                 grid_jpg = annotate_grid_999_jpeg(
                     image_bytes,
-                    max_side=1024,
-                    quality=88,
+                    max_side=896,
+                    quality=86,
                     cursor_xy_999=cursor_xy_999,
                     crop_box=crop_box,
                 )
@@ -619,7 +625,7 @@ class VLMManager:
                 # Strip probe prefixes so Actor never echoes telemetry strings as DSL commands.
                 clean_diffs = [
                     e.replace("probe:", "").replace("unstuck:", "").replace("vlm:", "")
-                    for e in effect_log[-6:]
+                    for e in effect_log[-4:]
                 ]
                 ptr_str = f"last_ptr={cursor_xy_999[0]},{cursor_xy_999[1]} " if cursor_xy_999 is not None else ""
                 lessons_line = (
@@ -627,6 +633,7 @@ class VLMManager:
                     if reflections
                     else ""
                 )
+                err_line = f"last_err={last_action_err}\n" if last_action_err else ""
                 frames_hint = (
                     f"images=prev({prev_age_s:.1f}s ago) then NOW — compare what your last input changed.\n"
                     if (prev_image_bytes is not None and prev_age_s is not None)
@@ -639,9 +646,9 @@ class VLMManager:
                     f"{lessons_line}"
                     f"diff_log={clean_diffs}\n"
                     f"{warn}"
-                    f"last_err={last_action_err or 'none'}\n"
+                    f"{err_line}"
                     f"{frames_hint}"
-                    "Next DSL command:"
+                    "Next DSL:"
                 )
                 content.append({"type": "text", "text": state_txt})
 

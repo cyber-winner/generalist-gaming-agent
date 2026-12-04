@@ -91,9 +91,27 @@ def extract_candidate_keys(controls_text: str, description_text: str = "") -> li
 
 
 def controls_mention_mouse(controls_text: str, description_text: str = "") -> bool:
-    """Return True if the brief mentions mouse/pointer/aim/click/drag."""
+    """Return True if the brief mentions non-negated mouse/pointer/aim/click/drag."""
     combined = f"{controls_text} {description_text}"
-    return bool(re.search(r"\b(mouse|click|aim|pointer|cursor|drag|hover|scroll)\b", combined, re.I))
+    cleaned = re.sub(
+        r"\b(?:there\s+is\s+)?no\s+(?:[\w/,'-]+\s+){0,4}?(?:mouse|pointer|cursor|click|clicking|drag|dragging)\b[^.!?\n;,]*",
+        " ",
+        combined,
+        flags=re.I,
+    )
+    cleaned = re.sub(
+        r"\b(?:without|not\s+use|don't\s+use|do\s+not\s+use)\s+(?:a|the)?\s*(?:mouse|pointer|cursor)\b[^.!?\n;,]*",
+        " ",
+        cleaned,
+        flags=re.I,
+    )
+    cleaned = re.sub(
+        r"\b(?:mouse|pointer|cursor|clicking)\s+(?:is\s+not|are\s+not|not\s+used|does\s+nothing|has\s+no\s+effect|disabled)\b[^.!?\n;,]*",
+        " ",
+        cleaned,
+        flags=re.I,
+    )
+    return bool(re.search(r"\b(mouse|click|aim|pointer|cursor|drag|hover|scroll)\b", cleaned, re.I))
 
 
 def controls_require_click_start(controls_text: str, description_text: str = "") -> bool:
