@@ -67,7 +67,7 @@ AUTOPILOT_COACH_EXT = (
     "(e.g. 'hold a+Mouse 600 300', 'hold ArrowLeft'), '' to keep current hold, 'release' to stop moving, or 'DONE' to exit. Pixel API (0-999 grid):\n"
     "  s.me() -> player Blob once tracking locks (COLOURS says `= s.me()`), else None -> find player by RGB!\n"
     "  s.find((r,g,b), tol=30) -> Blobs largest-first (.x,.y,.w,.h,.n,.rgb,.static); skip `.static` for enemies/targets.\n"
-    "  s.moving(tol=30) -> changed Blobs; s.nearest(blobs, x, y=None); s.dist(a, b); s.pixel(x, y); s.mem (dict); math, random\n"
+    "  s.moving(tol=30) -> changed Blobs; s.nearest(blobs, x, y=None); s.lead(blob, sec=0.2) -> predicted (x,y); s.dist(a, b); s.pixel(x, y); s.mem (dict); math, random\n"
     "Rules for `control(s)`:\n"
     "- Use s.me() when COLOURS identifies it, else find by RGB from COLOURS (tol 30-55). If not found, return '' or fire rather than pinning into a corner.\n"
     "- NEVER return an unconditional constant movement hold (like `return 'hold ArrowRight'`); always branch on live `s.me()`, `s.find(...)`, or `s.moving()` positions relative to targets/line/hazards, else return '' or 'DONE'.\n"

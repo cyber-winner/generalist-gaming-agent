@@ -560,6 +560,17 @@ class CtlTracker:
                     same = np.hypot(mv_arr[:, 2] - dx, mv_arr[:, 3] - dy) <= max(5.0, 0.25 * mag)
                     shared = int((far & same).sum()) >= 2
                 tr["hist"].append((u[0], u[1], rx, ry, self.u_prev[0], self.u_prev[1], shared))
+            dt = t - tr["seen"]
+            last_sv = tr.pop("sv", None)
+            tr.pop("vel", None)
+            if not amb and 0.08 <= dt <= 0.85:
+                vx, vy = (b.x - tr["x"]) / dt, (b.y - tr["y"]) / dt
+                tr["sv"] = (vx, vy)
+                if last_sv is not None:
+                    dv = math.hypot(vx - last_sv[0], vy - last_sv[1])
+                    sp = math.hypot(vx, vy)
+                    if dv <= max(24.0, 0.55 * sp):
+                        tr["vel"] = ((2.0 * vx + last_sv[0]) / 3.0, (2.0 * vy + last_sv[1]) / 3.0)
             tr.update(x=b.x, y=b.y, n=b.n, rgb=b.rgb, blob=b, seen=t)
 
         pr = self.prior
@@ -663,6 +674,22 @@ class CtlTracker:
             return "  player: camera follows player near center (s.me() is None; steer by scene)"
         return "  player: none matched movement keys (find by colour)"
 
+    def moving_velocities(self, limit: int = 4) -> str:
+        """Summarize up to `limit` steadily moving non-static tracked colors per 0.2s tick."""
+        chosen: list[tuple[tuple[int, int, int], str]] = []
+        for tr in sorted(self.tracks, key=lambda a: -len(a["hist"])):
+            b = tr["blob"]
+            vel = tr.get("vel")
+            if tr["seen"] != self.t or vel is None or b.static or math.hypot(vel[0], vel[1]) < 15.0:
+                continue
+            if any(_near_rgb(b.rgb, c) for c, _ in chosen):
+                continue
+            dx, dy = int(round(vel[0] * 0.2)), int(round(vel[1] * 0.2))
+            chosen.append((b.rgb, f"{b.rgb} at ({b.x},{b.y}) moves ({dx:+},{dy:+})"))
+            if len(chosen) >= limit:
+                break
+        return " / ".join(line for _, line in chosen)
+
 
 def ctl_palette(cur: np.ndarray | None, prev: np.ndarray | None = None, k: int = 8, tracker: CtlTracker | None = None) -> str:
     """Summarize dominant object colors, moving objects, and detected player blob for Coach."""
@@ -701,6 +728,9 @@ def ctl_palette(cur: np.ndarray | None, prev: np.ndarray | None = None, k: int =
         lines.append("  moving now: " + (" ".join(map(repr, mv)) if mv else "nothing"))
     if tracker is not None:
         lines.append(tracker.describe())
+        mv_vel = tracker.moving_velocities()
+        if mv_vel:
+            lines.append(f"  velocities (/0.2s): {mv_vel}")
     return "\n".join(lines)
 
 
@@ -775,6 +805,32 @@ class CtlState:
         px, py = self._xy(x) if y is None else (float(x), float(y))  # type: ignore[arg-type]
         valid = [b for b in (blobs or []) if isinstance(b, Blob)]
         return min(valid, key=lambda b: (b.x - px) ** 2 + (b.y - py) ** 2) if valid else None
+
+    def lead(self, blob: Blob | tuple[float, float], seconds: float = 0.2) -> tuple[int, int]:
+        """Predict next (x, y) on 0-999 grid after `seconds` using tracked velocity, clamped to +/-100."""
+        px, py = self._xy(blob)
+        tr = self._tracker
+        if tr is None or not isinstance(blob, Blob):
+            return int(round(max(0.0, min(999.0, px)))), int(round(max(0.0, min(999.0, py))))
+        matches = [
+            t
+            for t in tr.tracks
+            if t["seen"] == tr.t
+            and "vel" in t
+            and _near_rgb(t["rgb"], blob.rgb)
+            and abs(t["x"] - blob.x) + abs(t["y"] - blob.y) <= 14
+        ]
+        if not matches:
+            return int(round(max(0.0, min(999.0, px)))), int(round(max(0.0, min(999.0, py))))
+        best = min(matches, key=lambda t: (abs(t["x"] - blob.x) + abs(t["y"] - blob.y), -int(t["n"])))
+        vx, vy = best["vel"]
+        dt = min(0.45, max(0.0, float(seconds)))
+        dx = max(-100.0, min(100.0, dt * vx))
+        dy = max(-100.0, min(100.0, dt * vy))
+        return (
+            int(round(max(0.0, min(999.0, px + dx)))),
+            int(round(max(0.0, min(999.0, py + dy)))),
+        )
 
     def pixel(self, x: float, y: float) -> tuple[int, int, int]:
         h, w, _ = self._cur.shape

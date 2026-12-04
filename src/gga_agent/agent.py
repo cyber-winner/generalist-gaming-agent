@@ -649,11 +649,11 @@ class Agent:
             last_err = str(obs.last_action.get("error", "refused"))
         rep_count, last_dsl = self._vlm_repeat_streak(state)
         next_launch = self._actor_launches + 1
-        # Attach previous frame only when starting gameplay, after no-ops, on jumps, or every 3rd moving turn.
+        # Attach previous frame only during initial orientation or right after a no-op so moving turns stay 1-img fast.
         send_prev = (
             self._prev_raw_jpeg is not None
             and step_diff >= 1.2
-            and (state.turn <= 6 or state.noop_streak >= 1 or step_diff >= 6.0 or (next_launch % 3 == 0))
+            and (state.turn <= 3 or state.noop_streak >= 1)
         )
         cursor_xy_999 = (
             px_to_grid_999(
@@ -806,7 +806,9 @@ class Agent:
                 need_click_start = state.require_click_start and state.click_start_attempts < 3 and state.turn <= 4
                 if need_click_start or (not state.opening_escaped and state.turn <= 8 and vis.opening_diff < 1.5) or state.static_steps >= 6:
                     return self._dispatch(state, obs, vis, self._opener_or_unstuck_action(state, obs, meta), launch_coach=False)
-            elif state.static_steps >= 16 and rep_count >= 5 and state.turn % 3 == 0:
+            elif (not state.opening_escaped and state.static_steps >= 8 and rep_count >= 3 and state.turn % 2 == 0) or (
+                state.static_steps >= 16 and rep_count >= 5 and state.turn % 3 == 0
+            ):
                 return self._dispatch(state, obs, vis, self._opener_or_unstuck_action(state, obs, meta), launch_coach=False)
 
             # 1b. Closed-loop 5Hz AutoPILOT pixel controller (runs before skip_running for real-time reaction)
