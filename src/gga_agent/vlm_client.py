@@ -39,20 +39,16 @@ _DSL_GRAMMAR = (
 )
 
 ACTOR_SYSTEM_PROMPT = (
-    "Real-time browser game agent (20 FPS, 200ms ticks). Reply ONE concise DSL line (max 2 clauses, NO prose).\n"
-    "DSL (0-999 magenta grid, 0=left/top, 999=right/bottom):\n"
-    "  click X Y | rclick X Y | clicks X Y N\n"
-    "  move X Y [MS]            aim/steer WITHOUT clicking (default 450ms; never follow with click at same spot)\n"
-    "  drag X1 Y1 X2 Y2         press X1 Y1, drag, release\n"
-    "  tap Space [N]            quick press (N=1 on grids/menus; >=80 means MS hold)\n"
-    "  hold d [MS]              hold key(s) joined with '+' (e.g. `hold d 800`, `hold d+Space 500`)\n"
-    "  hold Mouse X Y [MS]      hold left button at X Y for MS ms (exact 350-750ms for charge gauges)\n"
-    "  hold d+Mouse X Y [MS] | wait MS | type TEXT\n"
-    "Chain with ';' (e.g. `hold d 400; hold d+Space 400`). Never write 'KEY', 'KEYS', or 'release'.\n"
-    "Rules:\n"
-    "- Escape menus/game-over immediately (click Start/Play/Retry/Next or tap Space/Enter).\n"
-    "- Never combine opposing directions (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight, Left;Right).\n"
-    "- Never `wait` unless waiting out a cutscene/cooldown; use `drag` if button stays held while moving, `tap KEY 1` on turn-based grids, `500-900ms` holds in action games."
+    "Browser game agent (20 FPS, 200ms). Reply ONE DSL line (max 2 clauses, NO prose).\n"
+    "0-999 magenta grid (0=left/top, 999=right/bottom):\n"
+    "  click X Y | rclick X Y | clicks X Y N | wait MS | type TEXT\n"
+    "  move X Y [MS]  (steer/aim NO click, def 450ms; never click same XY)\n"
+    "  drag X1 Y1 X2 Y2 | tap Space [N]  (N=1 on grids/menus; >=80=MS hold)\n"
+    "  hold d [MS] (e.g. `hold d 800`, `hold d+Space 500`)\n"
+    "  hold Mouse X Y [MS] (350-750ms gauges) | hold d+Mouse X Y [MS]\n"
+    "Chain ';'. Never write 'KEY','KEYS','release' or opposing dirs (w+s,a+d,L+R,U+D).\n"
+    "Menus: click Play/Start (prefer Easy/Cadet/Beginner if modes shown) or tap Space/Enter.\n"
+    "Controls: `move` to aim, `drag` if held, `tap KEY 1` once on grids, `200-400ms` tight steer, `500-900ms` action holds, no idle `wait`."
 )
 
 COACH_SYSTEM_PROMPT = (
@@ -90,7 +86,7 @@ AUTOPILOT_COACH_EXT = (
     "    away = 'a' if f.x > p.x else 'd'\n"
     "    return f'hold {away}+Mouse {f.x} {f.y}'\n"
     "```\n"
-    "- CRITICAL: On menus, game-over, tutorials, strategy/artillery/network, puzzle/tile-sliding/rotation, road/terrain `drag` games, timed hold-to-extend bridges, platformer jump-timing, clicker/upgrade-buyer, and tower defence, ALWAYS write `CODE: none`!\n"
+    "- CRITICAL: On menus, game-over, tutorials, strategy/artillery/network, puzzle/tile-sliding/rotation, flying/pitch/heading-rotation games (Left/Right pitch/rotate rather than X-move), road/terrain `drag` games, timed hold-to-extend bridges, platformer jump-timing, clicker/upgrade-buyer, and tower defence, ALWAYS write `CODE: none`!\n"
     "- No imports/while loops/comments. To resume or preserve a working controller: `CODE: keep`."
 )
 
@@ -577,6 +573,7 @@ class VLMManager:
         prev_age_s: float | None = None,
         reflections: list[str] | None = None,
         cycle_warning: str = "",
+        menu_hint: str = "",
     ) -> bool:
         if not self.check_ready():
             return False
@@ -591,14 +588,14 @@ class VLMManager:
             try:
                 grid_jpg = annotate_grid_999_jpeg(
                     image_bytes,
-                    max_side=896,
-                    quality=86,
+                    max_side=800,
+                    quality=85,
                     cursor_xy_999=cursor_xy_999,
                     crop_box=crop_box,
                 )
                 content: list[dict[str, Any]] = []
                 if prev_image_bytes is not None:
-                    prev_jpg = annotate_grid_999_jpeg(prev_image_bytes, max_side=512, quality=72, crop_box=crop_box)
+                    prev_jpg = annotate_grid_999_jpeg(prev_image_bytes, max_side=384, quality=68, crop_box=crop_box)
                     content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(prev_jpg)}})
                 content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(grid_jpg)}})
 
@@ -624,15 +621,16 @@ class VLMManager:
                 warn = ("\n".join(warns) + "\n") if warns else ""
                 # Strip probe prefixes so Actor never echoes telemetry strings as DSL commands.
                 clean_diffs = [
-                    e.replace("probe:", "").replace("unstuck:", "").replace("vlm:", "")
-                    for e in effect_log[-4:]
+                    e.replace("probe:", "").replace("unstuck:", "").replace("vlm:", "")[:52]
+                    for e in effect_log[-3:]
                 ]
-                ptr_str = f"last_ptr={cursor_xy_999[0]},{cursor_xy_999[1]} " if cursor_xy_999 is not None else ""
+                ptr_str = f"ptr={cursor_xy_999[0]},{cursor_xy_999[1]}" if cursor_xy_999 is not None else ""
                 lessons_line = (
                     "lessons=" + " | ".join(reflections) + "\n"
                     if reflections
                     else ""
                 )
+                menu_line = f"{menu_hint}\n" if menu_hint else ""
                 err_line = f"last_err={last_action_err}\n" if last_action_err else ""
                 frames_hint = (
                     f"images=prev({prev_age_s:.1f}s ago) then NOW — compare what your last input changed.\n"
@@ -640,11 +638,12 @@ class VLMManager:
                     else ""
                 )
                 state_txt = (
-                    f"t={elapsed_s:.1f}s left={remaining_s:.1f}s viewport={width}x{height} {ptr_str}\n"
-                    f"effective_keys={responsive_keys[:6]}\n"
+                    f"t={elapsed_s:.1f}s left={remaining_s:.1f}s {width}x{height} {ptr_str}\n"
+                    f"keys={responsive_keys[:6]}\n"
                     f"coach={coach_summary or 'none'}\n"
                     f"{lessons_line}"
-                    f"diff_log={clean_diffs}\n"
+                    f"{menu_line}"
+                    f"diff={clean_diffs}\n"
                     f"{warn}"
                     f"{err_line}"
                     f"{frames_hint}"
@@ -655,7 +654,7 @@ class VLMManager:
                 messages = [
                     {"role": "system", "content": ACTOR_SYSTEM_PROMPT},
                     # Static game brief kept at message[1] for prefix-cache hits across turns.
-                    {"role": "user", "content": f"Game brief:\nGoal: {description}\nControls: {controls}"},
+                    {"role": "user", "content": f"Goal: {description[:220]}\nControls: {controls[:220]}"},
                     {"role": "user", "content": content},
                 ]
                 raw = self._chat_text(

@@ -673,6 +673,11 @@ class Agent:
             if self._last_ptr_px is not None
             else None
         )
+        menu_hint = (
+            "menu=click Easy/Cadet/Beginner mode if modes shown, else Play/Start"
+            if (state.require_click_start and not state.opening_escaped and state.turn <= 3)
+            else ""
+        )
         launched = self.vlm.trigger_actor(
             game_index=state.game_index,
             elapsed_s=obs.elapsed_s,
@@ -694,6 +699,7 @@ class Agent:
             recent_noops=list(state.recent_noops),
             dead_on_screen=list(state.screen_noops.get(screen_key, ())) if screen_key else None,
             crop_box=state.crop_box,
+            menu_hint=menu_hint,
         )
         if launched:
             self._actor_launches = next_launch
