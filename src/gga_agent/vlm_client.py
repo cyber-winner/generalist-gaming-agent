@@ -100,7 +100,7 @@ AUTOPILOT_COACH_PROMPT = (
     "- Racing / road-shaping: on `drag` road games draw gentle paths ahead of the vehicle (`CODE: none`); if Arrow keys rotate heading, steer along road angle.\n"
     "- Shooter / arena / dodger / line-follower: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups.\n"
     "- Tutorials / dialogs / menus / game-over: obey on-screen prompt or click Play/Start/Retry immediately.\n"
-    "Keep internal thinking brief (<320 words) so replies finish fast without truncating.\n"
+    "Keep internal thinking brief (<450 words) so replies finish cleanly without truncating.\n"
     "Verify coordinates and COLOURS carefully, then output concisely in this exact format:\n"
     "SCREEN: <menu|playing|game_over|paused + key object>\n"
     "SCORE: <score/money/level or ?>\n"
@@ -188,9 +188,9 @@ def parse_actor_reply(
 
 
 def parse_coach_reply(raw_text: str) -> dict[str, str]:
-    """Parse 5-line SCREEN/SCORE/LEARNED/PLAN/ACT and optional CODE block coach output."""
+    """Parse SCREEN/SCORE/LEARNED/REFLECT/PLAN/ACT and optional CODE block coach output."""
     cleaned = re.sub(r"(?s)<think>.*?</think>", "", raw_text).strip()
-    fields = {"SCREEN": "", "SCORE": "", "LEARNED": "", "PLAN": "", "ACT": "", "CODE": ""}
+    fields = {"SCREEN": "", "SCORE": "", "LEARNED": "", "REFLECT": "", "PLAN": "", "ACT": "", "CODE": ""}
     lines = cleaned.splitlines()
     for idx, line in enumerate(lines):
         if ":" not in line:
@@ -234,6 +234,7 @@ class CoachAdvice:
     scene_hash: str
     crop_box: tuple[int, int, int, int] | None = None
     code_text: str = ""
+    reflect_line: str = ""
 
 
 class CoachConvo:
@@ -558,6 +559,8 @@ class VLMManager:
         recent_noops: list[str] | None = None,
         dead_on_screen: list[str] | None = None,
         crop_box: tuple[int, int, int, int] | None = None,
+        prev_age_s: float | None = None,
+        reflections: list[str] | None = None,
     ) -> bool:
         if not self.check_ready():
             return False
@@ -605,13 +608,25 @@ class VLMManager:
                     for e in effect_log[-6:]
                 ]
                 ptr_str = f"last_ptr={cursor_xy_999[0]},{cursor_xy_999[1]} " if cursor_xy_999 is not None else ""
+                lessons_line = (
+                    "lessons=" + " | ".join(reflections) + "\n"
+                    if reflections
+                    else ""
+                )
+                frames_hint = (
+                    f"images=prev({prev_age_s:.1f}s ago) then NOW — compare what your last input changed.\n"
+                    if (prev_image_bytes is not None and prev_age_s is not None)
+                    else ""
+                )
                 state_txt = (
                     f"t={elapsed_s:.1f}s left={remaining_s:.1f}s viewport={width}x{height} {ptr_str}\n"
                     f"effective_keys={responsive_keys[:6]}\n"
                     f"coach={coach_summary or 'none'}\n"
+                    f"{lessons_line}"
                     f"diff_log={clean_diffs}\n"
                     f"{warn}"
                     f"last_err={last_action_err or 'none'}\n"
+                    f"{frames_hint}"
                     "Next DSL command:"
                 )
                 content.append({"type": "text", "text": state_txt})
@@ -674,6 +689,9 @@ class VLMManager:
         big_before_frame: tuple[float, bytes] | None = None,
         allow_think: bool = True,
         allow_code: bool = True,
+        prev_age_s: float | None = None,
+        reflections: list[str] | None = None,
+        ask_reflect: bool = False,
     ) -> bool:
         if not self.check_ready():
             return False
@@ -698,16 +716,23 @@ class VLMManager:
                     diff_jpg = make_diff_image_jpeg(images[-2], images[-1], crop_box=crop_box)
                     if diff_jpg is not None:
                         content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(diff_jpg)}})
-                        diff_note = "\nLast image highlights changed pixels in color on dark grey."
+                        age_txt = f" ({prev_age_s:.1f}s ago -> NOW)" if prev_age_s is not None else ""
+                        diff_note = f"\nLast image highlights changed pixels{age_txt} in color on dark grey."
                 if big_before_frame is not None:
                     diff_note += f"\nFirst image is frame at t={big_before_frame[0]:.1f}s right before scene change."
                 extra_blocks: list[str] = []
+                if reflections:
+                    extra_blocks.append("LESSONS (apply these changes on retry):\n- " + "\n- ".join(reflections))
                 if palette_report:
                     extra_blocks.append(f"COLOURS:\n{palette_report}")
                 if controller_status:
                     extra_blocks.append(f"CONTROLLER:\n{controller_status}")
                 if ctl_note:
                     extra_blocks.append(f"CTL_NOTE: {ctl_note}")
+                if ask_reflect:
+                    extra_blocks.append(
+                        "If a run/life/level just ended or reset, add `REFLECT: cause: <what ended it>; change: <one fix for retry>`, else `REFLECT: none`."
+                    )
                 extra_str = ("\n" + "\n".join(extra_blocks)) if extra_blocks else ""
                 warmup_note = (
                     "\nWarmup orientation turn: reply 5 terse lines + CODE: none."
@@ -740,6 +765,7 @@ class VLMManager:
                         scene_hash=scene_hash,
                         crop_box=crop_box,
                         code_text=fields.get("CODE", ""),
+                        reflect_line=fields.get("REFLECT", "")[:200],
                     )
                     with self._lock:
                         if req_start_t >= self._min_valid_wall_t:
