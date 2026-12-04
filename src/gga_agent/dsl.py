@@ -154,7 +154,8 @@ def compile_dsl(
 
         elif cmd in ("move", "hover", "aim") and len(args) >= 2 and _is_num(args[0]) and _is_num(args[1]):
             px, py = _grid_to_px(float(args[0]), float(args[1]), width, height, crop_box)
-            ms = int(float(args[2])) if len(args) >= 3 and _is_num(args[2]) else 450
+            default_move_ms = 450 if is_last else 50
+            ms = int(float(args[2])) if len(args) >= 3 and _is_num(args[2]) else default_move_ms
             ms = max(50, min(MAX_HOLD_MS, ms))
             steps.append({"x": px, "y": py, "duration_ms": ms})
             end_release_needed = False

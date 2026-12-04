@@ -41,14 +41,14 @@ _DSL_GRAMMAR = (
 ACTOR_SYSTEM_PROMPT = (
     "Browser game agent (20 FPS, 200ms). Reply ONE DSL line (max 2 clauses, NO prose).\n"
     "0-999 magenta grid (0=left/top, 999=right/bottom):\n"
-    "  click X Y | rclick X Y | clicks X Y N | wait MS | type TEXT\n"
+    "  click X Y | rclick X Y | clicks X Y N | drag X1 Y1 X2 Y2\n"
     "  move X Y [MS]  (steer/aim NO click, def 450ms; never click same XY)\n"
-    "  drag X1 Y1 X2 Y2 | tap Space [N]  (N=1 on grids/menus; >=80=MS hold)\n"
-    "  hold d [MS] (e.g. `hold d 800`, `hold d+Space 500`)\n"
-    "  hold Mouse X Y [MS] (350-750ms gauges) | hold d+Mouse X Y [MS]\n"
+    "  tap Space [N]  (N=1 on grids/menus; >=80=MS hold)\n"
+    "  hold d [MS] (e.g. `hold d 800`, `hold d+Space 500`) | hold Mouse X Y [MS] (350-750ms gauges)\n"
+    "  hold d+Mouse X Y [MS] | type TEXT | wait MS\n"
     "Chain ';'. Never write 'KEY','KEYS','release' or opposing dirs (w+s,a+d,L+R,U+D).\n"
     "Menus: click Play/Start (prefer Easy/Cadet/Beginner if modes shown) or tap Space/Enter.\n"
-    "Controls: `move` to aim, `drag` if held, `tap KEY 1` once on grids, `200-400ms` tight steer, `500-900ms` action holds, no idle `wait`."
+    "Controls: `move` to aim, `drag` if held, 1 bare `tap KEY 1` on grids (NO hold, NO `; wait`), `200-400ms` tight steer, `500-900ms` action holds."
 )
 
 COACH_SYSTEM_PROMPT = (
@@ -588,8 +588,8 @@ class VLMManager:
             try:
                 grid_jpg = annotate_grid_999_jpeg(
                     image_bytes,
-                    max_side=800,
-                    quality=85,
+                    max_side=896,
+                    quality=86,
                     cursor_xy_999=cursor_xy_999,
                     crop_box=crop_box,
                 )
@@ -621,8 +621,8 @@ class VLMManager:
                 warn = ("\n".join(warns) + "\n") if warns else ""
                 # Strip probe prefixes so Actor never echoes telemetry strings as DSL commands.
                 clean_diffs = [
-                    e.replace("probe:", "").replace("unstuck:", "").replace("vlm:", "")[:52]
-                    for e in effect_log[-3:]
+                    e.replace("probe:", "").replace("unstuck:", "").replace("vlm:", "")
+                    for e in effect_log[-4:]
                 ]
                 ptr_str = f"ptr={cursor_xy_999[0]},{cursor_xy_999[1]}" if cursor_xy_999 is not None else ""
                 lessons_line = (
@@ -654,7 +654,7 @@ class VLMManager:
                 messages = [
                     {"role": "system", "content": ACTOR_SYSTEM_PROMPT},
                     # Static game brief kept at message[1] for prefix-cache hits across turns.
-                    {"role": "user", "content": f"Goal: {description[:220]}\nControls: {controls[:220]}"},
+                    {"role": "user", "content": f"Goal: {description[:600]}\nControls: {controls[:600]}"},
                     {"role": "user", "content": content},
                 ]
                 raw = self._chat_text(
