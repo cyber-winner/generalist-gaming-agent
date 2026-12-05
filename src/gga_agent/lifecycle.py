@@ -83,6 +83,7 @@ class GameState:
     genre: str = ""
     score_history: list[tuple[float, str]] = field(default_factory=list)
     reflections: list[str] = field(default_factory=list)
+    _startup_noop_cleared: bool = False
 
     def _note_noop_action(self, label: str, screen_key: str = "") -> None:
         clean = label.split(":", 1)[-1].strip()
@@ -128,6 +129,11 @@ class GameState:
         # GGA runs with 1-turn pipeline lag (latency_frames=4): vis.step_diff at turn t
         # measures execution of the prior active action, whereas obs.last_action.ok=False
         # reports whether the newly dispatched pending action was refused.
+        if not self.opening_escaped:
+            if elapsed_s >= 2.2 and not self._startup_noop_cleared:
+                self._startup_noop_cleared = True
+                self.recent_noops.clear()
+                self.screen_noops.clear()
         if self.active_action_label:
             loc = ""
             if diff_bbox_999 is not None and step_diff >= 1.2:
@@ -271,6 +277,7 @@ class LifecycleTracker:
                     self.state.pending_probe = None
                     self.state.active_probe = None
                     self.state._last_turn_skipped = False
+                    self.state._startup_noop_cleared = False
                     self.state.recent_noops.clear()
                     self.state.screen_noops.clear()
 

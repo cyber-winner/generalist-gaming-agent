@@ -2072,7 +2072,7 @@ def test_v58_a387_pixel_verified_stall_guard_and_live_turn_exit() -> None:
     a_old = ag.step(Observation(image=img_drift, elapsed_s=15.2, info=info, frames=[]), [])
     assert (a_old.meta or {}).get("mode") != "coach_act"
 
-    # 4. Live-motion auto-exit cancels stale MODE: turns when step_diff >= 2.5 past turn_until + 0.6.
+    # 4. Transient animation past turn_until+0.8 keeps MODE: turns; 4 consecutive live frames past +1.8 exit turns.
     advice_queue.append(
         CoachAdvice(
             screen_state="play",
@@ -2089,6 +2089,108 @@ def test_v58_a387_pixel_verified_stall_guard_and_live_turn_exit() -> None:
     a_t = ag.step(Observation(image=img_drift, elapsed_s=16.0, info=info, frames=[]), [])
     assert ag._turn_hold is True and (a_t.meta or {}).get("mode") == "turn_coach"
     assert ag._turn_until is not None
-    # Simulate noticeable autonomous motion after turn_until + 0.6s -> auto-exits turns cleanly
-    a_live = ag.step(Observation(image=img_a, elapsed_s=float(ag._turn_until) + 0.8, info=info, frames=[]), [])
+    # Single animation frame right after turn_until+0.8s must NOT abort genuine turn resolution.
+    a_anim = ag.step(Observation(image=img_a, elapsed_s=float(ag._turn_until) + 0.8, info=info, frames=[]), [])
+    assert ag._turn_hold is True and (a_anim.meta or {}).get("mode") == "turn_wait"
+    # 4 consecutive high-diff live frames past turn_until + 1.8s auto-exit stale MODE: turns.
+    t_live = float(ag._turn_until) + 1.9
+    for idx in range(4):
+        frame_img = img_drift if idx % 2 == 0 else img_a
+        a_live = ag.step(Observation(image=frame_img, elapsed_s=t_live + idx * 0.2, info=info, frames=[]), [])
     assert ag._turn_hold is False and (a_live.meta or {}).get("mode") != "turn_wait"
+
+
+def test_v59_cooldown_noop_clear_and_controls_parsing() -> None:
+    from gga_agent.agent import Agent
+    from gga_agent.lifecycle import GameState
+    from gga_agent.protocol_utils import extract_candidate_keys
+
+    # 1. Phrasal particles & spatial words don't create bogus keys, and clause-initial 'A <verb>' keeps 'a'.
+    rot_keys = extract_candidate_keys("Press Space. A turns clockwise and D counter-clockwise.")
+    assert "a" in rot_keys and "d" in rot_keys and "Space" in rot_keys
+    flight_keys = extract_candidate_keys("A or X speeds up and Z slows down. Left and right arrows rotate.")
+    assert "a" in flight_keys and "x" in flight_keys and "z" in flight_keys
+    assert "ArrowUp" not in flight_keys and "ArrowDown" not in flight_keys
+    toggle_keys = extract_candidate_keys("Click or tap to switch space.", "Switch between two spaces to dodge.")
+    assert "Space" not in toggle_keys
+    prose_keys = extract_candidate_keys("A bridge crosses the gap; click to extend a plank.")
+    assert "a" not in prose_keys
+
+    # 2. Startup cooldown NOOPs recorded <2.2s are cleared once at >=2.2s when still on opening screen.
+    st = GameState(
+        game_index=1,
+        description="Action",
+        controls="Press Enter to start.",
+        width=256,
+        height=256,
+        candidate_keys=["Enter"],
+        uses_mouse=False,
+    )
+    st.record_action("vlm:tap Enter", "title_sk")
+    st.record_effect(0.4, 0.0, False, screen_key="title_sk")
+    st.record_action("vlm:tap Space", "title_sk")
+    st.record_effect(0.6, 0.0, False, screen_key="title_sk")
+    assert "tap Enter" in st.screen_noops.get("title_sk", [])
+    st.record_action("vlm:tap Enter", "title_sk")
+    st.record_effect(2.3, 0.0, False, screen_key="title_sk")
+    # Prior <2.2s Enter ban was cleared at 2.3s (only latest tap Space from t=0.6s shifted in at t=2.3s).
+    assert "tap Enter" not in st.screen_noops.get("title_sk", [])
+
+    # 3. Pre-Actor _take_verified_coach_act intercepts static repeats but NOT live moving steering repeats.
+    actor_calls: list[dict[str, object]] = []
+
+    class _VLM:
+        configured = True
+        enable_autopilot = True
+        coach_stateful = True
+        actor_busy = False
+        coach_busy = False
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, elapsed_s: float):
+            return None
+
+        def pop_actor_decision(self, game_index: int, max_age_s: float = 2.0):
+            return None
+
+        def trigger_actor(self, **kw: object) -> bool:
+            actor_calls.append(dict(kw))
+            return True
+
+        def trigger_coach(self, **kw: object) -> bool:
+            return True
+
+    img_a = _scene_jpeg(bg=(20, 25, 30), player_xy=(128, 128))
+    img_b = _scene_jpeg(bg=(20, 25, 30), player_xy=(160, 128))
+    ag = Agent()
+    ag.vlm = _VLM()  # type: ignore[assignment]
+    ag.actor_wait_s = 0.0
+    ag.actor_moving_wait_s = 0.0
+    ag.coach_min_gap_s = 999.0
+    info = {"width": 256, "height": 256, "description": "Steer", "controls": "Move cursor"}
+    ag.step(Observation(image=img_a, elapsed_s=0.2, info=info, frames=[]), [])
+    gst = ag.lifecycle.state
+    assert gst is not None
+    gst.opening_escaped = True
+    gst.action_history = ["vlm:move 600 400"] * 5
+    gst.noop_streak = 0
+    ag._pending_coach_act = (Action("wait", {"duration_ms": 200}, {"mode": "coach_act"}), "wait 200", 1.0, gst.crop_box, None, False)
+    n_before = len(actor_calls)
+    ag.step(Observation(image=img_b, elapsed_s=1.4, info=info, frames=[]), [])
+    assert len(actor_calls) == n_before + 1  # moving repeat went to Actor, not pre-Actor stall guard
+
+    # Now static screen (img_b again) with rep_count=5 -> intercepted BEFORE calling Actor.
+    gst.action_history = ["vlm:move 600 400"] * 5
+    ag._pending_coach_act = (Action("wait", {"duration_ms": 200}, {"mode": "coach_act"}), "wait 200", 1.4, gst.crop_box, None, False)
+    n_static_before = len(actor_calls)
+    st_act = ag.step(Observation(image=img_b, elapsed_s=1.6, info=info, frames=[]), [])
+    assert len(actor_calls) == n_static_before
+    assert (st_act.meta or {}).get("mode") == "coach_act"

@@ -59,8 +59,10 @@ def _strip_spatial_and_negated(text: str) -> str:
         r"\b(?:left|right)[\s-]+click(?:ing|s)?\b"
         r"|\b(?:left|right)\s+(?:mouse\s+)?(?:button|edge|corner|side)\b"
         r"|\b(?:top|bottom)\s+(?:left|right)\b"
-        r"|\b(?:lay\s+it|upside)\s+down\b"
-        r"|\bpicks?\s+up\b"
+        r"|\b(?:lay\s+it|upside|slows?)\s+down\b"
+        r"|\b(?:picks?|speeds?)\s+up\b"
+        r"|\bpower[\s-]+ups?\b"
+        r"|\b(?:two|other|another|each|switch(?:ing)?|between|outer|deep)\s+spaces?\b"
         r"|\b(?:move|steer)\s+(?:the\s+)?(?:mouse|pointer|cursor)\s+(?:left|right|up|down)(?:\s*(?:,|or|and)\s*(?:left|right|up|down))*\b",
         " ",
         cleaned,
@@ -114,8 +116,19 @@ def _scan_keys_in_text(cleaned_ctrl: str) -> list[str]:
             if not re.search(r"(?:[,/+\-'\"]\s*|\b(?:key|keys|press|hold|tap)\s+)$", before, re.I) and not re.match(r"^\s*[,/+\-'\"]", after):
                 continue
         elif ch.lower() == "a":
+            verb_after = re.match(
+                r"^\s+(?:turns?|rotates?|moves?|steers?|speeds?|accelerates?|slows?|flips?|fires?|shoots?|jumps?|attacks?|dashes?|buys?|drops?|bombs?|uses?|picks?|activates?|switches?|toggles?|controls?)\b",
+                cleaned_ctrl[m.end() :],
+            )
+            in_brackets = (
+                m.start() > 0
+                and cleaned_ctrl[m.start() - 1] == "["
+                and cleaned_ctrl[m.end() : m.end() + 1] == "]"
+            )
             if not (
-                re.search(r"(?:[,/+\-'\"]\s*|\b(?:key|keys|press|hold|tap)\s+)$", before, re.I)
+                in_brackets
+                or (ch == "A" and verb_after)
+                or re.search(r"(?:[,/+\-'\"]\s*|\b(?:key|keys|press|hold|tap)\s+)$", before, re.I)
                 or re.match(r"^(?:\s*(?:,|/|\bor\b|\band\b)|['\"])", after, re.I)
             ):
                 continue

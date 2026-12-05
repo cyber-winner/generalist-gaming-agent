@@ -131,6 +131,7 @@ class Agent:
         self._turn_moves: int = 0
         self._turn_live: float = 0.0
         self._turn_live_prev: float = 0.0
+        self._turn_live_frames: int = 0
 
     def _update_feedback(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
         last_action = obs.last_action or {}
@@ -429,12 +430,14 @@ class Agent:
             self._turn_until = None
             self._turn_t = obs.elapsed_s
             self._turn_still = 0
+            self._turn_live_frames = 0
             self._pending_coach_act = None
             self._coach_req_snap = None
         else:
             self._turn_hold = False
             self._turn_act = None
             self._turn_until = None
+            self._turn_live_frames = 0
             if compiled_act is not None:
                 snap = self._coach_req_snap
                 self._coach_req_snap = None
@@ -999,7 +1002,7 @@ class Agent:
                     self._coach_journal.clear()
                 else:
                     # Browser reload within same game: keep durable LEARNED facts & reflections, drop stale SCREEN/PLAN.
-                    self._coach_journal = [j for j in self._coach_journal[-2:]]
+                    self._coach_journal = collections.deque(list(self._coach_journal)[-2:], maxlen=4)
                     if "LEARNED:" in state.coach_notes:
                         learned_part = state.coach_notes.split("LEARNED:", 1)[1].split("| PLAN:", 1)[0].strip()
                         state.coach_notes = f"LEARNED: {learned_part}" if learned_part else ""
@@ -1020,6 +1023,7 @@ class Agent:
                 self._turn_moves = 0
                 self._turn_live = 0.0
                 self._turn_live_prev = 0.0
+                self._turn_live_frames = 0
                 self._ctl_offered = False
                 self._ctl_quick_deaths = 0
                 self._post_intro_coached = False
@@ -1154,12 +1158,14 @@ class Agent:
             if ctl_act is not None:
                 self._turn_hold = False
                 self._turn_act = None
+                self._turn_live_frames = 0
                 return ctl_act
 
             # 1c. Turns mode: pause fast Actor on mouse-driven turn puzzles/strategy; play only Coach ACT cleanly.
             if self._controller is not None and self._controller.on:
                 self._turn_hold = False
                 self._turn_act = None
+                self._turn_live_frames = 0
             elif self._turn_hold and vlm_ready:
                 if (
                     self._turn_act is None
@@ -1175,6 +1181,7 @@ class Agent:
                     prog_s = _action_program_s(t_act, float((obs.info or {}).get("fps") or 20.0))
                     self._turn_until = obs.elapsed_s + max(0.3, prog_s) + 1.0
                     self._turn_still = 0
+                    self._turn_live_frames = 0
                     self._turn_t = obs.elapsed_s
                     t_act.meta = {**meta, "mode": "turn_coach", "dsl": t_lbl[:80]}
                     self._bridge_count = 0
@@ -1182,14 +1189,18 @@ class Agent:
                     state.record_action("turn_coach", vis.screen_key)
                     return self._dispatch(state, obs, vis, t_act, launch_coach=False)
                 else:
-                    if self._turn_until is not None and obs.elapsed_s >= self._turn_until + 0.6 and vis.step_diff >= 2.5:
+                    if self._turn_until is not None and obs.elapsed_s >= self._turn_until + 1.8 and vis.step_diff >= 3.0:
+                        self._turn_live_frames += 1
+                    else:
+                        self._turn_live_frames = 0
+                    if self._turn_until is not None and obs.elapsed_s >= self._turn_until + 2.0:
                         self._turn_live = max(self._turn_live, vis.step_diff)
-                        self._turn_live_prev = max(self._turn_live_prev, self._turn_live)
+                    if self._turn_live_frames >= 4:
+                        self._turn_live_prev = max(self._turn_live_prev, self._turn_live, vis.step_diff)
                         self._turn_hold = False
                         self._turn_until = None
+                        self._turn_live_frames = 0
                     else:
-                        if self._turn_until is not None and obs.elapsed_s >= self._turn_until + 2.0:
-                            self._turn_live = max(self._turn_live, vis.step_diff)
                         self._maybe_launch_coach(state, obs, vis, allow_periodic=True)
                         state.record_skip()
                         return self._dispatch(
@@ -1232,7 +1243,7 @@ class Agent:
                 or (state.opening_escaped and vis.is_static and state.noop_streak >= 10 and osc_count >= 6)
             )
             refused_prev = bool(obs.last_action and obs.last_action.get("ok") is False)
-            if not refused_prev and (state.noop_streak >= 3 or rep_count >= 4 or stagnant_repeat):
+            if not refused_prev and (state.noop_streak >= 3 or (rep_count >= 5 and vis.is_static) or stagnant_repeat):
                 p_act = self._take_verified_coach_act(state, obs, vis, cur_vec)
                 if p_act is not None:
                     self._bridge_count = 0
@@ -1250,7 +1261,7 @@ class Agent:
                     elif state.turn <= 3 and not state.opening_escaped:
                         wait_budget = max(1.35, self.actor_wait_s)
                     elif not state.opening_escaped:
-                        wait_budget = min(max(self.actor_wait_s, 0.55), 0.70)
+                        wait_budget = max(0.95, min(self.actor_wait_s, 1.05)) if vis.is_static else min(max(self.actor_wait_s, 0.55), 0.75)
                     else:
                         wait_budget = min(self.actor_wait_s, 0.95)
                     if wait_budget > 0:
