@@ -48,26 +48,6 @@ _MENU_SCREEN_RE = re.compile(
 )
 
 
-_MOUSE_CMD_RE = re.compile(r"\b(?:click|clicks|rclick|drag)\b|Mouse\b", re.I)
-
-
-def _has_mouse_command(cmd_line: str) -> bool:
-    return bool(_MOUSE_CMD_RE.search(cmd_line or ""))
-
-
-def _action_program_s(act: Action, fps: float = 20.0) -> float:
-    if act.tool != "sequence":
-        return 0.0
-    total = 0.0
-    for st in (act.params or {}).get("steps") or []:
-        if isinstance(st, dict):
-            if "duration_ms" in st:
-                total += max(0.0, float(st["duration_ms"] or 0.0)) / 1000.0
-            elif "duration_frames" in st:
-                total += max(0.0, float(st["duration_frames"] or 0.0)) / max(1.0, fps)
-    return min(5.0, total)
-
-
 class Agent:
     """Real-time generalist game agent supporting offline VLM and fast reflex fallback."""
 
@@ -110,14 +90,7 @@ class Agent:
         self._prev_any_act: tuple[Action, str] | None = None
         self._active_any_act: tuple[Action, str] | None = None
         self._last_non_skip_act: tuple[Action, str] | None = None
-        self._turn_hold: bool = False
-        self._turn_act: tuple[Action, str, int] | None = None
-        self._turn_t: float = 0.0
-        self._turn_until: float | None = None
-        self._turn_still: int = 0
-        self._turn_moves: int = 0
-        self._turn_live: float = 0.0
-        self._turn_live_prev: float = 0.0
+        self._recent_vlm_moves: collections.deque[tuple[str, str]] = collections.deque(maxlen=6)
         self._post_intro_coached: bool = False
 
     def _update_feedback(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
@@ -369,24 +342,28 @@ class Agent:
                 crop_box=adv.crop_box,
             )
 
-        mode_tok = re.sub(r"[^a-z]", " ", (getattr(adv, "mode_line", "") or "").lower()).split()
-        ctl_active = self._controller is not None and self._controller.on
-        menu_screen = bool(_MENU_SCREEN_RE.search(adv.screen_state or ""))
-        self._turn_live_prev, self._turn_live = self._turn_live, 0.0
-        # Turn mode: pause fast Actor only for mouse-driven non-menu turns so keyboard-only 2048 stays live.
-        if mode_tok and mode_tok[0].startswith("turn") and compiled_act is not None and _has_mouse_command(act_clean) and not ctl_active and not menu_screen:
-            self._turn_hold = True
-            self._turn_act = (compiled_act, act_clean, state.game_index)
-            self._turn_until = None
-            self._turn_t = obs.elapsed_s
-            self._turn_still = 0
-            self._pending_coach_act = None
-        else:
-            self._turn_hold = False
-            self._turn_act = None
-            self._turn_until = None
-            if compiled_act is not None:
-                self._pending_coach_act = (compiled_act, act_clean, obs.elapsed_s, state.scene_changes)
+        reflect_raw = (getattr(adv, "reflect_line", "") or "").strip()
+        if reflect_raw and reflect_raw.lower() not in ("none", "n/a", "?") and len(reflect_raw) >= 8:
+            if reflect_raw not in state.reflections:
+                state.reflections.append(reflect_raw[:140])
+                if len(state.reflections) > 2:
+                    del state.reflections[:-2]
+
+        if compiled_act is not None:
+            self._pending_coach_act = (compiled_act, act_clean, obs.elapsed_s, state.scene_changes)
+
+    def _detect_vlm_cycle(self, screen_key: str) -> str:
+        """Detect A-B-A-B or 3-step oscillation across recent VLM actions returning to same screen."""
+        moves = self._recent_vlm_moves
+        if len(moves) >= 4:
+            (sk0, a0), (_, a1), (sk2, a2), (_, a3) = moves[-4], moves[-3], moves[-2], moves[-1]
+            if a0 == a2 and a1 == a3 and a0 != a1 and screen_key in (sk0, sk2):
+                return f"{a0} <-> {a1}"
+        if len(moves) == 6:
+            (sk0, a0), (_, a1), (_, a2), (sk3, a3), (_, a4), (_, a5) = moves
+            if a0 == a3 and a1 == a4 and a2 == a5 and len({a0, a1, a2}) >= 2 and screen_key in (sk0, sk3):
+                return f"{a0} -> {a1} -> {a2}"
+        return ""
 
     @staticmethod
     def _vlm_repeat_streak(state: GameState) -> tuple[int, str]:
@@ -424,25 +401,17 @@ class Agent:
         if obs.elapsed_s < 3.0 and not ctl_alert:
             return
         since_last = obs.elapsed_s - self._last_coach_req_s
-        turn_due = bool(
-            self._turn_hold
-            and self._turn_act is None
-            and self._turn_until is not None
-            and obs.elapsed_s >= self._turn_until
-            and (self._turn_still >= 1 or obs.elapsed_s >= self._turn_until + 2.0)
-        )
         eff_ctl_min_s = max(self.ctl_min_elapsed_s, state.intro_wait_s + 1.5 if state.intro_wait_s > 0 else 0.0)
         post_intro_due = (
             state.intro_wait_s > 0
             and not self._post_intro_coached
             and obs.elapsed_s >= state.intro_wait_s + 1.0
         )
-        if since_last < self.coach_min_gap_s and not turn_due and not post_intro_due:
+        if since_last < self.coach_min_gap_s and not post_intro_due:
             return
         # Fire Coach every ~6s while controller runs or until post-maturity CODE decision, else coach_interval_s.
         post_maturity_ctl_due = (
             enable_ap
-            and not state.uses_keyup
             and self._ctl_quick_deaths < 2
             and not self._ctl_offered
             and self._controller is None
@@ -471,13 +440,18 @@ class Agent:
             or vis.is_scene_change
             or stuck_event
             or ctl_alert
-            or turn_due
             or post_intro_due
         ):
             return
         need_hist = bool(obs.history) and (not state.coach_notes or vis.is_scene_change)
+        prev_age_s: float | None = None
         if (enable_ap or stateful_coach) and (self._prev_raw_jpeg is not None or obs.history):
-            prev_img = self._prev_raw_jpeg or obs.history[-1][1]
+            if self._prev_raw_jpeg is not None:
+                prev_img = self._prev_raw_jpeg
+                if self._prev_elapsed_s > 0:
+                    prev_age_s = max(0.0, obs.elapsed_s - self._prev_elapsed_s)
+            else:
+                prev_img = obs.history[-1][1]
             imgs = [prev_img, obs.image]
         else:
             imgs = ([obs.history[-1][1]] if need_hist else []) + [obs.image]
@@ -493,6 +467,18 @@ class Agent:
         big_before_frame: tuple[float, bytes] | None = None
         if state.big_before is not None and (obs.elapsed_s - state.big_before[2]) <= 18.0:
             big_before_frame = (state.big_before[0], state.big_before[1])
+        cw = self._detect_vlm_cycle(vis.screen_key)
+        coach_extra: dict[str, Any] = {}
+        if cw:
+            coach_extra["cycle_warning"] = cw
+        if state.reflections:
+            coach_extra["reflections"] = list(state.reflections)
+        if prev_age_s is not None:
+            coach_extra["prev_age_s"] = prev_age_s
+        if big_before_frame is not None or vis.is_scene_change or (state.scene_changes > 0 and state.noop_streak >= 4):
+            coach_extra["ask_reflect"] = True
+        if state.avoid_keys:
+            coach_extra["avoid_keys"] = state.avoid_keys
         launched = self.vlm.trigger_coach(
             game_index=state.game_index,
             elapsed_s=obs.elapsed_s,
@@ -514,32 +500,19 @@ class Agent:
                 (not enable_ap)
                 or bool(state.ctl_note)
                 or (state.noop_streak >= 6)
-                or self._turn_hold
                 or (not controller_active and obs.elapsed_s >= self.ctl_min_elapsed_s)
-            ),
-            turn_note=(
-                f"MODE=turns active ({self._turn_moves} moves played; Actor paused)."
-                + (
-                    f" Screen changed {self._turn_live_prev:.1f}% without input -> reply MODE: live if real-time."
-                    if self._turn_live_prev >= 1.5
-                    else ""
-                )
-                if self._turn_hold
-                else ""
             ),
             allow_code=(
                 (not enable_ap)
                 or (
-                    not state.uses_keyup
-                    and self._ctl_quick_deaths < 2
+                    self._ctl_quick_deaths < 2
                     and (
                         obs.elapsed_s >= eff_ctl_min_s
                         or (state.intro_wait_s <= 0 and self._ctl_tracker.me() is not None)
                     )
                 )
             ),
-            avoid_keys=state.avoid_keys,
-            uses_keyup=state.uses_keyup,
+            **coach_extra,
         )
         if launched:
             self._last_coach_req_s = obs.elapsed_s
@@ -795,6 +768,14 @@ class Agent:
             if (state.require_click_start and not state.opening_escaped and state.turn <= 3)
             else ""
         )
+        cw = self._detect_vlm_cycle(screen_key)
+        actor_extra: dict[str, Any] = {}
+        if cw:
+            actor_extra["cycle_warning"] = cw
+        if state.reflections:
+            actor_extra["reflections"] = list(state.reflections)
+        if state.avoid_keys:
+            actor_extra["avoid_keys"] = state.avoid_keys
         launched = self.vlm.trigger_actor(
             game_index=state.game_index,
             elapsed_s=obs.elapsed_s,
@@ -817,8 +798,7 @@ class Agent:
             dead_on_screen=list(state.screen_noops.get(screen_key, ())) if screen_key else None,
             crop_box=state.crop_box,
             menu_hint=menu_hint,
-            avoid_keys=state.avoid_keys,
-            uses_keyup=state.uses_keyup,
+            **actor_extra,
         )
         if launched:
             self._actor_launches = next_launch
@@ -856,14 +836,7 @@ class Agent:
                 self._prev_any_act = None
                 self._active_any_act = None
                 self._last_non_skip_act = None
-                self._turn_hold = False
-                self._turn_act = None
-                self._turn_t = 0.0
-                self._turn_until = None
-                self._turn_still = 0
-                self._turn_moves = 0
-                self._turn_live = 0.0
-                self._turn_live_prev = 0.0
+                self._recent_vlm_moves.clear()
                 self._post_intro_coached = False
                 self._ctl_offered = False
                 self._ctl_quick_deaths = 0
@@ -898,6 +871,7 @@ class Agent:
                     state.opening_escaped = True
             if vis.is_scene_change:
                 state.scene_changes += 1
+                self._recent_vlm_moves.clear()
                 self._ctl_samples.clear()
                 if self._prev_raw_jpeg is not None:
                     state.big_before = (self._prev_elapsed_s, self._prev_raw_jpeg, obs.elapsed_s)
@@ -943,7 +917,6 @@ class Agent:
                     meta["vlm_err"] = self.vlm.last_error[:48]
 
             self._consume_coach(state, obs, meta)
-            self._turn_still = (self._turn_still + 1) if vis.step_diff < 1.0 else 0
 
             replay_src_act = self._last_non_skip_act[0] if self._last_non_skip_act else None
             replay_src_lbl = self._last_non_skip_act[1] if self._last_non_skip_act else ""
@@ -962,9 +935,6 @@ class Agent:
                 confirmed_menu=confirmed_menu,
             )
             if matched_menu is not None:
-                self._turn_hold = False
-                self._turn_act = None
-                self._turn_until = None
                 if self._controller is not None and self._controller.on:
                     self._controller.on = False
                     self._controller.stopped = "on_menu"
@@ -995,47 +965,7 @@ class Agent:
             # 1b. Closed-loop 5Hz AutoPILOT pixel controller (runs before skip_running for real-time reaction)
             ctl_act = self._step_controller(state, obs, vis, meta)
             if ctl_act is not None:
-                self._turn_hold = False
-                self._turn_act = None
                 return ctl_act
-
-            # 1c. Turns mode: pause fast Actor on mouse-driven turn puzzles/strategy; play only Coach ACT cleanly.
-            if self._controller is not None and self._controller.on:
-                self._turn_hold = False
-                self._turn_act = None
-            elif self._turn_hold and vlm_ready:
-                if (
-                    self._turn_act is None
-                    and not self.vlm.coach_busy
-                    and (obs.elapsed_s - self._turn_t) > 16.0
-                ):
-                    self._turn_hold = False
-                    self._turn_until = None
-                elif self._turn_act is not None and self._turn_act[2] == state.game_index:
-                    t_act, t_lbl, _ = self._turn_act
-                    self._turn_act = None
-                    self._turn_moves += 1
-                    prog_s = _action_program_s(t_act, float((obs.info or {}).get("fps") or 20.0))
-                    self._turn_until = obs.elapsed_s + max(0.3, prog_s) + 0.65
-                    self._turn_still = 0
-                    self._turn_t = obs.elapsed_s
-                    t_act.meta = {**meta, "mode": "turn_coach", "dsl": t_lbl[:80]}
-                    self._bridge_count = 0
-                    self._last_bridge_step = self._extract_bridge_step(t_act)
-                    state.record_action("turn_coach", vis.screen_key)
-                    return self._dispatch(state, obs, vis, t_act, launch_coach=False)
-                else:
-                    if self._turn_until is not None and obs.elapsed_s >= self._turn_until + 2.0:
-                        self._turn_live = max(self._turn_live, vis.step_diff)
-                    self._maybe_launch_coach(state, obs, vis, allow_periodic=True)
-                    state.record_skip()
-                    return self._dispatch(
-                        state,
-                        obs,
-                        vis,
-                        Action("skip", {}, {**meta, "mode": "turn_wait"}),
-                        launch_coach=False,
-                    )
 
             # 2. Active sequence running cleanly -> pre-fetch Actor and skip without interrupting
             prog_left = float(getattr(obs, "program_left_s", 0.0) or 0.0)
@@ -1087,6 +1017,7 @@ class Agent:
                         dec = self.vlm.pop_actor_decision(state.game_index)
                 if dec is not None:
                     state.record_action(f"vlm:{dec.summary[:40]}", vis.screen_key)
+                    self._recent_vlm_moves.append((vis.screen_key, dec.summary[:36]))
                     self._bridge_count = 0
                     self._last_bridge_step = self._extract_bridge_step(dec.action)
                     act = dec.action
@@ -1110,7 +1041,6 @@ class Agent:
                         and prog_left <= 0.05
                         and vis.step_diff >= 1.2
                         and not vis.is_scene_change
-                        and not state.uses_keyup
                         and self._bridge_count < 1
                         and self._last_bridge_step is not None
                     ):

@@ -19,7 +19,7 @@ _CONTROL_ALIASES = [
     (re.compile(r"\bleft\b", re.I), ["ArrowLeft"]),
     (re.compile(r"\bright\b", re.I), ["ArrowRight"]),
 ]
-_SINGLE_KEY_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z0-9])(?![A-Za-z0-9])")
+_SINGLE_KEY_RE = re.compile(r"(?<![A-Za-z0-9])(?<![A-Za-z0-9]')([A-Za-z0-9])(?![A-Za-z0-9])(?!'[A-Za-z])")
 _TRAP_CLAUSE_RE = re.compile(
     r"\b(?:resets?|pauses?|mutes?|toggles?\s+(?:help|pause|audio|sound|music|controls?)|surrenders?)\b",
     re.I,
@@ -111,11 +111,11 @@ def _scan_keys_in_text(cleaned_ctrl: str) -> list[str]:
         if ch.isdigit():
             if re.match(r"^\s*(?:s|sec|second|seconds|ms|fps|px|lives|kinds|levels|buildings|tiles|enemy|enemies|points|to\s+\d)\b", after, re.I):
                 continue
-            if not re.search(r"(?:['\"`,/+\-]|\b(?:key|keys|press|hold|tap)\s*)$", before, re.I) and not re.match(r"^\s*[,/+\-'\"]", after):
+            if not re.search(r"(?:[,/+\-'\"]\s*|\b(?:key|keys|press|hold|tap)\s+)$", before, re.I) and not re.match(r"^\s*[,/+\-'\"]", after):
                 continue
         elif ch.lower() == "a":
             if not (
-                re.search(r"(?:[,/+\-'\"]|\b(?:key|keys|press|hold|tap)\s*)$", before, re.I)
+                re.search(r"(?:[,/+\-'\"]\s*|\b(?:key|keys|press|hold|tap)\s+)$", before, re.I)
                 or re.match(r"^(?:\s*(?:,|/|\bor\b|\band\b)|['\"])", after, re.I)
             ):
                 continue
@@ -127,10 +127,10 @@ def _scan_keys_in_text(cleaned_ctrl: str) -> list[str]:
 def _split_trap_clauses(text: str) -> tuple[list[str], list[str]]:
     trap_clauses: list[str] = []
     play_clauses: list[str] = []
-    for sentence in re.split(r"[.;,\n]+", text):
+    for sentence in re.split(r"[.;\n]+", text):
         if not sentence.strip():
             continue
-        sub = re.split(r"\s+\band\b\s+", sentence, flags=re.I) if _TRAP_CLAUSE_RE.search(sentence) else [sentence]
+        sub = re.split(r"(?:,\s*|\s+\band\b\s+)", sentence, flags=re.I) if _TRAP_CLAUSE_RE.search(sentence) else [sentence]
         for raw_clause in sub:
             clause = raw_clause.strip()
             if not clause:
@@ -176,18 +176,6 @@ def extract_candidate_keys(controls_text: str, description_text: str = "") -> li
             if nk not in trap_keys and nk not in found:
                 found.append(nk)
     return found
-
-
-def controls_require_keyup(controls_text: str, description_text: str = "") -> bool:
-    """Return True if controls specify reacting when a key is released (keyup)."""
-    combined = f"{controls_text} {description_text}"
-    return bool(
-        re.search(
-            r"\b(?:on\s+key\s*release|keyup|key[\s-]+release|when\s+(?:the\s+)?key\s+(?:is\s+)?released)\b",
-            combined,
-            re.I,
-        )
-    )
 
 
 def controls_intro_wait_s(controls_text: str, description_text: str = "") -> float:

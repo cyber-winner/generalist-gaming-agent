@@ -69,11 +69,12 @@ Measured on the 14-game offline holdout suite (unless noted) and official Kaggle
 | `v46` | Experiment: `700` think cap + non-thinking post-`CODE: none` + `0.31/0.08` wait (9 truncations & lost deep Strategy/Platformer thinking; reverted) | `0.3418` (14/14) | — |
 | `v47` | Restore `v45` core + `8k` trim + mouse-gated `MODE: live \| turns` + heading steer (`roads=1171`, `dive=4`, `pulse=1.0`, `terraform=0.193`) | **`0.4775`** (14/14) | — |
 | `v48` | Experiment: `2.4k` full-history image trim (broke KV reuse & Strategy `captain=0.031`), `0.45s` `turns` settle, 3-tick auto-exit, pitch/rotation burst rule | `0.3850` (14/14) | — |
-| `v49` | Restore `v47` `8k` KV-safe trim + `turns` + `v48` pitch burst rule, add trap-key exclusion (`extract_trap_keys`), `keyup` (`uses_keyup`) Coach/bridge gate, `intro_wait_s` maturity delay, 2D predictive shooter `CODE:` example & flight guidance | In progress on Kaggle | — |
+| `v49` | Experiment: `0.65s` `turns` settle + `uses_keyup` `CODE: none` + `v48` pitch burst + 2D shooter `CODE:` (`radius_raid=0.360`, `roads=1.0`, `falling=0.480`, `turns` & pitch burst still throttled `dive/bridge/captain/reverse`) | `0.3497` (14/14) | — |
+| `v50` | Restore `v45`/`v47` core (drop `MODE: turns` throttle & pitch burst; keep `8k` KV trim + 2D shooter `CODE:` + flight hints + trap-key exclusion + intro wait), fix `WASD 'a'` & apostrophe key parsing, wire `cycle_warning` + `ask_reflect`/`reflections` + `prev_age_s` | In progress on Kaggle | — |
 
 ## Version History Note
 
-Git tags `v4` through `v19` and `v21` through `v49` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v49`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
+Git tags `v4` through `v19` and `v21` through `v50` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v50`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
 
 ## Setup & Local Usage
 

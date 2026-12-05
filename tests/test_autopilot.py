@@ -1282,7 +1282,7 @@ def test_v44_ctl_blobs_sparse_parity_and_draft_view() -> None:
 
 
 def test_v47_convo_trim_and_turn_mode_mouse_gate_settle() -> None:
-    """Verify CoachConvo strips oldest images cleanly at 8k budget and gates MODE: turns."""
+    """Verify CoachConvo strips oldest images cleanly at 8k budget while preserving latest frames."""
     convo = CoachConvo(trim_tokens=8000, keep_pairs=2)
     m1 = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "img1"}}, {"type": "text", "text": "t=3s"}]}
     m2 = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "img2"}}, {"type": "text", "text": "t=15s"}]}
@@ -1294,14 +1294,51 @@ def test_v47_convo_trim_and_turn_mode_mouse_gate_settle() -> None:
     assert len(convo.messages[2]["content"]) == 2
     assert convo.messages[1].get("reasoning_content") == "t1" and convo.messages[3].get("reasoning_content") == "t2"
 
-    ag = Agent()
-    coach_calls: list[dict[str, object]] = []
-    advice_queue: list[CoachAdvice] = []
 
-    class _VLM:
+def test_v50_trap_wasd_apostrophe_cycle_reflect_and_intro() -> None:
+    """Verify trap-key exclusion, WASD 'a' & apostrophe parsing, intro wait, cycle_warning, and reflections."""
+    from gga_agent.dsl import compile_dsl
+    from gga_agent.protocol_utils import (
+        controls_intro_wait_s,
+        extract_candidate_keys,
+        extract_trap_keys,
+    )
+    from gga_agent.vlm_client import ActorDecision
+
+    # 1. Trap keys filtered while W, A, S, D retains 'a' and hero's does not emit bogus 's'
+    c_puzzle = "Click a tile or use the arrow keys or W, A, S, D. Escape toggles help and Space resets."
+    assert set(extract_trap_keys(c_puzzle)) == {"Escape", "Space"}
+    cands = extract_candidate_keys(c_puzzle)
+    assert all(k in cands for k in ("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "w", "a", "s", "d"))
+    assert "Space" not in cands and "Escape" not in cands
+
+    c_kat = "Press any key to begin. The arrow keys change the hero's direction, Space drops a bomb and Enter teleports."
+    kat_cands = extract_candidate_keys(c_kat)
+    assert "s" not in kat_cands and "Space" in kat_cands and "Enter" in kat_cands
+    assert controls_intro_wait_s("Click Easy to start (an 8 second intro follows).") == 8.0
+
+    # 2. _opener_or_unstuck_action avoids trap Space and uses Enter/clicks instead
+    ag = Agent()
+    ag.actor_wait_s = 0.0
+    ag.actor_moving_wait_s = 0.0
+    ag.coach_min_gap_s = 999.0
+    img = _scene_jpeg()
+    st, _, _ = ag.lifecycle.update(Observation(image=img, elapsed_s=0.2, info={"width": 256, "height": 256, "controls": c_puzzle}, frames=[]))
+    assert "Space" in st.avoid_keys
+    for _ in range(10):
+        act = ag._opener_or_unstuck_action(st, Observation(image=img, elapsed_s=0.4, info={"width": 256, "height": 256, "controls": c_puzzle}, frames=[]), {})
+        assert (act.params or {}).get("key") != "Space"
+
+    # 3. Intro delay, cycle_warning on A-B-A-B oscillation, and ask_reflect -> reflections forwarding
+    coach_calls: list[dict[str, object]] = []
+    actor_calls: list[dict[str, object]] = []
+    advice_queue: list[CoachAdvice] = []
+    actor_queue: list[ActorDecision] = []
+
+    class _VLM2:
         configured = True
-        total_ok = 1
-        total_calls = 1
+        total_ok = 0
+        total_calls = 0
         last_error = ""
         actor_busy = False
         coach_busy = False
@@ -1322,170 +1359,12 @@ def test_v47_convo_trim_and_turn_mode_mouse_gate_settle() -> None:
             return True
 
         def trigger_actor(self, **kwargs: object) -> bool:
+            actor_calls.append(dict(kwargs))
             return True
 
-        def pop_actor_decision(self, game_index: int) -> None:
-            return None
+        def pop_actor_decision(self, game_index: int) -> ActorDecision | None:
+            return actor_queue.pop(0) if actor_queue else None
 
-    ag.vlm = _VLM()  # type: ignore[assignment]
-    ag.actor_wait_s = 0.0
-    ag.actor_moving_wait_s = 0.0
-    ag.ctl_min_elapsed_s = 7.0
-    ag.coach_min_gap_s = 6.0
-    ag.coach_interval_s = 15.0
-    img = _scene_jpeg()
-    info = {"width": 256, "height": 256, "description": "Turn puzzle", "controls": "Click tiles or arrow keys"}
-
-    # 1. Keyboard-only MODE: turns stays live (gwu-1: never throttle keyboard 2048 puzzles)
-    advice_queue.append(
-        CoachAdvice(
-            screen_state="playing grid",
-            score_text="0",
-            learned="",
-            plan="slide",
-            act_line="tap ArrowLeft 1",
-            game_index=1,
-            elapsed_s=7.2,
-            scene_hash="h",
-            mode_line="turns",
-        )
-    )
-    a1 = ag.step(Observation(image=img, elapsed_s=7.2, info=info, frames=[]), [])
-    assert ag._turn_hold is False
-    assert (a1.meta or {}).get("mode") != "turn_coach"
-
-    # 2. Mouse MODE: turns pauses Actor, plays Coach ACT once, waits settle, then re-triggers Thinking Coach
-    advice_queue.append(
-        CoachAdvice(
-            screen_state="playing puzzle",
-            score_text="1",
-            learned="clicked red tile",
-            plan="click blue",
-            act_line="click 600 400",
-            game_index=1,
-            elapsed_s=8.0,
-            scene_hash="h",
-            mode_line="turns",
-        )
-    )
-    a2 = ag.step(Observation(image=img, elapsed_s=8.0, info=info, frames=[(7.8, img), (8.0, img)]), [])
-    assert ag._turn_hold is True
-    assert (a2.meta or {}).get("mode") == "turn_coach" and a2.tool == "sequence"
-    turn_until = ag._turn_until
-    assert turn_until is not None
-
-    # Before settle completes -> turn_wait skip without launching Coach
-    calls_before = len(coach_calls)
-    a3 = ag.step(Observation(image=img, elapsed_s=8.4, info=info, frames=[(8.2, img), (8.4, img)]), [])
-    assert (a3.meta or {}).get("mode") == "turn_wait"
-    assert len(coach_calls) == calls_before
-
-    # Once settled after turn_until (static_steps >= 2) -> Thinking Coach triggers immediately bypassing 15s interval
-    for k in range(3):
-        a4 = ag.step(
-            Observation(
-                image=img,
-                elapsed_s=turn_until + 0.1 * k,
-                info=info,
-                frames=[(turn_until, img), (turn_until + 0.1 * k, img)],
-            ),
-            [],
-        )
-        assert (a4.meta or {}).get("mode") == "turn_wait"
-    assert len(coach_calls) > calls_before and coach_calls[-1]["allow_think"] is True
-
-    # 3. Switching back to MODE: live cleanly exits turn mode
-    advice_queue.append(
-        CoachAdvice(
-            screen_state="playing live",
-            score_text="5",
-            learned="enemies moving",
-            plan="shoot",
-            act_line="hold ArrowRight 500",
-            game_index=1,
-            elapsed_s=turn_until + 0.5,
-            scene_hash="h",
-            mode_line="live",
-        )
-    )
-    ag.step(Observation(image=img, elapsed_s=turn_until + 0.5, info=info, frames=[]), [])
-    assert ag._turn_hold is False
-
-
-def test_v49_trap_keys_keyup_and_intro_wait() -> None:
-    """Verify trap-key exclusion, keyup CODE gate, and intro wait Coach/CODE timing."""
-    from gga_agent.protocol_utils import (
-        controls_intro_wait_s,
-        controls_require_keyup,
-        extract_candidate_keys,
-        extract_trap_keys,
-    )
-
-    # 1. Trap keys filtered while active start/reverse/toggle controls stay allowed
-    c_puzzle = "Click a tile or use arrow keys or W, A, S, D. Escape toggles help and Space resets."
-    assert set(extract_trap_keys(c_puzzle)) == {"Escape", "Space"}
-    cands = extract_candidate_keys(c_puzzle)
-    assert "Space" not in cands and "Escape" not in cands and "ArrowUp" in cands
-
-    c_shooter = "Press Space to start (the game reacts when the key is released). Arrow keys move; Space reverses ground; M mutes."
-    assert extract_trap_keys(c_shooter) == ["m"]
-    assert "Space" in extract_candidate_keys(c_shooter)
-    assert controls_require_keyup(c_shooter) is True
-    assert controls_intro_wait_s("Click Easy to start (an 8 second intro follows).") == 8.0
-
-    # 2. _opener_or_unstuck_action avoids trap Space and uses Enter/clicks instead
-    ag = Agent()
-    ag.actor_wait_s = 0.0
-    ag.actor_moving_wait_s = 0.0
-    ag.coach_min_gap_s = 999.0
-    img = _scene_jpeg()
-    st, _, _ = ag.lifecycle.update(Observation(image=img, elapsed_s=0.2, info={"width": 256, "height": 256, "controls": c_puzzle}, frames=[]))
-    assert "Space" in st.avoid_keys
-    for _ in range(10):
-        act = ag._opener_or_unstuck_action(st, Observation(image=img, elapsed_s=0.4, info={"width": 256, "height": 256, "controls": c_puzzle}, frames=[]), {})
-        assert (act.params or {}).get("key") != "Space"
-
-    # 3. uses_keyup disables allow_code; intro_wait_s delays allow_code until intro_wait_s + 1.5s
-    coach_calls: list[dict[str, object]] = []
-
-    class _VLM2:
-        configured = True
-        total_ok = 0
-        total_calls = 0
-        last_error = ""
-        actor_busy = False
-        coach_busy = False
-        enable_autopilot = True
-        coach_stateful = True
-
-        def check_ready(self) -> bool:
-            return True
-
-        def reset_epoch(self) -> None:
-            pass
-
-        def pop_coach_advice(self, game_index: int, cur_elapsed_s: float) -> None:
-            return None
-
-        def trigger_coach(self, **kwargs: object) -> bool:
-            coach_calls.append(dict(kwargs))
-            return True
-
-        def trigger_actor(self, **kwargs: object) -> bool:
-            return False
-
-        def pop_actor_decision(self, game_index: int) -> None:
-            return None
-
-    ag_ku = Agent()
-    ag_ku.vlm = _VLM2()  # type: ignore[assignment]
-    ag_ku.actor_wait_s = 0.0
-    ag_ku.ctl_min_elapsed_s = 0.0
-    ag_ku.coach_min_gap_s = 1.0
-    ag_ku.step(Observation(image=img, elapsed_s=4.0, info={"width": 256, "height": 256, "controls": c_shooter}, frames=[]), [])
-    assert coach_calls and coach_calls[-1]["allow_code"] is False and coach_calls[-1]["uses_keyup"] is True
-
-    coach_calls.clear()
     ag_intro = Agent()
     ag_intro.vlm = _VLM2()  # type: ignore[assignment]
     ag_intro.actor_wait_s = 0.0
@@ -1496,5 +1375,43 @@ def test_v49_trap_keys_keyup_and_intro_wait() -> None:
     assert coach_calls and coach_calls[-1]["allow_code"] is False
     ag_intro.step(Observation(image=img, elapsed_s=9.6, info=intro_info, frames=[]), [])
     assert len(coach_calls) >= 2 and coach_calls[-1]["allow_code"] is True
+
+    # Verify A-B-A-B cycle detection and reflection forwarding after scene change
+    act_l = compile_dsl("tap ArrowLeft 1", 256, 256)
+    act_r = compile_dsl("tap ArrowRight 1", 256, 256)
+    assert act_l is not None and act_r is not None
+    ag_c = Agent()
+    ag_c.vlm = _VLM2()  # type: ignore[assignment]
+    ag_c.actor_wait_s = 0.0
+    ag_c.actor_moving_wait_s = 0.0
+    ag_c.coach_min_gap_s = 1.0
+    cinfo = {"width": 256, "height": 256, "controls": c_puzzle}
+    for i, (summary, act_obj) in enumerate([("tap ArrowLeft 1", act_l), ("tap ArrowRight 1", act_r), ("tap ArrowLeft 1", act_l), ("tap ArrowRight 1", act_r)]):
+        actor_queue.append(ActorDecision(action=act_obj, summary=summary, game_index=1, elapsed_s=4.0 + 0.2 * i, created_wall_t=0.0, latency_s=0.05))
+        ag_c.step(Observation(image=img, elapsed_s=4.0 + 0.2 * i, info=cinfo, frames=[(3.8 + 0.2 * i, img), (4.0 + 0.2 * i, img)]), [])
+    ag_c.step(Observation(image=img, elapsed_s=4.8, info=cinfo, frames=[(4.6, img), (4.8, img)]), [])
+    assert actor_calls and "tap ArrowLeft 1 <-> tap ArrowRight 1" in str(actor_calls[-1].get("cycle_warning", ""))
+
+    # Scene change sets ask_reflect=True and returned reflect_line populates subsequent Actor/Coach reflections
+    img_scene2 = _scene_jpeg(bg=(80, 30, 30), player_xy=(180, 180), goal_xy=(40, 40))
+    coach_calls.clear()
+    ag_c.step(Observation(image=img_scene2, elapsed_s=6.0, info=cinfo, frames=[]), [])
+    assert coach_calls and coach_calls[-1].get("ask_reflect") is True
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="game over",
+            score_text="0",
+            learned="hit wall",
+            plan="dodge earlier",
+            act_line="tap Space 1",
+            game_index=1,
+            elapsed_s=6.0,
+            scene_hash="h",
+            reflect_line="cause: hit wall; change: turn away sooner",
+        )
+    )
+    ag_c.step(Observation(image=img_scene2, elapsed_s=6.2, info=cinfo, frames=[(6.0, img_scene2), (6.2, img_scene2)]), [])
+    assert any("turn away sooner" in r for r in (actor_calls[-1].get("reflections") or []))
+
 
 

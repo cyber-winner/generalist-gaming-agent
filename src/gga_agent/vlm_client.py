@@ -46,7 +46,7 @@ ACTOR_SYSTEM_PROMPT = (
     "- Never combine opposing directions (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight, or Left;Right).\n"
     "- Never idle with `wait` unless waiting out an active cutscene/cooldown; act decisively on targets, tiles, controls, or upgrades.\n"
     "- Match controls: use `move X Y 500` WITHOUT clicking when steering/aiming pointer (never follow with `click` at the same spot); use `drag X1 Y1 X2 Y2` when pointer must stay held while moving; in grid/puzzle/turn-based games one `tap KEY 1` is one move (holding moves only once).\n"
-    "- Use 500-900ms holds/drags (or an open-ended final hold) in fast action games, 150-300ms bursts for pitch/rotation steering (avoid long nose-down/flip holds near ground), exact 350-750ms `hold Mouse X Y MS` for hold-and-release timing/charge gauges, or `tap`/`click` on grids. Reply ONE concise DSL command line (max 2 clauses, NO prose)."
+    "- Use 500-900ms holds/drags (or an open-ended final hold) in fast action games, 200-400ms for tight steering, exact 350-750ms `hold Mouse X Y MS` for hold-and-release timing/charge gauges, or `tap`/`click` on grids. Reply ONE concise DSL command line (max 2 clauses, NO prose)."
 )
 
 COACH_SYSTEM_PROMPT = (
@@ -103,14 +103,12 @@ AUTOPILOT_COACH_PROMPT = (
     "- Racing / road-shaping: on `drag` road games draw gentle paths ahead of the vehicle (`CODE: none`); if Left/Right rotate car heading (rather than moving sideways), steer by heading-to-road angle and reverse briefly if stuck.\n"
     "- Shooter / arena / dodger / line-follower: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups; on flight/plane games select Cadet/Easy, throttle up before gentle 150-250ms rotation taps, never flip/nose-dive into ground, fire/bomb above ground targets.\n"
     "- Tutorials / dialogs / menus / game-over: obey on-screen prompt or click Play/Start/Retry immediately.\n"
-    "MODE: `live` (default for action/shooters/racers/platformers/clickers/2048-like rapid games) OR `turns` (ONLY when screen sits still waiting for deliberate mouse clicks/drags like turn-based puzzles, board/card games, strategy, or golf/aiming between shots: Actor pauses and ONLY your ACT plays once per reply).\n"
     "Keep internal thinking brief (<450 words) so replies finish cleanly without truncating.\n"
     "Verify coordinates and COLOURS carefully, then output concisely in this exact format:\n"
     "SCREEN: <menu|playing|game_over|paused + key object>\n"
     "SCORE: <score/money/level or ?>\n"
     "LEARNED: <rules established + what recent inputs changed or failed>\n"
     "PLAN: <concrete tactic with 0-999 coords/RGBs for next 20s>\n"
-    "MODE: <live|turns>\n"
     "ACT: <one valid DSL command>"
     f"{AUTOPILOT_COACH_EXT}"
 )
@@ -587,7 +585,6 @@ class VLMManager:
         cycle_warning: str = "",
         menu_hint: str = "",
         avoid_keys: list[str] | None = None,
-        uses_keyup: bool = False,
     ) -> bool:
         if not self.check_ready():
             return False
@@ -634,8 +631,6 @@ class VLMManager:
                     )
                 if avoid_keys:
                     warns.append(f"AVOID TRAP KEYS (reset/pause/mute/help — NEVER press mid-game): {avoid_keys}")
-                if uses_keyup:
-                    warns.append("KEY-RELEASE GAME: moves fire on KEYUP — use crisp `tap KEY 1` / `tap KEY 2` or <=150ms holds, NEVER >250ms holds.")
                 warn = ("\n".join(warns) + "\n") if warns else ""
                 # Strip probe prefixes so Actor never echoes telemetry strings as DSL commands.
                 clean_diffs = [
@@ -726,7 +721,6 @@ class VLMManager:
         cycle_warning: str = "",
         turn_note: str = "",
         avoid_keys: list[str] | None = None,
-        uses_keyup: bool = False,
     ) -> bool:
         if not self.check_ready():
             return False
@@ -764,8 +758,6 @@ class VLMManager:
                     extra_blocks.append(turn_note)
                 if avoid_keys:
                     extra_blocks.append(f"AVOID_TRAP_KEYS (reset/pause/mute/help — never output): {avoid_keys}")
-                if uses_keyup:
-                    extra_blocks.append("KEY_RELEASE_GAME: inputs fire on KEYUP; instruct `tap KEY 1-2` and output `CODE: none`.")
                 if palette_report:
                     extra_blocks.append(f"COLOURS:\n{palette_report}")
                 if controller_status:
