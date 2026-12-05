@@ -1228,3 +1228,54 @@ def test_v34_velocity_lead_fast_single_img_and_opening_repeat_escape() -> None:
         modes.append(str((act.meta or {}).get("mode", "")))
     assert any(m.startswith(("opener", "unstuck")) for m in modes)
 
+def test_v44_ctl_blobs_sparse_parity_and_draft_view() -> None:
+    """Verify sparse cell-DFS blob parity on non-multiple masks and draft-scaled sprite view."""
+    import numpy as np
+    from gga_agent.autopilot import CTL_SIDE, ctl_blobs
+
+    h, w = 53, 79
+    img = np.zeros((h, w, 3), dtype=np.int16)
+    static = np.zeros((h, w), dtype=bool)
+    mask = np.zeros((h, w), dtype=bool)
+    # Single-component diagonal-8-connected patch across cell boundary (exercises comp_id == 1 path).
+    mask[3, 3] = True
+    mask[4, 4] = True
+    mask[5, 4] = True
+    img[mask] = (210, 80, 40)
+    static[3:6, 3:5] = True
+
+    assert ctl_blobs(mask, limit=0) == []
+    assert ctl_blobs(np.zeros((h, w), dtype=bool)) == []
+    single = ctl_blobs(mask, min_n=2, img=img, static=static)
+    assert len(single) == 1
+    assert single[0].n == 3
+    assert single[0].rgb == (210, 80, 40)
+    assert single[0].static is True
+    assert single[0].x0 == int(3 * (1000.0 / w))
+    assert single[0].y1 == max(0, int((5 + 1) * (1000.0 / h)) - 1)
+
+    # Multi-component mask including a 1px speckle filtered by min_n=2 (comp_id > 1 path).
+    mask[30:35, 50:55] = True
+    img[30:35, 50:55] = (30, 220, 90)
+    mask[10, 70] = True
+    multi = ctl_blobs(mask, limit=10, min_n=2, img=img, static=static)
+    assert len(multi) == 2
+    assert multi[0].n == 25 and multi[0].rgb == (30, 220, 90) and multi[0].static is False
+    assert multi[1] == single[0]
+
+    # Verify high-resolution draft decode retains sprite contrast and supports crop_box.
+    canvas = Image.new("RGB", (1280, 720), (10, 20, 40))
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle([620, 340, 648, 368], fill=(250, 35, 35))
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=90)
+    jpg = buf.getvalue()
+
+    view = ctl_view_from_bytes(jpg)
+    assert view is not None
+    assert max(view.shape[:2]) <= CTL_SIDE
+    red_px = (view[..., 0] > 180) & (view[..., 1] < 80)
+    assert int(red_px.sum()) >= 4
+
+    cropped = ctl_view_from_bytes(jpg, crop_box=(600, 320, 720, 420))
+    assert cropped is not None and cropped.shape == (100, 120, 3)

@@ -190,7 +190,10 @@ def ctl_view_from_bytes(
     """Decode JPEG (optionally cropped) and shrink to <=max_side preserving high-contrast sprites."""
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
-            work = img.convert("RGB")
+            if crop_box is None and max(img.size) > 2 * max_side:
+                draft_side = max(64, (max_side * 3) // 4)
+                img.draft("RGB", (draft_side, draft_side))
+            work = img if img.mode == "RGB" else img.convert("RGB")
             if crop_box is not None and len(crop_box) == 4:
                 cw, ch = work.size
                 x0 = max(0, min(cw - 1, int(crop_box[0])))
@@ -214,7 +217,7 @@ def ctl_view_from_bytes(
     code = (q[:, 0] << 8) | (q[:, 1] << 4) | q[:, 2]
     vals, cnt = np.unique(code, return_counts=True)
     bg = samp[code == vals[cnt.argmax()]].mean(axis=0).astype(np.int16)
-    diff = np.abs(a - bg).max(axis=-1)
+    diff = np.abs(a[..., 0] - bg[0]) + np.abs(a[..., 1] - bg[1]) + np.abs(a[..., 2] - bg[2])
     blocks = diff.reshape(h2 // k, k, w2 // k, k).transpose(0, 2, 1, 3).reshape(h2 // k, w2 // k, k * k)
     by, bx = np.divmod(blocks.argmax(axis=-1), k)
     yy = np.arange(h2 // k)[:, None] * k + by
@@ -230,70 +233,98 @@ def ctl_blobs(
     static: np.ndarray | None = None,
 ) -> list[Blob]:
     """Extract connected 8-adjacent cell blobs from boolean mask sorted largest-first."""
+    if limit <= 0:
+        return []
+    ys, xs = np.nonzero(mask)
+    if xs.size < min_n:
+        return []
     h, w = mask.shape
     c_sz = CTL_CELL
-    h2, w2 = -(-h // c_sz) * c_sz, -(-w // c_sz) * c_sz
-    padded = np.zeros((h2, w2), dtype=bool)
-    padded[:h, :w] = mask
-    cell_mask = padded.reshape(h2 // c_sz, c_sz, w2 // c_sz, c_sz).any(axis=(1, 3))
-    ys, xs = np.nonzero(cell_mask)
-    if len(ys) == 0:
-        return []
-    on = set(zip(ys.tolist(), xs.tolist()))
-    lab = np.zeros(cell_mask.shape, dtype=np.int32)
+    ch, cw = -(-h // c_sz), -(-w // c_sz)
+    # Flat 1-cell border eliminates bounds checks and tuple hashing during 8-connected DFS.
+    pw = cw + 2
+    cy = ys // c_sz
+    cx = xs // c_sz
+    c_idx = (cy + 1) * pw + (cx + 1)
+    border = np.zeros((ch + 2) * pw, dtype=np.uint8)
+    border[c_idx] = 1
+    avail = bytearray(border.tobytes())
+    lab_flat = [0] * len(avail)
     comp_id = 0
-    for start in list(on):
-        if start not in on:
+    offsets = (-pw - 1, -pw, -pw + 1, -1, 1, pw - 1, pw, pw + 1)
+    for idx in np.flatnonzero(border).tolist():
+        if not avail[idx]:
             continue
         comp_id += 1
-        on.discard(start)
-        stack = [start]
+        avail[idx] = 0
+        lab_flat[idx] = comp_id
+        stack = [idx]
         while stack:
-            cy, cx = stack.pop()
-            lab[cy, cx] = comp_id
-            for dy in (-1, 0, 1):
-                for dx in (-1, 0, 1):
-                    if dx == 0 and dy == 0:
-                        continue
-                    nb = (cy + dy, cx + dx)
-                    if nb in on:
-                        on.discard(nb)
-                        stack.append(nb)
+            cur = stack.pop()
+            for off in offsets:
+                nb = cur + off
+                if avail[nb]:
+                    avail[nb] = 0
+                    lab_flat[nb] = comp_id
+                    stack.append(nb)
 
-    plab = np.repeat(np.repeat(lab, c_sz, axis=0), c_sz, axis=1)[:h, :w]
-    plab = np.where(mask, plab, 0).ravel()
-    cnt = np.bincount(plab, minlength=comp_id + 1)
+    gx, gy = 1000.0 / w, 1000.0 / h
+    if comp_id == 1:
+        pix_n = int(xs.size)
+        bx0, bx1 = int(xs.min()), int(xs.max())
+        by0, by1 = int(ys.min()), int(ys.max())
+        if img is not None and img.shape[:2] == (h, w):
+            m_rgb = img[ys, xs].mean(axis=0)
+            rgb = (int(m_rgb[0]), int(m_rgb[1]), int(m_rgb[2]))
+        else:
+            rgb = (0, 0, 0)
+        is_stc = bool(static is not None and static.shape == (h, w) and int(static[ys, xs].sum()) >= 0.9 * pix_n)
+        return [
+            Blob(
+                x=int((float(xs.mean()) + 0.5) * gx),
+                y=int((float(ys.mean()) + 0.5) * gy),
+                w=max(1, int((bx1 - bx0 + 1) * gx)),
+                h=max(1, int((by1 - by0 + 1) * gy)),
+                n=pix_n,
+                x0=int(bx0 * gx),
+                y0=int(by0 * gy),
+                x1=max(0, int((bx1 + 1) * gx) - 1),
+                y1=max(0, int((by1 + 1) * gy) - 1),
+                r=rgb[0],
+                g=rgb[1],
+                b=rgb[2],
+                static=is_stc,
+            )
+        ]
+
+    lb = np.asarray(lab_flat, dtype=np.int32)[c_idx]
+    cnt = np.bincount(lb, minlength=comp_id + 1)
     order = [int(i) for i in np.argsort(-cnt[1:], kind="stable") + 1 if cnt[i] >= min_n][:limit]
     if not order:
         return []
 
-    xs_grid = np.tile(np.arange(w), h)
-    ys_grid = np.repeat(np.arange(h), w)
-    sx = np.bincount(plab, weights=xs_grid, minlength=comp_id + 1)
-    sy = np.bincount(plab, weights=ys_grid, minlength=comp_id + 1)
-    sel = plab > 0
-    lb, xb, yb = plab[sel], xs_grid[sel], ys_grid[sel]
+    sx = np.bincount(lb, weights=xs, minlength=comp_id + 1)
+    sy = np.bincount(lb, weights=ys, minlength=comp_id + 1)
     x0 = np.full(comp_id + 1, w)
     y0 = np.full(comp_id + 1, h)
     x1 = np.zeros(comp_id + 1, dtype=int)
     y1 = np.zeros(comp_id + 1, dtype=int)
-    np.minimum.at(x0, lb, xb)
-    np.minimum.at(y0, lb, yb)
-    np.maximum.at(x1, lb, xb)
-    np.maximum.at(y1, lb, yb)
+    np.minimum.at(x0, lb, xs)
+    np.minimum.at(y0, lb, ys)
+    np.maximum.at(x1, lb, xs)
+    np.maximum.at(y1, lb, ys)
 
     if img is not None and img.shape[:2] == (h, w):
-        px = img.reshape(-1, 3)[sel]
-        cols = [np.bincount(lb, weights=px[:, ch], minlength=comp_id + 1) for ch in range(3)]
+        px = img[ys, xs]
+        cols = [np.bincount(lb, weights=px[:, ch_i], minlength=comp_id + 1) for ch_i in range(3)]
     else:
         cols = None
     stc = (
-        np.bincount(lb, weights=static.ravel()[sel].astype(np.float64), minlength=comp_id + 1)
+        np.bincount(lb, weights=static[ys, xs].astype(np.float64), minlength=comp_id + 1)
         if static is not None and static.shape == (h, w)
         else None
     )
 
-    gx, gy = 1000.0 / w, 1000.0 / h
     out: list[Blob] = []
     for i in order:
         pix_n = int(cnt[i])

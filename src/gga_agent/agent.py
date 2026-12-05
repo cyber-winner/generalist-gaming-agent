@@ -807,7 +807,7 @@ class Agent:
                         self._controller.on = False
                         self._controller.stopped = "scene_change"
 
-            if getattr(self.vlm, "enable_autopilot", False):
+            if getattr(self.vlm, "enable_autopilot", False) and self._ctl_quick_deaths < 2:
                 ctl_view = ctl_view_from_bytes(obs.image, crop_box=state.crop_box)
                 if ctl_view is not None:
                     self._ctl_prev, self._ctl_cur = self._ctl_cur, ctl_view
