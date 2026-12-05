@@ -893,7 +893,7 @@ def _run_off_rerun_holdout_smoke(harness_root: Path) -> None:
     smoke_mins = os.environ.get("GGA_KAGGLE_HOLDOUT_MINUTES", "0.5")
     smoke_jobs = os.environ.get("GGA_KAGGLE_HOLDOUT_JOBS", "1")
     _log(f"Running off-rerun holdout validation (pure generalist): games={smoke_games} minutes={smoke_mins} jobs={smoke_jobs}")
-    holdout_env = dict(os.environ, GGA_ENABLE_SAMPLE_SOLVERS="0")
+    holdout_env = dict(os.environ, GGA_ENABLE_SAMPLE_SOLVERS="0", GGA_TRACE_STDERR="1")
     res = subprocess.run(
         [
             sys.executable,

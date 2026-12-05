@@ -5,6 +5,7 @@ import collections
 import copy
 import os
 import re
+import sys
 import time
 from typing import Any
 
@@ -132,6 +133,13 @@ class Agent:
         self._turn_live: float = 0.0
         self._turn_live_prev: float = 0.0
         self._turn_live_frames: int = 0
+        self._trace_stderr: bool = os.environ.get("GGA_TRACE_STDERR") == "1"
+        self._trace_last_mode: str = ""
+        self._trace_was_escaped: bool = False
+
+    def _trace(self, msg: str) -> None:
+        if self._trace_stderr:
+            sys.stderr.write(msg + "\n")
 
     def _update_feedback(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
         last_action = obs.last_action or {}
@@ -446,6 +454,14 @@ class Agent:
                 req_vec = snap[2] if snap is not None else None
                 check_crop = snap is not None or adv.crop_box is not None
                 self._pending_coach_act = (compiled_act, act_clean, req_el, req_crop if check_crop else None, req_vec, check_crop)
+        if self._trace_stderr:
+            ctl_st = f"on({self._controller.stopped or 'run'})" if (self._controller and self._controller.on) else (
+                self._controller.stopped if self._controller else "none"
+            )
+            self._trace(
+                f"[TRACE t={obs.elapsed_s:.1f}s] COACH scr={adv.screen_state!r} score={adv.score_text!r} "
+                f"mode={getattr(adv, 'mode_line', '')!r} act={act_clean[:50]!r} code={code_raw[:40]!r} ctl={ctl_st} note={state.ctl_note[:60]!r}"
+            )
 
     @staticmethod
     def _vlm_repeat_streak(state: GameState) -> tuple[int, str]:
@@ -889,6 +905,24 @@ class Agent:
             self._last_ran_cmd = ""
         if mode != "ctl_keep" and (act.tool != "skip" or mode != "skip_running"):
             self._last_ran_mode = mode
+        if self._trace_stderr:
+            esc_now = bool(state.opening_escaped)
+            mode_changed = mode != self._trace_last_mode
+            esc_flipped = esc_now and not self._trace_was_escaped
+            if (
+                state.turn <= 6
+                or state.turn % 15 == 0
+                or mode_changed
+                or esc_flipped
+                or (act.tool != "skip" and mode in ("opener_key", "opener_center", "opener_salient", "coach_act", "turn_coach", "menu_replay"))
+            ):
+                dsl_lbl = str((act.meta or {}).get("dsl") or act.tool)[:50]
+                self._trace(
+                    f"[TRACE t={obs.elapsed_s:.1f}s] STEP t={state.turn} esc={int(esc_now)} diff={vis.step_diff:.1f} "
+                    f"st={state.static_steps} noop={state.noop_streak} mode={mode!r} dsl={dsl_lbl!r}"
+                )
+            self._trace_last_mode = mode
+            self._trace_was_escaped = esc_now
         if launch_coach:
             self._maybe_launch_coach(state, obs, vis)
         return act
@@ -1024,6 +1058,8 @@ class Agent:
                 self._turn_live = 0.0
                 self._turn_live_prev = 0.0
                 self._turn_live_frames = 0
+                self._trace_last_mode = ""
+                self._trace_was_escaped = False
                 self._ctl_offered = False
                 self._ctl_quick_deaths = 0
                 self._post_intro_coached = False
@@ -1031,6 +1067,12 @@ class Agent:
                 if is_new_game:
                     self._ctl_tracker.prior = None
                 self.vlm.reset_epoch()
+                if self._trace_stderr:
+                    self._trace(
+                        f"[TRACE init] new={int(is_new_game)} reload={int(is_reload)} title={state.title!r} "
+                        f"keys={state.candidate_keys} mouse={state.uses_mouse} req_click={state.require_click_start} "
+                        f"intro={state.intro_wait_s}s avoid={state.avoid_keys}"
+                    )
 
             old_crop = state.crop_box
             self._update_crop(state, obs.image)
@@ -1261,7 +1303,7 @@ class Agent:
                     elif state.turn <= 3 and not state.opening_escaped:
                         wait_budget = max(1.35, self.actor_wait_s)
                     elif not state.opening_escaped:
-                        wait_budget = max(0.95, min(self.actor_wait_s, 1.05)) if vis.is_static else min(max(self.actor_wait_s, 0.55), 0.75)
+                        wait_budget = min(max(self.actor_wait_s, 0.55), 0.70)
                     else:
                         wait_budget = min(self.actor_wait_s, 0.95)
                     if wait_budget > 0:

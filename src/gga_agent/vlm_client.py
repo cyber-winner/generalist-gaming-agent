@@ -46,9 +46,9 @@ ACTOR_SYSTEM_PROMPT = (
     "Rules:\n"
     "- Escape menus/game-over screens immediately (click Start/Play/Retry/Next — prefer Easy/Cadet if modes shown — or tap key shown like Space/Enter).\n"
     "- Never combine opposing directions (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight, or Left;Right).\n"
-    "- Avoid pointless idling on menus or continuous action; wait briefly (e.g. `wait 300`) ONLY during loading/countdowns/cutscenes or when safe and holding position conserves limited toggle charges or avoids hazards.\n"
+    "- Never idle with `wait` unless waiting out an active cutscene/cooldown; act decisively on targets, tiles, controls, or upgrades.\n"
     "- Match controls: use `move X Y 500` WITHOUT clicking when steering/aiming pointer (never follow with `click` at the same spot); use `drag X1 Y1 X2 Y2` when pointer must stay held while moving; in grid/puzzle/turn-based games one `tap KEY 1` is one move (holding moves only once).\n"
-    "- Use 500-900ms holds/drags (or an open-ended final hold) in fast action games, short 150-300ms holds when keys rotate vehicle/plane heading/pitch, exact 350-750ms `hold Mouse X Y MS` for hold-and-release timing/charge gauges, or `tap`/`click` on grids. Reply ONE concise DSL command line (max 2 clauses, NO prose)."
+    "- Use 500-900ms holds/drags (or an open-ended final hold) in fast action games, 200-400ms for tight steering, exact 350-750ms `hold Mouse X Y MS` for hold-and-release timing/charge gauges, or `tap`/`click` on grids. Reply ONE concise DSL command line (max 2 clauses, NO prose)."
 )
 
 COACH_SYSTEM_PROMPT = (
@@ -103,7 +103,7 @@ AUTOPILOT_COACH_PROMPT = (
     "- Sliding / merge / rotation puzzles (`2048`, `15-puzzle`, `sokoban`, element-drop): single `tap` steps (`tap ArrowUp 1`), track zero-effect moves; for 2048 lock one corner.\n"
     "- Platformer / runner / bridge-timing: move right/up, jump hazards; on hold-to-extend bridges estimate gap width vs screen (`400ms`~short, `700ms`~medium) and command `hold Mouse 500 500 MS`, adjusting MS from diff (`CODE: none`).\n"
     "- Racing / road-shaping: on `drag` road games draw gentle paths ahead of the vehicle (`CODE: none`); if Left/Right rotate car heading (rather than moving sideways), steer by heading-to-road angle and reverse briefly if stuck.\n"
-    "- Shooter / arena / dodger / line-follower: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups, conserve limited swap charges until hazard nears; on flight games accelerate + pull up pitch to climb clear before firing or bombing (avoid friendly structures).\n"
+    "- Shooter / arena / dodger / line-follower: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups; on flight games maintain airspeed and gentle nose-up pitch.\n"
     "- Tutorials / dialogs / menus / game-over: obey on-screen prompt or click Play/Start/Retry immediately.\n"
     "MODE: `live` (default for action/shooters/racers/platformers/clickers/2048-like rapid games) OR `turns` (ONLY when screen sits still waiting for deliberate mouse clicks/drags like turn-based puzzles, board/card games, strategy, or golf/aiming between shots: Actor pauses and ONLY your ACT plays once per reply).\n"
     "Keep internal thinking brief (<350 words) so replies finish cleanly without truncating.\n"

@@ -2194,3 +2194,21 @@ def test_v59_cooldown_noop_clear_and_controls_parsing() -> None:
     st_act = ag.step(Observation(image=img_b, elapsed_s=1.6, info=info, frames=[]), [])
     assert len(actor_calls) == n_static_before
     assert (st_act.meta or {}).get("mode") == "coach_act"
+
+
+def test_v60_trace_stderr_env_gate(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from gga_agent.agent import Agent
+
+    img = _scene_jpeg(bg=(15, 20, 25), player_xy=(128, 128))
+    info = {"width": 256, "height": 256, "title": "Trace Demo", "description": "Demo", "controls": "Space"}
+
+    monkeypatch.delenv("GGA_TRACE_STDERR", raising=False)
+    ag_quiet = Agent()
+    ag_quiet.step(Observation(image=img, elapsed_s=0.1, info=info, frames=[]), [])
+    assert capsys.readouterr().err == ""
+
+    monkeypatch.setenv("GGA_TRACE_STDERR", "1")
+    ag_trace = Agent()
+    ag_trace.step(Observation(image=img, elapsed_s=0.1, info=info, frames=[]), [])
+    err_txt = capsys.readouterr().err
+    assert "[TRACE init]" in err_txt and "[TRACE t=0.1s] STEP" in err_txt
