@@ -648,15 +648,15 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
     os.environ["GGA_VLM_MODEL"] = model_name
     os.environ["GGA_COACH_MODEL"] = model_name
     os.environ["GGA_DISABLE_THINKING"] = "1"
-    os.environ.setdefault("GGA_ACTOR_WAIT_S", "0.33")
-    os.environ.setdefault("GGA_ACTOR_MOVING_WAIT_S", "0.10")
+    os.environ.setdefault("GGA_ACTOR_WAIT_S", "0.31")
+    os.environ.setdefault("GGA_ACTOR_MOVING_WAIT_S", "0.08")
     os.environ.setdefault("GGA_ACTOR_MAX_TOKENS", "56")
-    os.environ.setdefault("GGA_COACH_MAX_TOKENS", "650")
-    os.environ.setdefault("GGA_COACH_THINK_TOKENS", "1500")
+    os.environ.setdefault("GGA_COACH_MAX_TOKENS", "450")
+    os.environ.setdefault("GGA_COACH_THINK_TOKENS", "700")
     os.environ.setdefault("GGA_COACH_STATEFUL", "1")
     os.environ.setdefault("GGA_ENABLE_AUTOPILOT", "1")
-    os.environ.setdefault("GGA_CTL_MIN_ELAPSED_S", "7.0")
-    os.environ.setdefault("GGA_COACH_INTERVAL_S", "15.0")
+    os.environ.setdefault("GGA_CTL_MIN_ELAPSED_S", "5.0")
+    os.environ.setdefault("GGA_COACH_INTERVAL_S", "10.0")
     os.environ.setdefault("GGA_COACH_CTL_INTERVAL_S", "6.0")
     os.environ.setdefault("GGA_COACH_MIN_GAP_S", "6.0")
     os.environ.setdefault("GGA_ACTOR_TIMEOUT_S", "10.0")

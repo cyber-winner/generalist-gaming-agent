@@ -250,7 +250,7 @@ class CoachAdvice:
 class CoachConvo:
     """Per-game stateful Coach conversation preserving reasoning prefix for KV reuse."""
 
-    def __init__(self, trim_tokens: int = 40000, keep_pairs: int = 3) -> None:
+    def __init__(self, trim_tokens: int = 3200, keep_pairs: int = 2) -> None:
         self.trim_tokens = trim_tokens
         self.keep_pairs = keep_pairs
         self.messages: list[dict[str, Any]] = []
@@ -270,22 +270,37 @@ class CoachConvo:
         self.tokens = total_tokens
 
     def maybe_trim(self, head_summary: str) -> None:
-        if self.tokens < self.trim_tokens or len(self.messages) < 2 * (self.keep_pairs + 1):
+        if self.tokens < self.trim_tokens or not self.messages:
             return
-        kept = json.loads(json.dumps(self.messages[-2 * self.keep_pairs :]))
-        for m in kept[:-2]:
+        if len(self.messages) >= 2 * (self.keep_pairs + 1):
+            kept = json.loads(json.dumps(self.messages[-2 * self.keep_pairs :]))
+            for m in kept[:-2]:
+                if m.get("role") == "user" and isinstance(m.get("content"), list):
+                    m["content"] = [p for p in m["content"] if p.get("type") == "text"]
+                elif m.get("role") == "assistant":
+                    m.pop("reasoning_content", None)
+                    if isinstance(m.get("content"), str):
+                        m["content"] = re.sub(r"(?s)<think>.*?</think>\s*", "", m["content"]).strip()
+            first = kept[0]
+            prefix = f"{head_summary}\n(Earlier turns omitted; build on your prior conclusions.)\n\n"
+            if isinstance(first.get("content"), list):
+                for part in first["content"]:
+                    if part.get("type") == "text":
+                        part["text"] = prefix + part["text"]
+                        break
+            else:
+                first["content"] = prefix + str(first.get("content", ""))
+            self.messages = kept
+            self.tokens = 0
+            return
+        # Even below keep_pairs depth, strip heavy stale images & old thought blocks once token budget is hit.
+        for m in self.messages:
             if m.get("role") == "user" and isinstance(m.get("content"), list):
                 m["content"] = [p for p in m["content"] if p.get("type") == "text"]
-        first = kept[0]
-        prefix = f"{head_summary}\n(Earlier turns omitted; build on your prior conclusions.)\n\n"
-        if isinstance(first.get("content"), list):
-            for part in first["content"]:
-                if part.get("type") == "text":
-                    part["text"] = prefix + part["text"]
-                    break
-        else:
-            first["content"] = prefix + str(first.get("content", ""))
-        self.messages = kept
+            elif m.get("role") == "assistant":
+                m.pop("reasoning_content", None)
+                if isinstance(m.get("content"), str):
+                    m["content"] = re.sub(r"(?s)<think>.*?</think>\s*", "", m["content"]).strip()
         self.tokens = 0
 
 
