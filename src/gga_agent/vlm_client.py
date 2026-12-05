@@ -97,15 +97,17 @@ AUTOPILOT_COACH_PROMPT = (
     "- Tower defence: place towers beside path bends, upgrade strong ones, send next wave early.\n"
     "- Sliding / merge / rotation puzzles (`2048`, `15-puzzle`, `sokoban`, element-drop): single `tap` steps (`tap ArrowUp 1`), track zero-effect moves; for 2048 lock one corner.\n"
     "- Platformer / runner / bridge-timing: move right/up, jump hazards; on hold-to-extend bridges estimate gap width vs screen (`400ms`~short, `700ms`~medium) and command `hold Mouse 500 500 MS`, adjusting MS from diff (`CODE: none`).\n"
-    "- Racing / road-shaping: on `drag` road games draw gentle paths ahead of the vehicle (`CODE: none`); if Arrow keys rotate heading, steer along road angle.\n"
+    "- Racing / road-shaping: on `drag` road games draw gentle paths ahead of the vehicle (`CODE: none`); if Left/Right rotate car heading (rather than moving sideways), steer by heading-to-road angle and reverse briefly if stuck.\n"
     "- Shooter / arena / dodger / line-follower: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups; on flight games maintain airspeed and gentle nose-up pitch.\n"
     "- Tutorials / dialogs / menus / game-over: obey on-screen prompt or click Play/Start/Retry immediately.\n"
+    "MODE: `live` (default for action/shooters/racers/platformers/clickers/2048-like rapid games) OR `turns` (ONLY when screen sits still waiting for deliberate mouse clicks/drags like turn-based puzzles, board/card games, strategy, or golf/aiming between shots: Actor pauses and ONLY your ACT plays once per reply).\n"
     "Keep internal thinking brief (<450 words) so replies finish cleanly without truncating.\n"
     "Verify coordinates and COLOURS carefully, then output concisely in this exact format:\n"
     "SCREEN: <menu|playing|game_over|paused + key object>\n"
     "SCORE: <score/money/level or ?>\n"
     "LEARNED: <rules established + what recent inputs changed or failed>\n"
     "PLAN: <concrete tactic with 0-999 coords/RGBs for next 20s>\n"
+    "MODE: <live|turns>\n"
     "ACT: <one valid DSL command>"
     f"{AUTOPILOT_COACH_EXT}"
 )
@@ -189,9 +191,9 @@ def parse_actor_reply(
 
 
 def parse_coach_reply(raw_text: str) -> dict[str, str]:
-    """Parse SCREEN/SCORE/LEARNED/REFLECT/PLAN/ACT and optional CODE block coach output."""
+    """Parse SCREEN/SCORE/LEARNED/REFLECT/PLAN/MODE/ACT and optional CODE block coach output."""
     cleaned = re.sub(r"(?s)<think>.*?</think>", "", raw_text).strip()
-    fields = {"SCREEN": "", "SCORE": "", "LEARNED": "", "REFLECT": "", "PLAN": "", "ACT": "", "CODE": ""}
+    fields = {"SCREEN": "", "SCORE": "", "LEARNED": "", "REFLECT": "", "PLAN": "", "MODE": "", "ACT": "", "CODE": ""}
     lines = cleaned.splitlines()
     for idx, line in enumerate(lines):
         if ":" not in line:
@@ -245,12 +247,13 @@ class CoachAdvice:
     crop_box: tuple[int, int, int, int] | None = None
     code_text: str = ""
     reflect_line: str = ""
+    mode_line: str = ""
 
 
 class CoachConvo:
     """Per-game stateful Coach conversation preserving reasoning prefix for KV reuse."""
 
-    def __init__(self, trim_tokens: int = 3200, keep_pairs: int = 2) -> None:
+    def __init__(self, trim_tokens: int = 8000, keep_pairs: int = 2) -> None:
         self.trim_tokens = trim_tokens
         self.keep_pairs = keep_pairs
         self.messages: list[dict[str, Any]] = []
@@ -277,10 +280,6 @@ class CoachConvo:
             for m in kept[:-2]:
                 if m.get("role") == "user" and isinstance(m.get("content"), list):
                     m["content"] = [p for p in m["content"] if p.get("type") == "text"]
-                elif m.get("role") == "assistant":
-                    m.pop("reasoning_content", None)
-                    if isinstance(m.get("content"), str):
-                        m["content"] = re.sub(r"(?s)<think>.*?</think>\s*", "", m["content"]).strip()
             first = kept[0]
             prefix = f"{head_summary}\n(Earlier turns omitted; build on your prior conclusions.)\n\n"
             if isinstance(first.get("content"), list):
@@ -293,14 +292,10 @@ class CoachConvo:
             self.messages = kept
             self.tokens = 0
             return
-        # Even below keep_pairs depth, strip heavy stale images & old thought blocks once token budget is hit.
-        for m in self.messages:
+        # Below keep_pairs depth, strip stale image attachments when token budget is reached.
+        for m in self.messages[:-2]:
             if m.get("role") == "user" and isinstance(m.get("content"), list):
                 m["content"] = [p for p in m["content"] if p.get("type") == "text"]
-            elif m.get("role") == "assistant":
-                m.pop("reasoning_content", None)
-                if isinstance(m.get("content"), str):
-                    m["content"] = re.sub(r"(?s)<think>.*?</think>\s*", "", m["content"]).strip()
         self.tokens = 0
 
 
@@ -720,6 +715,7 @@ class VLMManager:
         reflections: list[str] | None = None,
         ask_reflect: bool = False,
         cycle_warning: str = "",
+        turn_note: str = "",
     ) -> bool:
         if not self.check_ready():
             return False
@@ -753,6 +749,8 @@ class VLMManager:
                     extra_blocks.append("LESSONS (apply these changes on retry):\n- " + "\n- ".join(reflections))
                 if cycle_warning:
                     extra_blocks.append(f"LOOP_WARNING: repeating route `{cycle_warning}` without progress; break loop.")
+                if turn_note:
+                    extra_blocks.append(turn_note)
                 if palette_report:
                     extra_blocks.append(f"COLOURS:\n{palette_report}")
                 if controller_status:
@@ -796,6 +794,7 @@ class VLMManager:
                         crop_box=crop_box,
                         code_text=fields.get("CODE", ""),
                         reflect_line=fields.get("REFLECT", "")[:200],
+                        mode_line=fields.get("MODE", "")[:32],
                     )
                     with self._lock:
                         if req_start_t >= self._min_valid_wall_t:

@@ -48,6 +48,26 @@ _MENU_SCREEN_RE = re.compile(
 )
 
 
+_MOUSE_CMD_RE = re.compile(r"\b(?:click|clicks|rclick|drag)\b|Mouse\b", re.I)
+
+
+def _has_mouse_command(cmd_line: str) -> bool:
+    return bool(_MOUSE_CMD_RE.search(cmd_line or ""))
+
+
+def _action_program_s(act: Action, fps: float = 20.0) -> float:
+    if act.tool != "sequence":
+        return 0.0
+    total = 0.0
+    for st in (act.params or {}).get("steps") or []:
+        if isinstance(st, dict):
+            if "duration_ms" in st:
+                total += max(0.0, float(st["duration_ms"] or 0.0)) / 1000.0
+            elif "duration_frames" in st:
+                total += max(0.0, float(st["duration_frames"] or 0.0)) / max(1.0, fps)
+    return min(5.0, total)
+
+
 class Agent:
     """Real-time generalist game agent supporting offline VLM and fast reflex fallback."""
 
@@ -90,6 +110,14 @@ class Agent:
         self._prev_any_act: tuple[Action, str] | None = None
         self._active_any_act: tuple[Action, str] | None = None
         self._last_non_skip_act: tuple[Action, str] | None = None
+        self._turn_hold: bool = False
+        self._turn_act: tuple[Action, str, int] | None = None
+        self._turn_t: float = 0.0
+        self._turn_until: float | None = None
+        self._turn_still: int = 0
+        self._turn_moves: int = 0
+        self._turn_live: float = 0.0
+        self._turn_live_prev: float = 0.0
 
     def _update_feedback(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
         last_action = obs.last_action or {}
@@ -318,10 +346,12 @@ class Agent:
                             state.ctl_note = ""
                     else:
                         state.ctl_note = f"previous CODE rejected: {err}"
-        if adv.act_line and self._controller is None and (obs.elapsed_s - adv.elapsed_s) <= 10.0:
+        compiled_act: Action | None = None
+        act_clean = ""
+        if adv.act_line and self._controller is None and (obs.elapsed_s - adv.elapsed_s) <= 14.0:
             act_clean = adv.act_line.strip()
             default_hold_ms = int(os.environ.get("GGA_DEFAULT_HOLD_MS", "1400"))
-            compiled = compile_dsl(
+            compiled_act = compile_dsl(
                 act_clean,
                 state.width,
                 state.height,
@@ -329,8 +359,25 @@ class Agent:
                 meta={**meta, "mode": "coach_act", "dsl": act_clean[:80]},
                 crop_box=adv.crop_box,
             )
-            if compiled is not None:
-                self._pending_coach_act = (compiled, act_clean, obs.elapsed_s, state.scene_changes)
+
+        mode_tok = re.sub(r"[^a-z]", " ", (getattr(adv, "mode_line", "") or "").lower()).split()
+        ctl_active = self._controller is not None and self._controller.on
+        menu_screen = bool(_MENU_SCREEN_RE.search(adv.screen_state or ""))
+        self._turn_live_prev, self._turn_live = self._turn_live, 0.0
+        # Turn mode: pause fast Actor only for mouse-driven non-menu turns so keyboard-only 2048 stays live.
+        if mode_tok and mode_tok[0].startswith("turn") and compiled_act is not None and _has_mouse_command(act_clean) and not ctl_active and not menu_screen:
+            self._turn_hold = True
+            self._turn_act = (compiled_act, act_clean, state.game_index)
+            self._turn_until = None
+            self._turn_t = obs.elapsed_s
+            self._turn_still = 0
+            self._pending_coach_act = None
+        else:
+            self._turn_hold = False
+            self._turn_act = None
+            self._turn_until = None
+            if compiled_act is not None:
+                self._pending_coach_act = (compiled_act, act_clean, obs.elapsed_s, state.scene_changes)
 
     @staticmethod
     def _vlm_repeat_streak(state: GameState) -> tuple[int, str]:
@@ -368,7 +415,14 @@ class Agent:
         if obs.elapsed_s < 3.0 and not ctl_alert:
             return
         since_last = obs.elapsed_s - self._last_coach_req_s
-        if since_last < self.coach_min_gap_s:
+        turn_due = bool(
+            self._turn_hold
+            and self._turn_act is None
+            and self._turn_until is not None
+            and obs.elapsed_s >= self._turn_until
+            and (self._turn_still >= 2 or obs.elapsed_s >= self._turn_until + 2.5)
+        )
+        if since_last < self.coach_min_gap_s and not turn_due:
             return
         # Fire Coach every ~6s while controller runs or until post-maturity CODE decision, else coach_interval_s.
         post_maturity_ctl_due = (
@@ -391,7 +445,7 @@ class Agent:
         )
         initial_orientation = (not state.coach_notes) and (self._last_coach_req_s < 0)
         stuck_event = state.noop_streak >= 8 and since_last >= 24.0
-        if not (periodic_due or fallback_due or initial_orientation or vis.is_scene_change or stuck_event or ctl_alert):
+        if not (periodic_due or fallback_due or initial_orientation or vis.is_scene_change or stuck_event or ctl_alert or turn_due):
             return
         need_hist = bool(obs.history) and (not state.coach_notes or vis.is_scene_change)
         if (enable_ap or stateful_coach) and (self._prev_raw_jpeg is not None or obs.history):
@@ -432,12 +486,18 @@ class Agent:
                 (not enable_ap)
                 or bool(state.ctl_note)
                 or (state.noop_streak >= 6)
-                or (
-                    not controller_active
-                    and not self._ctl_offered
-                    and self._ctl_quick_deaths < 2
-                    and obs.elapsed_s >= self.ctl_min_elapsed_s
+                or self._turn_hold
+                or (not controller_active and obs.elapsed_s >= self.ctl_min_elapsed_s)
+            ),
+            turn_note=(
+                f"MODE=turns active ({self._turn_moves} moves played; Actor paused)."
+                + (
+                    f" Screen changed {self._turn_live_prev:.1f}% without input -> reply MODE: live if real-time."
+                    if self._turn_live_prev >= 1.5
+                    else ""
                 )
+                if self._turn_hold
+                else ""
             ),
             allow_code=(
                 (not enable_ap)
@@ -758,6 +818,14 @@ class Agent:
                 self._prev_any_act = None
                 self._active_any_act = None
                 self._last_non_skip_act = None
+                self._turn_hold = False
+                self._turn_act = None
+                self._turn_t = 0.0
+                self._turn_until = None
+                self._turn_still = 0
+                self._turn_moves = 0
+                self._turn_live = 0.0
+                self._turn_live_prev = 0.0
                 self._ctl_offered = False
                 self._ctl_quick_deaths = 0
                 self._ctl_tracker.reset()
@@ -836,6 +904,7 @@ class Agent:
                     meta["vlm_err"] = self.vlm.last_error[:48]
 
             self._consume_coach(state, obs, meta)
+            self._turn_still = (self._turn_still + 1) if vis.step_diff < 1.0 else 0
 
             replay_src_act = self._last_non_skip_act[0] if self._last_non_skip_act else None
             replay_src_lbl = self._last_non_skip_act[1] if self._last_non_skip_act else ""
@@ -854,6 +923,9 @@ class Agent:
                 confirmed_menu=confirmed_menu,
             )
             if matched_menu is not None:
+                self._turn_hold = False
+                self._turn_act = None
+                self._turn_until = None
                 if self._controller is not None and self._controller.on:
                     self._controller.on = False
                     self._controller.stopped = "on_menu"
@@ -884,7 +956,47 @@ class Agent:
             # 1b. Closed-loop 5Hz AutoPILOT pixel controller (runs before skip_running for real-time reaction)
             ctl_act = self._step_controller(state, obs, vis, meta)
             if ctl_act is not None:
+                self._turn_hold = False
+                self._turn_act = None
                 return ctl_act
+
+            # 1c. Turns mode: pause fast Actor on mouse-driven turn puzzles/strategy; play only Coach ACT cleanly.
+            if self._controller is not None and self._controller.on:
+                self._turn_hold = False
+                self._turn_act = None
+            elif self._turn_hold and vlm_ready:
+                if (
+                    self._turn_act is None
+                    and not self.vlm.coach_busy
+                    and (obs.elapsed_s - self._turn_t) > 16.0
+                ):
+                    self._turn_hold = False
+                    self._turn_until = None
+                elif self._turn_act is not None and self._turn_act[2] == state.game_index:
+                    t_act, t_lbl, _ = self._turn_act
+                    self._turn_act = None
+                    self._turn_moves += 1
+                    prog_s = _action_program_s(t_act, float((obs.info or {}).get("fps") or 20.0))
+                    self._turn_until = obs.elapsed_s + max(0.3, prog_s) + 1.0
+                    self._turn_still = 0
+                    self._turn_t = obs.elapsed_s
+                    t_act.meta = {**meta, "mode": "turn_coach", "dsl": t_lbl[:80]}
+                    self._bridge_count = 0
+                    self._last_bridge_step = self._extract_bridge_step(t_act)
+                    state.record_action("turn_coach", vis.screen_key)
+                    return self._dispatch(state, obs, vis, t_act, launch_coach=False)
+                else:
+                    if self._turn_until is not None and obs.elapsed_s >= self._turn_until + 2.0:
+                        self._turn_live = max(self._turn_live, vis.step_diff)
+                    self._maybe_launch_coach(state, obs, vis, allow_periodic=True)
+                    state.record_skip()
+                    return self._dispatch(
+                        state,
+                        obs,
+                        vis,
+                        Action("skip", {}, {**meta, "mode": "turn_wait"}),
+                        launch_coach=False,
+                    )
 
             # 2. Active sequence running cleanly -> pre-fetch Actor and skip without interrupting
             prog_left = float(getattr(obs, "program_left_s", 0.0) or 0.0)

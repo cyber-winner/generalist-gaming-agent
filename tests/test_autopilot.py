@@ -1281,22 +1281,22 @@ def test_v44_ctl_blobs_sparse_parity_and_draft_view() -> None:
     assert cropped is not None and cropped.shape == (100, 120, 3)
 
 
-def test_v46_fast_coach_think_gate_and_convo_trim() -> None:
-    """Verify CoachConvo trims stale images below keep_pairs and skips redundant thinking after CODE: none."""
-    convo = CoachConvo(trim_tokens=3200, keep_pairs=2)
-    msg1 = {
-        "role": "user",
-        "content": [{"type": "image_url", "image_url": {"url": "data:img1"}}, {"type": "text", "text": "t=2.0s"}],
-    }
-    convo.add(msg1, "SCREEN: play\nPLAN: go\nACT: tap Space 1", thought="long reasoning...", total_tokens=3500)
+def test_v47_convo_trim_and_turn_mode_mouse_gate_settle() -> None:
+    """Verify CoachConvo trims stale images cleanly, restores non-controller thinking, and gates MODE: turns."""
+    convo = CoachConvo(trim_tokens=8000, keep_pairs=2)
+    m1 = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "img1"}}, {"type": "text", "text": "t=3s"}]}
+    m2 = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "img2"}}, {"type": "text", "text": "t=15s"}]}
+    convo.add(m1, "SCREEN: play\nPLAN: p1\nACT: click 10 10", thought="t1", total_tokens=4000)
+    convo.add(m2, "SCREEN: play\nPLAN: p2\nACT: click 20 20", thought="t2", total_tokens=8500)
     convo.maybe_trim("Brief")
-    assert len(convo.messages) == 2
-    assert convo.messages[0]["content"] == [{"type": "text", "text": "t=2.0s"}]
-    assert "reasoning_content" not in convo.messages[1]
+    assert len(convo.messages) == 4
+    assert convo.messages[0]["content"] == [{"type": "text", "text": "t=3s"}]
+    assert len(convo.messages[2]["content"]) == 2
+    assert convo.messages[1].get("reasoning_content") == "t1"
 
-    # Once Coach has decided CODE: none (_ctl_offered=True), routine refreshes skip 700-tok thinking
     ag = Agent()
     coach_calls: list[dict[str, object]] = []
+    advice_queue: list[CoachAdvice] = []
 
     class _VLM:
         configured = True
@@ -1314,8 +1314,8 @@ def test_v46_fast_coach_think_gate_and_convo_trim() -> None:
         def reset_epoch(self) -> None:
             pass
 
-        def pop_coach_advice(self, game_index: int, cur_elapsed_s: float) -> None:
-            return None
+        def pop_coach_advice(self, game_index: int, cur_elapsed_s: float) -> CoachAdvice | None:
+            return advice_queue.pop(0) if advice_queue else None
 
         def trigger_coach(self, **kwargs: object) -> bool:
             coach_calls.append(dict(kwargs))
@@ -1328,21 +1328,86 @@ def test_v46_fast_coach_think_gate_and_convo_trim() -> None:
             return None
 
     ag.vlm = _VLM()  # type: ignore[assignment]
-    ag.ctl_min_elapsed_s = 5.0
-    ag.coach_min_gap_s = 0.0
-    ag.coach_interval_s = 10.0
+    ag.actor_wait_s = 0.0
+    ag.actor_moving_wait_s = 0.0
+    ag.ctl_min_elapsed_s = 7.0
+    ag.coach_min_gap_s = 6.0
+    ag.coach_interval_s = 15.0
     img = _scene_jpeg()
-    info = {"width": 256, "height": 256, "description": "Puzzle", "controls": "Arrow keys"}
-    ag.step(Observation(image=img, elapsed_s=5.2, info=info, frames=[]), [])
-    assert len(coach_calls) == 1 and coach_calls[-1]["allow_think"] is True
+    info = {"width": 256, "height": 256, "description": "Turn puzzle", "controls": "Click tiles or arrow keys"}
 
-    # Simulate Coach deciding CODE: none -> _ctl_offered = True
-    ag._ctl_offered = True
-    ag.lifecycle.state.coach_notes = "ok"
-    ag.step(Observation(image=img, elapsed_s=16.0, info=info, frames=[]), [])
-    assert len(coach_calls) == 2 and coach_calls[-1]["allow_think"] is False
+    # 1. Keyboard-only MODE: turns stays live (gwu-1: never throttle keyboard 2048 puzzles)
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="playing grid",
+            score_text="0",
+            learned="",
+            plan="slide",
+            act_line="tap ArrowLeft 1",
+            game_index=1,
+            elapsed_s=7.2,
+            scene_hash="h",
+            mode_line="turns",
+        )
+    )
+    a1 = ag.step(Observation(image=img, elapsed_s=7.2, info=info, frames=[]), [])
+    assert ag._turn_hold is False
+    assert (a1.meta or {}).get("mode") != "turn_coach"
 
-    # If stuck (noop_streak >= 6), thinking re-enables automatically for recovery
-    ag.lifecycle.state.noop_streak = 6
-    ag.step(Observation(image=img, elapsed_s=26.5, info=info, frames=[]), [])
-    assert len(coach_calls) == 3 and coach_calls[-1]["allow_think"] is True
+    # 2. Mouse MODE: turns pauses Actor, plays Coach ACT once, waits settle, then re-triggers Thinking Coach
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="playing puzzle",
+            score_text="1",
+            learned="clicked red tile",
+            plan="click blue",
+            act_line="click 600 400",
+            game_index=1,
+            elapsed_s=8.0,
+            scene_hash="h",
+            mode_line="turns",
+        )
+    )
+    a2 = ag.step(Observation(image=img, elapsed_s=8.0, info=info, frames=[(7.8, img), (8.0, img)]), [])
+    assert ag._turn_hold is True
+    assert (a2.meta or {}).get("mode") == "turn_coach" and a2.tool == "sequence"
+    turn_until = ag._turn_until
+    assert turn_until is not None
+
+    # Before settle completes -> turn_wait skip without launching Coach
+    calls_before = len(coach_calls)
+    a3 = ag.step(Observation(image=img, elapsed_s=8.4, info=info, frames=[(8.2, img), (8.4, img)]), [])
+    assert (a3.meta or {}).get("mode") == "turn_wait"
+    assert len(coach_calls) == calls_before
+
+    # Once settled after turn_until (static_steps >= 2) -> Thinking Coach triggers immediately bypassing 15s interval
+    for k in range(3):
+        a4 = ag.step(
+            Observation(
+                image=img,
+                elapsed_s=turn_until + 0.1 * k,
+                info=info,
+                frames=[(turn_until, img), (turn_until + 0.1 * k, img)],
+            ),
+            [],
+        )
+        assert (a4.meta or {}).get("mode") == "turn_wait"
+    assert len(coach_calls) > calls_before and coach_calls[-1]["allow_think"] is True
+
+    # 3. Switching back to MODE: live cleanly exits turn mode
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="playing live",
+            score_text="5",
+            learned="enemies moving",
+            plan="shoot",
+            act_line="hold ArrowRight 500",
+            game_index=1,
+            elapsed_s=turn_until + 0.5,
+            scene_hash="h",
+            mode_line="live",
+        )
+    )
+    ag.step(Observation(image=img, elapsed_s=turn_until + 0.5, info=info, frames=[]), [])
+    assert ag._turn_hold is False
+
