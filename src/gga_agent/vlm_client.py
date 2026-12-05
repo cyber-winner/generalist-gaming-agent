@@ -46,7 +46,7 @@ ACTOR_SYSTEM_PROMPT = (
     "- Never combine opposing directions (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight, or Left;Right).\n"
     "- Never idle with `wait` unless waiting out an active cutscene/cooldown; act decisively on targets, tiles, controls, or upgrades.\n"
     "- Match controls: use `move X Y 500` WITHOUT clicking when steering/aiming pointer (never follow with `click` at the same spot); use `drag X1 Y1 X2 Y2` when pointer must stay held while moving; in grid/puzzle/turn-based games one `tap KEY 1` is one move (holding moves only once).\n"
-    "- Use 500-900ms holds/drags (or an open-ended final hold) in fast action games, 200-400ms for tight steering, exact 350-750ms `hold Mouse X Y MS` for hold-and-release timing/charge gauges, or `tap`/`click` on grids. Reply ONE concise DSL command line (max 2 clauses, NO prose)."
+    "- Use 500-900ms holds/drags (or an open-ended final hold) in fast action games, 150-300ms bursts for pitch/rotation steering (avoid long nose-down/flip holds near ground), exact 350-750ms `hold Mouse X Y MS` for hold-and-release timing/charge gauges, or `tap`/`click` on grids. Reply ONE concise DSL command line (max 2 clauses, NO prose)."
 )
 
 COACH_SYSTEM_PROMPT = (
@@ -100,7 +100,7 @@ AUTOPILOT_COACH_PROMPT = (
     "- Racing / road-shaping: on `drag` road games draw gentle paths ahead of the vehicle (`CODE: none`); if Left/Right rotate car heading (rather than moving sideways), steer by heading-to-road angle and reverse briefly if stuck.\n"
     "- Shooter / arena / dodger / line-follower: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups; on flight games maintain airspeed and gentle nose-up pitch.\n"
     "- Tutorials / dialogs / menus / game-over: obey on-screen prompt or click Play/Start/Retry immediately.\n"
-    "MODE: `live` (default for action/shooters/racers/platformers/clickers/2048-like rapid games) OR `turns` (ONLY when screen sits still waiting for deliberate mouse clicks/drags like turn-based puzzles, board/card games, strategy, or golf/aiming between shots: Actor pauses and ONLY your ACT plays once per reply).\n"
+    "MODE: `live` (default for action/shooters/racers/platformers/clickers/diggers/tower-defence/2048-like games, or whenever anything moves on its own) OR `turns` (ONLY when NOTHING moves until you click/drag: turn-based puzzles, board/card games, strategy, or golf/aiming between shots — Actor pauses and ONLY your ACT plays once per reply; chain 2-3 confident moves with ';' when safe).\n"
     "Keep internal thinking brief (<450 words) so replies finish cleanly without truncating.\n"
     "Verify coordinates and COLOURS carefully, then output concisely in this exact format:\n"
     "SCREEN: <menu|playing|game_over|paused + key object>\n"
@@ -253,7 +253,7 @@ class CoachAdvice:
 class CoachConvo:
     """Per-game stateful Coach conversation preserving reasoning prefix for KV reuse."""
 
-    def __init__(self, trim_tokens: int = 8000, keep_pairs: int = 2) -> None:
+    def __init__(self, trim_tokens: int = 2400, keep_pairs: int = 2) -> None:
         self.trim_tokens = trim_tokens
         self.keep_pairs = keep_pairs
         self.messages: list[dict[str, Any]] = []
@@ -277,7 +277,7 @@ class CoachConvo:
             return
         if len(self.messages) >= 2 * (self.keep_pairs + 1):
             kept = json.loads(json.dumps(self.messages[-2 * self.keep_pairs :]))
-            for m in kept[:-2]:
+            for m in kept:
                 if m.get("role") == "user" and isinstance(m.get("content"), list):
                     m["content"] = [p for p in m["content"] if p.get("type") == "text"]
             first = kept[0]
@@ -292,8 +292,8 @@ class CoachConvo:
             self.messages = kept
             self.tokens = 0
             return
-        # Below keep_pairs depth, strip stale image attachments when token budget is reached.
-        for m in self.messages[:-2]:
+        # Below keep_pairs depth, strip all historical images so current turn re-attaches fresh prev/NOW/diff cheaply.
+        for m in self.messages:
             if m.get("role") == "user" and isinstance(m.get("content"), list):
                 m["content"] = [p for p in m["content"] if p.get("type") == "text"]
         self.tokens = 0

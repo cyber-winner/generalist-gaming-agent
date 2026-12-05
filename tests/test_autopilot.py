@@ -1282,17 +1282,17 @@ def test_v44_ctl_blobs_sparse_parity_and_draft_view() -> None:
 
 
 def test_v47_convo_trim_and_turn_mode_mouse_gate_settle() -> None:
-    """Verify CoachConvo trims stale images cleanly, restores non-controller thinking, and gates MODE: turns."""
-    convo = CoachConvo(trim_tokens=8000, keep_pairs=2)
+    """Verify CoachConvo strips historical images cleanly and gates MODE: turns with live auto-exit."""
+    convo = CoachConvo(trim_tokens=2400, keep_pairs=2)
     m1 = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "img1"}}, {"type": "text", "text": "t=3s"}]}
     m2 = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "img2"}}, {"type": "text", "text": "t=15s"}]}
-    convo.add(m1, "SCREEN: play\nPLAN: p1\nACT: click 10 10", thought="t1", total_tokens=4000)
-    convo.add(m2, "SCREEN: play\nPLAN: p2\nACT: click 20 20", thought="t2", total_tokens=8500)
+    convo.add(m1, "SCREEN: play\nPLAN: p1\nACT: click 10 10", thought="t1", total_tokens=2600)
+    convo.add(m2, "SCREEN: play\nPLAN: p2\nACT: click 20 20", thought="t2", total_tokens=2800)
     convo.maybe_trim("Brief")
     assert len(convo.messages) == 4
     assert convo.messages[0]["content"] == [{"type": "text", "text": "t=3s"}]
-    assert len(convo.messages[2]["content"]) == 2
-    assert convo.messages[1].get("reasoning_content") == "t1"
+    assert convo.messages[2]["content"] == [{"type": "text", "text": "t=15s"}]
+    assert convo.messages[1].get("reasoning_content") == "t1" and convo.messages[3].get("reasoning_content") == "t2"
 
     ag = Agent()
     coach_calls: list[dict[str, object]] = []
@@ -1409,5 +1409,17 @@ def test_v47_convo_trim_and_turn_mode_mouse_gate_settle() -> None:
         )
     )
     ag.step(Observation(image=img, elapsed_s=turn_until + 0.5, info=info, frames=[]), [])
+    assert ag._turn_hold is False
+
+    # 4. Auto-exit turns mode after 3 consecutive moving ticks post-settle
+    ag._turn_hold = True
+    ag._turn_act = None
+    ag._turn_until = turn_until + 1.0
+    ag._turn_t = turn_until + 0.8
+    img_b1 = _scene_jpeg(bg=(40, 80, 120), player_xy=(60, 128), goal_xy=(180, 128))
+    img_b2 = _scene_jpeg(bg=(90, 40, 60), player_xy=(150, 80), goal_xy=(60, 180))
+    for k in range(4):
+        im_mv = img_b1 if k % 2 == 0 else img_b2
+        ag.step(Observation(image=im_mv, elapsed_s=turn_until + 2.0 + 0.2 * k, info=info, frames=[]), [])
     assert ag._turn_hold is False
 

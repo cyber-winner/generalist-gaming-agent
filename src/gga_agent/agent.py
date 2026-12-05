@@ -118,6 +118,7 @@ class Agent:
         self._turn_moves: int = 0
         self._turn_live: float = 0.0
         self._turn_live_prev: float = 0.0
+        self._turn_live_ticks: int = 0
 
     def _update_feedback(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
         last_action = obs.last_action or {}
@@ -364,6 +365,7 @@ class Agent:
         ctl_active = self._controller is not None and self._controller.on
         menu_screen = bool(_MENU_SCREEN_RE.search(adv.screen_state or ""))
         self._turn_live_prev, self._turn_live = self._turn_live, 0.0
+        self._turn_live_ticks = 0
         # Turn mode: pause fast Actor only for mouse-driven non-menu turns so keyboard-only 2048 stays live.
         if mode_tok and mode_tok[0].startswith("turn") and compiled_act is not None and _has_mouse_command(act_clean) and not ctl_active and not menu_screen:
             self._turn_hold = True
@@ -420,7 +422,7 @@ class Agent:
             and self._turn_act is None
             and self._turn_until is not None
             and obs.elapsed_s >= self._turn_until
-            and (self._turn_still >= 2 or obs.elapsed_s >= self._turn_until + 2.5)
+            and (self._turn_still >= 1 or obs.elapsed_s >= self._turn_until + 1.5)
         )
         if since_last < self.coach_min_gap_s and not turn_due:
             return
@@ -826,6 +828,7 @@ class Agent:
                 self._turn_moves = 0
                 self._turn_live = 0.0
                 self._turn_live_prev = 0.0
+                self._turn_live_ticks = 0
                 self._ctl_offered = False
                 self._ctl_quick_deaths = 0
                 self._ctl_tracker.reset()
@@ -977,8 +980,9 @@ class Agent:
                     self._turn_act = None
                     self._turn_moves += 1
                     prog_s = _action_program_s(t_act, float((obs.info or {}).get("fps") or 20.0))
-                    self._turn_until = obs.elapsed_s + max(0.3, prog_s) + 1.0
+                    self._turn_until = obs.elapsed_s + max(0.25, prog_s) + 0.45
                     self._turn_still = 0
+                    self._turn_live_ticks = 0
                     self._turn_t = obs.elapsed_s
                     t_act.meta = {**meta, "mode": "turn_coach", "dsl": t_lbl[:80]}
                     self._bridge_count = 0
@@ -986,17 +990,23 @@ class Agent:
                     state.record_action("turn_coach", vis.screen_key)
                     return self._dispatch(state, obs, vis, t_act, launch_coach=False)
                 else:
-                    if self._turn_until is not None and obs.elapsed_s >= self._turn_until + 2.0:
+                    if self._turn_until is not None and obs.elapsed_s >= self._turn_until + 0.8:
                         self._turn_live = max(self._turn_live, vis.step_diff)
-                    self._maybe_launch_coach(state, obs, vis, allow_periodic=True)
-                    state.record_skip()
-                    return self._dispatch(
-                        state,
-                        obs,
-                        vis,
-                        Action("skip", {}, {**meta, "mode": "turn_wait"}),
-                        launch_coach=False,
-                    )
+                        self._turn_live_ticks = (self._turn_live_ticks + 1) if vis.step_diff >= 1.5 else 0
+                        if self._turn_live_ticks >= 3:
+                            self._turn_hold = False
+                            self._turn_until = None
+                            self._turn_live_ticks = 0
+                    if self._turn_hold:
+                        self._maybe_launch_coach(state, obs, vis, allow_periodic=True)
+                        state.record_skip()
+                        return self._dispatch(
+                            state,
+                            obs,
+                            vis,
+                            Action("skip", {}, {**meta, "mode": "turn_wait"}),
+                            launch_coach=False,
+                        )
 
             # 2. Active sequence running cleanly -> pre-fetch Actor and skip without interrupting
             prog_left = float(getattr(obs, "program_left_s", 0.0) or 0.0)

@@ -67,11 +67,12 @@ Measured on the 14-game offline holdout suite (unless noted) and official Kaggle
 | `v44` | Sparse cell-DFS + JPEG `draft` (`p50ms` down to `18–81ms`, `roads=1.000`, `blarglike=105st`) + `0.28/0.08` `800px` wait | `0.3706` (14/14) | — |
 | `v45` | `0.33/0.10` `800px` wait + restore `% 3`/`step>=5` `send_prev` + `MenuMemory`/`confirmed_menu`/DSL recovery | **`0.4689`** (14/14) | Pending (`#59381676`) |
 | `v46` | Experiment: `700` think cap + non-thinking post-`CODE: none` + `0.31/0.08` wait (9 truncations & lost deep Strategy/Platformer thinking; reverted) | `0.3418` (14/14) | — |
-| `v47` | Restore `v45` `0.4689` core (`0.33/0.10`, `1500/650`, `8k` image-trim keeping reasoning) + mouse-gated `MODE: live \| turns` + heading steer guidance | In progress on Kaggle | — |
+| `v47` | Restore `v45` core + `8k` trim + mouse-gated `MODE: live \| turns` + heading steer (`roads=1171`, `dive=4`, `pulse=1.0`, `terraform=0.193`) | **`0.4775`** (14/14) | — |
+| `v48` | `2.4k` full-history image trim (`11k -> 3k` Coach tokens), fast `0.45s` `turns` settle, auto-exit `turns` on 3x live motion, pitch/rotation burst rule | In progress on Kaggle | — |
 
 ## Version History Note
 
-Git tags `v4` through `v19` and `v21` through `v47` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v47`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
+Git tags `v4` through `v19` and `v21` through `v48` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v48`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
 
 ## Setup & Local Usage
 
