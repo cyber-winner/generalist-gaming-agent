@@ -64,7 +64,7 @@ COACH_SYSTEM_PROMPT = (
 AUTOPILOT_COACH_EXT = (
     "\nFor fast reflex games (shooters, arcade dodgers, catchers, paddle/pong, line-followers) where VLM latency is too slow, "
     "append `CODE:` with a short Python `def control(s):` running every 0.2s from pixels, returning one full DSL line "
-    "(e.g. 'hold a+Mouse 600 300', 'hold ArrowLeft'), '' to keep current hold, 'release' to stop moving, or 'DONE' to exit. Pixel API (0-999 grid):\n"
+    "(e.g. 'hold a+Mouse 600 300', 'hold ArrowLeft', 'move 600 300'), '' to keep current hold, 'release' to stop moving, or 'DONE' to exit. Pixel API (0-999 grid):\n"
     "  s.me() -> player Blob once tracking locks (COLOURS says `= s.me()`), else None -> find player by RGB!\n"
     "  s.find((r,g,b), tol=30) -> Blobs largest-first (.x,.y,.w,.h,.n,.rgb,.static); skip `.static` for enemies/targets.\n"
     "  s.moving(tol=30) -> changed Blobs; s.nearest(blobs, x, y=None); s.lead(blob, sec=0.2) -> predicted (x,y); s.dist(a, b); s.pixel(x, y); s.mem (dict); math, random\n"
@@ -98,7 +98,7 @@ AUTOPILOT_COACH_PROMPT = (
     "- Sliding / merge / rotation puzzles (`2048`, `15-puzzle`, `sokoban`, element-drop): single `tap` steps (`tap ArrowUp 1`), track zero-effect moves; for 2048 lock one corner.\n"
     "- Platformer / runner / bridge-timing: move right/up, jump hazards; on hold-to-extend bridges estimate gap width vs screen (`400ms`~short, `700ms`~medium) and command `hold Mouse 500 500 MS`, adjusting MS from diff (`CODE: none`).\n"
     "- Racing / road-shaping: on `drag` road games draw gentle paths ahead of the vehicle (`CODE: none`); if Arrow keys rotate heading, steer along road angle.\n"
-    "- Shooter / arena / dodger / line-follower: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups.\n"
+    "- Shooter / arena / dodger / line-follower: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups; on flight games maintain airspeed and gentle nose-up pitch.\n"
     "- Tutorials / dialogs / menus / game-over: obey on-screen prompt or click Play/Start/Retry immediately.\n"
     "Keep internal thinking brief (<450 words) so replies finish cleanly without truncating.\n"
     "Verify coordinates and COLOURS carefully, then output concisely in this exact format:\n"
@@ -593,7 +593,7 @@ class VLMManager:
                 )
                 content: list[dict[str, Any]] = []
                 if prev_image_bytes is not None:
-                    prev_jpg = annotate_grid_999_jpeg(prev_image_bytes, max_side=384, quality=68, crop_box=crop_box)
+                    prev_jpg = annotate_grid_999_jpeg(prev_image_bytes, max_side=512, quality=72, crop_box=crop_box)
                     content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(prev_jpg)}})
                 content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(grid_jpg)}})
 

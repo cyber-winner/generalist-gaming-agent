@@ -46,12 +46,24 @@ def sanitize_keys(keys: list[str] | tuple[str, ...] | None) -> list[str]:
 
 
 def extract_candidate_keys(controls_text: str, description_text: str = "") -> list[str]:
-    """Extract likely gameplay keys from obs.info['controls'] and ['description']."""
+    """Extract likely gameplay keys from obs.info['controls'] (falling back to description if empty)."""
     if re.search(r"\bno keyboard\b", controls_text, re.I):
         return []
-    # Strip negated control clauses like "The arrow keys do nothing" before alias matching.
-    cleaned_ctrl = re.sub(r"[^.;\n]*\b(do nothing|not used|unused|no effect)\b[^.;\n]*", "", controls_text, flags=re.I)
-    text = f"{cleaned_ctrl}\n{description_text}"
+    raw_ctrl = controls_text.strip()
+    source = raw_ctrl if raw_ctrl else description_text
+    # Strip negated clauses and non-keyboard spatial/mouse idioms before alias matching.
+    cleaned_ctrl = re.sub(r"[^.;\n]*\b(do nothing|not used|unused|no effect)\b[^.;\n]*", " ", source, flags=re.I)
+    cleaned_ctrl = re.sub(
+        r"\b(?:left|right)[\s-]+click(?:ing|s)?\b"
+        r"|\b(?:left|right)\s+(?:mouse\s+)?(?:button|edge|corner|side)\b"
+        r"|\b(?:top|bottom)\s+(?:left|right)\b"
+        r"|\b(?:lay\s+it|upside)\s+down\b"
+        r"|\bpicks?\s+up\b"
+        r"|\b(?:move|steer)\s+(?:the\s+)?(?:mouse|pointer|cursor)\s+(?:left|right|up|down)(?:\s*(?:,|or|and)\s*(?:left|right|up|down))*\b",
+        " ",
+        cleaned_ctrl,
+        flags=re.I,
+    )
     found: list[str] = []
     seen: set[str] = set()
 
@@ -61,30 +73,51 @@ def extract_candidate_keys(controls_text: str, description_text: str = "") -> li
             seen.add(nk)
             found.append(nk)
 
+    # Handle explicit directional arrow pairs before generic 'arrow keys' expands all 4 directions.
+    lr_pat = re.compile(r"\bleft\s*(?:and|or|/)\s*right\s+arrow(?:\s*keys?)?\b", re.I)
+    ud_pat = re.compile(r"\bup\s*(?:and|or|/)\s*down\s+arrow(?:\s*keys?)?\b", re.I)
+    if lr_pat.search(cleaned_ctrl):
+        for k in ("ArrowLeft", "ArrowRight"):
+            _add(k)
+        cleaned_ctrl = lr_pat.sub(" ", cleaned_ctrl)
+    if ud_pat.search(cleaned_ctrl):
+        for k in ("ArrowUp", "ArrowDown"):
+            _add(k)
+        cleaned_ctrl = ud_pat.sub(" ", cleaned_ctrl)
+
     for pattern, mapped in _CONTROL_ALIASES:
-        if pattern.search(text):
+        if pattern.search(cleaned_ctrl):
             for k in mapped:
                 _add(k)
 
     # Catch explicit named keys (e.g. F5, KeyW, Backspace)
-    for token in re.findall(r"[A-Za-z0-9]+", controls_text):
+    for token in re.findall(r"[A-Za-z0-9]+", cleaned_ctrl):
         if token in NAMED_KEYS:
             _add(token)
 
-    # Catch single-letter/digit keys mentioned specifically in controls text (skip common words 'a'/'I' unless listed)
-    for m in _SINGLE_KEY_RE.finditer(controls_text):
+    # Catch single-letter/digit keys mentioned specifically in controls text (skip English articles & counts).
+    for m in _SINGLE_KEY_RE.finditer(cleaned_ctrl):
         ch = m.group(1)
-        if ch.lower() in {"i"}:
+        if ch.lower() == "i":
             continue
-        if ch.lower() == "a":
-            # Only include 'a' if near key-list delimiters or uppercase 'A'
-            span_start = max(0, m.start() - 6)
-            ctx = controls_text[span_start : m.end() + 6]
-            if ch != "A" and not re.search(r"[,/+\-]|\bkey\b", ctx, re.I):
+        before = cleaned_ctrl[max(0, m.start() - 12) : m.start()]
+        after = cleaned_ctrl[m.end() : m.end() + 14]
+        if ch.isdigit():
+            if re.match(r"^\s*(?:s|sec|second|seconds|ms|fps|px|lives|kinds|levels|buildings|tiles|enemy|enemies|points|to\s+\d)\b", after, re.I):
+                continue
+            if not re.search(r"(?:['\"`,/+\-]|\b(?:key|keys|press|hold|tap)\s*)$", before, re.I) and not re.match(r"^\s*[,/+\-'\"]", after):
+                continue
+        elif ch.lower() == "a":
+            if not (
+                re.search(r"(?:[,/+\-'\"]|\b(?:key|keys|press|hold|tap)\s*)$", before, re.I)
+                or re.match(r"^(?:\s*(?:,|/|\bor\b|\band\b)|['\"])", after, re.I)
+            ):
                 continue
         _add(ch)
 
     if not found:
+        if controls_mention_mouse(controls_text):
+            return []
         for fallback in ("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space", "w", "a", "s", "d"):
             _add(fallback)
     return found

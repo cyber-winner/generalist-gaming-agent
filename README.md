@@ -59,7 +59,8 @@ Measured on the 14-game offline holdout suite (unless noted) and official Kaggle
 | `v34` | AutoPILOT + `s.lead()` trajectory tuning | `0.3831` (14/14) | — |
 | `v36` | Menu hints + `CODE: none` flying/rotation guard + `800px` test | `0.3847` (14/14) | — |
 | `v38` | `MenuMemory` instant click replay + `1024px` + rich Actor prompt | `0.3363` (14/14) | — |
-| `v39` | `v29` prompt/cadence/think core + `MenuMemory` + negation/opener guards | In progress on Kaggle | Pending |
+| `v39` | `v29` prompt/cadence/think core + `MenuMemory` + negation/opener guards | `0.2418` (14/14) | — |
+| `v40` | `0.40s` static wait, `confirmed_menu` gate, clean key extraction, `move` steering | In progress on Kaggle | Pending |
 
 ## Version History Note
 

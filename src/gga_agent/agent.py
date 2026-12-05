@@ -610,7 +610,7 @@ class Agent:
             return None
 
         ctl.same_n = ctl.same_n + 1 if line == ctl.last else 1
-        repeat_cap = 14 if "Mouse" in line else 8
+        repeat_cap = 14 if ("Mouse" in line or line.startswith("move ")) else 8
         if ctl.still == 0 and ctl.same_n >= repeat_cap:
             self._ctl_quick_deaths += 1
             ctl.on = False
@@ -672,11 +672,11 @@ class Agent:
             last_err = str(obs.last_action.get("error", "refused"))
         rep_count, last_dsl = self._vlm_repeat_streak(state)
         next_launch = self._actor_launches + 1
-        # Attach previous frame when starting gameplay, after no-ops, on large diffs, or every 3rd launch (v29 motion sense).
+        # Attach previous frame only during initial orientation, after no-ops, or on large scene jumps.
         send_prev = (
             self._prev_raw_jpeg is not None
             and step_diff >= 1.2
-            and (state.turn <= 6 or state.noop_streak >= 1 or step_diff >= 6.0 or (next_launch % 3 == 0))
+            and (state.turn <= 4 or state.noop_streak >= 1 or step_diff >= 8.0)
         )
         cursor_xy_999 = (
             px_to_grid_999(

@@ -463,7 +463,7 @@ class MenuMemory:
         if sig is None:
             return None
         buckets, ink_idx = sig
-        if not self.opening_captured and elapsed_s <= 3.0 and len(ink_idx) >= self.MIN_INK * len(buckets):
+        if not self.opening_captured and confirmed_menu and elapsed_s <= 3.0 and len(ink_idx) >= self.MIN_INK * len(buckets):
             self.opening_captured = True
             self.menus.append(
                 MenuSignature(buckets=buckets, ink_idx=ink_idx, is_opening=True, first_seen_s=elapsed_s)

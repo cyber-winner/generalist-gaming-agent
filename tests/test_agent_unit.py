@@ -1181,3 +1181,70 @@ def test_v38_menu_memory_ink_match_instant_replay_and_puzzle_safety() -> None:
     mm_puzzle.observe(menu_img, 0.2, None, "", is_static=True, is_scene_change=False, confirmed_menu=False)
     mm_puzzle.observe(play_img, 0.6, act_start, "tap Right 1", is_static=False, is_scene_change=False, confirmed_menu=False)
     assert mm_puzzle.observe(menu_img, 1.0, None, "", is_static=False, is_scene_change=False, confirmed_menu=False) is None
+
+
+def test_v40_clean_key_extraction_confirmed_menu_gate_and_move_repeat_cap() -> None:
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    import numpy as np
+    from gga.protocol import Observation
+    from gga_agent.agent import Agent
+    from gga_agent.autopilot import Controller
+    from gga_agent.dsl import compile_dsl
+    from gga_agent.perception import MenuMemory
+    from gga_agent.protocol_utils import extract_candidate_keys
+
+    # 1. Mouse-only briefs and non-key prose numbers/articles must not inject bogus keys
+    assert extract_candidate_keys("Hold the mouse button (or touch) to grow a bridge and release to lay it down.") == []
+    assert extract_candidate_keys("Click or tap to dive.", "Dive under the sea and pick up green lives.") == []
+    assert extract_candidate_keys("Mouse: move, press to arm the pulse, release to explode.") == []
+    assert extract_candidate_keys(
+        "Click Easy to start (an 8 second intro follows). Press the Left and Right arrow keys to rotate."
+    ) == ["ArrowLeft", "ArrowRight"]
+    blarg = extract_candidate_keys(
+        "Use the arrow keys. Battery reaches 0 ends run: a small line 'Press R to restart'. A pointer rests."
+    )
+    assert blarg == ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "r"]
+
+    # 2. Unconfirmed live-gameplay opening must not be captured or replayed even after scene changes
+    def _jpg(bg: tuple[int, int, int], box: tuple[int, int, int, int, tuple[int, int, int]]) -> bytes:
+        im = Image.new("RGB", (320, 200), bg)
+        ImageDraw.Draw(im).rectangle(box[:4], fill=box[4])
+        b = BytesIO()
+        im.save(b, format="JPEG", quality=90)
+        return b.getvalue()
+
+    g1 = _jpg((12, 16, 24), (40, 60, 100, 120, (240, 200, 40)))
+    g2 = _jpg((20, 40, 60), (140, 80, 200, 130, (220, 80, 60)))
+    act = compile_dsl("hold Mouse 500 500 500", 320, 200)
+    assert act is not None
+    mm = MenuMemory()
+    assert mm.observe(g1, 0.2, None, "", is_static=True, is_scene_change=False, confirmed_menu=False) is None
+    assert mm.opening_captured is False
+    mm.observe(g2, 0.6, act, "hold Mouse 500 500 500", is_static=False, is_scene_change=True, confirmed_menu=False)
+    assert mm.observe(g1, 3.0, None, "", is_static=True, is_scene_change=True, confirmed_menu=False) is None
+
+    # 3. Steady `move` commands in AutoPILOT Controller get repeat_cap=14 rather than dying at 8
+    ag = Agent()
+    state, _, _ = ag.lifecycle.update(
+        Observation(image=g1, elapsed_s=0.2, info={"width": 320, "height": 200, "controls": "Move mouse"}, frames=[])
+    )
+    meta0: dict[str, object] = {"game": 1, "turn": 1}
+    ag._ctl_cur = np.zeros((100, 160, 3), dtype=np.uint8)
+    ag._ctl_prev = np.ones((100, 160, 3), dtype=np.uint8) * 20
+    ag._controller = Controller(fn=lambda s: "move 350 500 400", src="def control(s): return 'move 350 500 400'", t0=0.2)
+    for i in range(9):
+        obs = Observation(
+            image=g1 if i % 2 == 0 else g2,
+            elapsed_s=0.4 + 0.2 * i,
+            info={"width": 320, "height": 200, "controls": "Move mouse"},
+            frames=[],
+            program_left_s=0.0,
+        )
+        from gga_agent.perception import compute_visual_metrics
+
+        vis, _ = compute_visual_metrics(obs.image, obs.frames, prev_vec=None, opening_vec=None)
+        res = ag._step_controller(state, obs, vis, meta0)
+        assert res is not None and (res.meta or {}).get("mode") == "controller"
+    assert ag._controller.on is True and ag._controller.same_n == 9
+
