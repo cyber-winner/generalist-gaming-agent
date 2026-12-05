@@ -42,10 +42,10 @@ ACTOR_SYSTEM_PROMPT = (
     "You are a real-time browser game agent (20 FPS, 200ms ticks).\n"
     f"{_DSL_GRAMMAR}\n"
     "Rules:\n"
-    "- Escape menus/game-over screens immediately (click Play/Start/Retry/Next — prefer Easy/Cadet/Beginner if modes shown — or tap key shown like Space/Enter).\n"
+    "- Escape menus/game-over screens immediately (click Start/Play/Retry/Next — prefer Easy/Cadet if modes shown — or tap key shown like Space/Enter).\n"
     "- Never combine opposing directions (no w+s, a+d, ArrowUp+ArrowDown, ArrowLeft+ArrowRight, or Left;Right).\n"
-    "- Never idle with `wait` or append `; wait` to tap/click unless waiting out an active cutscene/cooldown; act decisively on targets, tiles, controls, or upgrades.\n"
-    "- Match controls: use `move X Y 500` WITHOUT clicking when steering/aiming pointer (never follow with `click` at the same spot); use `drag X1 Y1 X2 Y2` when pointer must stay held while moving; in grid/puzzle/turn-based games 1 bare `tap KEY 1` is one move (holding moves only once).\n"
+    "- Never idle with `wait` unless waiting out an active cutscene/cooldown; act decisively on targets, tiles, controls, or upgrades.\n"
+    "- Match controls: use `move X Y 500` WITHOUT clicking when steering/aiming pointer (never follow with `click` at the same spot); use `drag X1 Y1 X2 Y2` when pointer must stay held while moving; in grid/puzzle/turn-based games one `tap KEY 1` is one move (holding moves only once).\n"
     "- Use 500-900ms holds/drags (or an open-ended final hold) in fast action games, 200-400ms for tight steering, exact 350-750ms `hold Mouse X Y MS` for hold-and-release timing/charge gauges, or `tap`/`click` on grids. Reply ONE concise DSL command line (max 2 clauses, NO prose)."
 )
 
@@ -84,7 +84,7 @@ AUTOPILOT_COACH_EXT = (
     "    away = 'a' if f.x > p.x else 'd'\n"
     "    return f'hold {away}+Mouse {f.x} {f.y}'\n"
     "```\n"
-    "- CRITICAL: On menus, game-over, tutorials, strategy/artillery/network, wave/base-defense/multi-unit games, puzzle/tile-sliding/rotation, flying/pitch/heading-rotation games (Left/Right pitch/rotate rather than X-move), road/terrain `drag` games, timed hold-to-extend bridges, platformer jump-timing, clicker/upgrade-buyer, and tower defence, ALWAYS write `CODE: none`!\n"
+    "- CRITICAL: On menus, game-over, tutorials, strategy/artillery/network, puzzle/tile-sliding/rotation, flying/pitch/heading-rotation games, road/terrain `drag` games, timed hold-to-extend bridges, platformer jump-timing, clicker/upgrade-buyer, and tower defence, ALWAYS write `CODE: none`!\n"
     "- No imports/while loops/comments. To resume or preserve a working controller: `CODE: keep`."
 )
 
@@ -427,11 +427,11 @@ class VLMManager:
             "model": self.coach_model,
             "messages": messages,
             "max_tokens": (self.coach_think_tokens if use_think else 0) + self.coach_max_tokens,
-            "temperature": 0.6 if use_think else 0.0,
+            "temperature": 0.25 if use_think else 0.0,
             "chat_template_kwargs": {"enable_thinking": use_think, "preserve_thinking": True},
         }
         if use_think:
-            payload["top_p"] = 0.95
+            payload["top_p"] = 0.90
             payload["top_k"] = 20
 
         timeout_s = max(self.coach_timeout_s, 90.0 if use_think else self.coach_timeout_s)
@@ -586,8 +586,8 @@ class VLMManager:
             try:
                 grid_jpg = annotate_grid_999_jpeg(
                     image_bytes,
-                    max_side=1024,
-                    quality=88,
+                    max_side=896,
+                    quality=86,
                     cursor_xy_999=cursor_xy_999,
                     crop_box=crop_box,
                 )
@@ -629,11 +629,6 @@ class VLMManager:
                     else ""
                 )
                 menu_line = f"{menu_hint}\n" if menu_hint else ""
-                frames_hint = (
-                    f"images=prev({prev_age_s:.1f}s ago) then NOW — compare what your last input changed.\n"
-                    if (prev_image_bytes is not None and prev_age_s is not None)
-                    else ""
-                )
                 state_txt = (
                     f"t={elapsed_s:.1f}s left={remaining_s:.1f}s viewport={width}x{height} {ptr_str}\n"
                     f"effective_keys={responsive_keys[:6]}\n"
@@ -643,7 +638,6 @@ class VLMManager:
                     f"diff_log={clean_diffs}\n"
                     f"{warn}"
                     f"last_err={last_action_err or 'none'}\n"
-                    f"{frames_hint}"
                     "Next DSL command:"
                 )
                 content.append({"type": "text", "text": state_txt})

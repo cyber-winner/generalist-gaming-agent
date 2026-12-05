@@ -74,8 +74,8 @@ def extract_candidate_keys(controls_text: str, description_text: str = "") -> li
             found.append(nk)
 
     # Handle explicit directional arrow pairs before generic 'arrow keys' expands all 4 directions.
-    lr_pat = re.compile(r"\bleft\s*(?:and|or|/)\s*right\s+arrow(?:\s*keys?)?\b", re.I)
-    ud_pat = re.compile(r"\bup\s*(?:and|or|/)\s*down\s+arrow(?:\s*keys?)?\b", re.I)
+    lr_pat = re.compile(r"\bleft\s*(?:and|or|/)\s*right\s+arrows?(?:\s*keys?)?\b", re.I)
+    ud_pat = re.compile(r"\bup\s*(?:and|or|/)\s*down\s+arrows?(?:\s*keys?)?\b", re.I)
     if lr_pat.search(cleaned_ctrl):
         for k in ("ArrowLeft", "ArrowRight"):
             _add(k)

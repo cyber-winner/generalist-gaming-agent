@@ -672,11 +672,11 @@ class Agent:
             last_err = str(obs.last_action.get("error", "refused"))
         rep_count, last_dsl = self._vlm_repeat_streak(state)
         next_launch = self._actor_launches + 1
-        # Attach previous frame only during initial orientation, after no-ops, or on large scene jumps.
+        # Attach previous frame when starting gameplay, after no-ops, on large diffs, or every 3rd launch (v29 motion sense).
         send_prev = (
             self._prev_raw_jpeg is not None
             and step_diff >= 1.2
-            and (state.turn <= 4 or state.noop_streak >= 1 or step_diff >= 8.0)
+            and (state.turn <= 6 or state.noop_streak >= 1 or step_diff >= 6.0 or (next_launch % 3 == 0))
         )
         cursor_xy_999 = (
             px_to_grid_999(
@@ -935,7 +935,7 @@ class Agent:
                     p_act, p_line, p_t, p_sc = self._pending_coach_act
                     self._pending_coach_act = None
                     dead_here = state.screen_noops.get(vis.screen_key, ())
-                    if (obs.elapsed_s - p_t) <= 10.0 and state.scene_changes == p_sc and p_line[:40] not in dead_here:
+                    if (obs.elapsed_s - p_t) <= 14.0 and state.scene_changes == p_sc and p_line[:40] not in dead_here:
                         self._bridge_count = 0
                         self._last_bridge_step = self._extract_bridge_step(p_act)
                         state.record_action("coach_act", vis.screen_key)

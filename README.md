@@ -60,7 +60,8 @@ Measured on the 14-game offline holdout suite (unless noted) and official Kaggle
 | `v36` | Menu hints + `CODE: none` flying/rotation guard + `800px` test | `0.3847` (14/14) | — |
 | `v38` | `MenuMemory` instant click replay + `1024px` + rich Actor prompt | `0.3363` (14/14) | — |
 | `v39` | `v29` prompt/cadence/think core + `MenuMemory` + negation/opener guards | `0.2418` (14/14) | — |
-| `v40` | `0.40s` static wait, `confirmed_menu` gate, clean key extraction, `move` steering | In progress on Kaggle | Pending |
+| `v40` | `0.40s` static wait, `confirmed_menu` gate, clean key extraction, `move` steering | `0.2421` (14/14) | — |
+| `v41` | `v29` Actor prompt/`send_prev` + `896px` + `0.28/0.10` wait + Coach `temp=0.25` + `v40` fixes | In progress on Kaggle | Pending |
 
 ## Version History Note
 
