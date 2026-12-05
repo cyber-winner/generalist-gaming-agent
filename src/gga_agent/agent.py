@@ -672,11 +672,11 @@ class Agent:
             last_err = str(obs.last_action.get("error", "refused"))
         rep_count, last_dsl = self._vlm_repeat_streak(state)
         next_launch = self._actor_launches + 1
-        # Attach previous frame only during initial opening (turns <= 3), after no-ops, or on major scene jumps so moving turns stay 1-img fast.
+        # Attach previous frame on opening, after no-ops, large jumps, or every 3rd launch so Actor perceives trajectories.
         send_prev = (
             self._prev_raw_jpeg is not None
             and step_diff >= 1.2
-            and (state.turn <= 3 or state.noop_streak >= 1 or step_diff >= 8.0)
+            and (state.turn <= 5 or state.noop_streak >= 1 or step_diff >= 5.0 or (next_launch % 3 == 0))
         )
         cursor_xy_999 = (
             px_to_grid_999(
@@ -834,7 +834,10 @@ class Agent:
 
             replay_src_act = self._last_non_skip_act[0] if self._last_non_skip_act else None
             replay_src_lbl = self._last_non_skip_act[1] if self._last_non_skip_act else ""
-            confirmed_menu = bool(state.require_click_start or _MENU_SCREEN_RE.search(state.coach_notes))
+            confirmed_menu = bool(
+                (state.require_click_start and not state.opening_escaped)
+                or _MENU_SCREEN_RE.search(state.coach_notes)
+            )
             is_static_screen = bool(vis.is_static or (len(obs.frames) >= 2 and vis.intra_diff < 0.8))
             matched_menu = self._menu_memory.observe(
                 obs.image,
@@ -904,7 +907,7 @@ class Agent:
                     return self._dispatch(state, obs, vis, probe, launch_coach=False)
 
             # 4. System 2 Actor decision (or Coach fallback / non-destructive VLM wait)
-            stagnant_repeat = rep_count >= 8 and state.noop_streak >= 4
+            stagnant_repeat = rep_count >= 8 and (state.noop_streak >= 6 or (vis.step_diff < 1.5 and state.noop_streak >= 3))
             truly_static = state.turn == 1 or not state.opening_escaped or (vis.is_static and state.static_steps >= 2)
             if vlm_ready and not stagnant_repeat:
                 dec = self.vlm.pop_actor_decision(state.game_index)

@@ -64,11 +64,12 @@ Measured on the 14-game offline holdout suite (unless noted) and official Kaggle
 | `v41` | `v29` Actor prompt/`send_prev` + `896px` + `0.28/0.10` wait + Coach `temp=0.25` + `v40` fixes | `0.3061` (14/14) | — |
 | `v42` | `800px` Actor + `0.32/0.08` wait + 1-img fast moving turns + full brief/diffs + Coach `temp=0.25` | `0.4270` (14/14) | Pending (`#59377361`) |
 | `v43` | Fix Actor deadline race + `noop_streak` unstuck dead-code + `0.36s` `800px` wait | `0.4042` (14/14) | — |
-| `v44` | Optimize `ctl_view`/`ctl_blobs` (`~12-16ms` CPU/step) + skip tracker after 2x quick death + `0.28/0.08` `800px` wait | In progress on Kaggle | — |
+| `v44` | Sparse cell-DFS + JPEG `draft` (`p50ms` down to `18–81ms`, `roads=1.000`, `blarglike=105st`) + `0.28/0.08` `800px` wait | `0.3706` (14/14) | — |
+| `v45` | `0.33/0.10` `800px` wait + restore `% 3`/`step>=5` `send_prev` + `MenuMemory`/`confirmed_menu`/DSL recovery fixes | In progress on Kaggle | — |
 
 ## Version History Note
 
-Git tags `v4` through `v19` and `v21` through `v44` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v44`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
+Git tags `v4` through `v19` and `v21` through `v45` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v45`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
 
 ## Setup & Local Usage
 

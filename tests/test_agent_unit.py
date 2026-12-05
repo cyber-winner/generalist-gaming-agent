@@ -1338,3 +1338,54 @@ def test_v43_actor_race_repoll_and_post15s_stagnant_unstuck() -> None:
     assert str((res2.meta or {}).get("mode", "")).startswith(("opener", "unstuck"))
     assert st.noop_streak == 0
 
+def test_v45_menu_reset_confirmed_gate_and_dsl_recovery() -> None:
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from gga.protocol import Observation
+    from gga_agent.agent import Agent
+    from gga_agent.perception import MenuMemory
+    from gga_agent.vlm_client import parse_actor_reply
+
+    # 1. MenuMemory.reset() clears visit_confirmed cleanly
+    mm = MenuMemory()
+    mm.visit_confirmed = True
+    mm.reset()
+    assert mm.visit_confirmed is False
+
+    # 2. parse_actor_reply recovers valid DSL from prose-wrapped / prefixed / commented replies
+    act_p = parse_actor_reply("dig east and south\nDSL: `click 499 333` -- expand tunnel", 400, 300)
+    assert act_p is not None and act_p[0].tool == "sequence" and act_p[1] == "click 499 333"
+    assert parse_actor_reply("dig east and south without commands", 400, 300) is None
+
+    # 3. Once opening_escaped=True, static gameplay screen matching opening border ink with require_click_start
+    #    does NOT hijack with false menu_replay unless Coach/scene_change confirms menu.
+    im = Image.new("RGB", (320, 200), (20, 20, 30))
+    draw = ImageDraw.Draw(im)
+    for y in range(20, 180, 40):
+        draw.rectangle((40, y, 280, y + 20), fill=(210, 80, 40))
+    buf = BytesIO()
+    im.save(buf, format="JPEG", quality=90)
+    static_jpg = buf.getvalue()
+
+    ag = Agent()
+    ag.actor_wait_s = 0.0
+    ag.actor_moving_wait_s = 0.0
+    ag.coach_min_gap_s = 999.0
+    info = {"width": 320, "height": 200, "controls": "Click Start, Arrow keys", "description": "Strategy"}
+    ag.step(Observation(image=static_jpg, elapsed_s=0.2, info=info, frames=[]), [])
+    assert ag._menu_memory.opening_captured is True
+    assert ag._menu_memory.menus
+    ag._menu_memory.menus[0].was_left = True
+    ag._menu_memory.menus[0].worked = (act_p[0], "click 499 333")
+    ag.lifecycle.state.opening_escaped = True
+    res = ag.step(
+        Observation(
+            image=static_jpg,
+            elapsed_s=5.2,
+            info=info,
+            frames=[(5.0, static_jpg), (5.2, static_jpg)],
+            last_action={"ok": True},
+        ),
+        [],
+    )
+    assert (res.meta or {}).get("mode") != "menu_replay"

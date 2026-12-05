@@ -167,16 +167,17 @@ def parse_actor_reply(
     if not cleaned:
         return None
 
-    # First try compact DSL (first non-empty, non-fence line)
-    first_line = next(
-        (ln.strip() for ln in cleaned.splitlines() if ln.strip() and not ln.strip().startswith("```")),
-        "",
-    )
-    if first_line and not first_line.startswith("{"):
-        default_hold_ms = int(os.environ.get("GGA_ACTOR_DEFAULT_HOLD_MS", os.environ.get("GGA_DEFAULT_HOLD_MS", "900")))
-        act = compile_dsl(first_line, width, height, default_hold_ms=default_hold_ms, meta=meta, crop_box=crop_box)
+    # First try compact DSL across up to 4 non-empty lines (stripping prose wrappers/comments)
+    default_hold_ms = int(os.environ.get("GGA_ACTOR_DEFAULT_HOLD_MS", os.environ.get("GGA_DEFAULT_HOLD_MS", "900")))
+    for ln in cleaned.splitlines()[:4]:
+        cand = ln.strip()
+        cand = re.sub(r"^(?:next|cmd|command|dsl|action)\s*:\s*", "", cand, flags=re.I)
+        cand = re.sub(r"\s+(?:--|//).*$", "", cand).strip().strip("`").strip()
+        if not cand or cand.startswith("{"):
+            continue
+        act = compile_dsl(cand, width, height, default_hold_ms=default_hold_ms, meta=meta, crop_box=crop_box)
         if act is not None:
-            return act, first_line[:100]
+            return act, cand[:100]
 
     # Fallback: JSON reply
     parsed = _extract_json(cleaned)

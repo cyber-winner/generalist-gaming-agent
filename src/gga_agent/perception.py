@@ -418,14 +418,6 @@ class MenuMemory:
         self.last_replay_turn = -99
         self.visit_confirmed = False
 
-    def reset(self) -> None:
-        self.menus.clear()
-        self.opening_captured = False
-        self.active_menu = None
-        self.menu_since = 0.0
-        self.replays_here = 0
-        self.last_replay_turn = -99
-
     @classmethod
     def _extract_sig(cls, image_bytes: bytes) -> tuple[np.ndarray, np.ndarray] | None:
         try:
