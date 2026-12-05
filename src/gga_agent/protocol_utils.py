@@ -20,6 +20,14 @@ _CONTROL_ALIASES = [
     (re.compile(r"\bright\b", re.I), ["ArrowRight"]),
 ]
 _SINGLE_KEY_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z0-9])(?![A-Za-z0-9])")
+_TRAP_CLAUSE_RE = re.compile(
+    r"\b(?:resets?|pauses?|mutes?|toggles?\s+(?:help|pause|audio|sound|music|controls?)|surrenders?)\b",
+    re.I,
+)
+_ACTIVE_PLAY_CLAUSE_RE = re.compile(
+    r"\b(?:to\s+start|to\s+begin|continue|after\s+(?:a\s+)?game\s*over|game\s*over|jump|fire|shoot|bomb|reverse|swap|toggle\s+(?:gravity|colou?r))\b",
+    re.I,
+)
 
 
 def clamp_xy(x: float | int, y: float | int, width: int, height: int) -> tuple[int, int]:
@@ -45,15 +53,9 @@ def sanitize_keys(keys: list[str] | tuple[str, ...] | None) -> list[str]:
     return out
 
 
-def extract_candidate_keys(controls_text: str, description_text: str = "") -> list[str]:
-    """Extract likely gameplay keys from obs.info['controls'] (falling back to description if empty)."""
-    if re.search(r"\bno keyboard\b", controls_text, re.I):
-        return []
-    raw_ctrl = controls_text.strip()
-    source = raw_ctrl if raw_ctrl else description_text
-    # Strip negated clauses and non-keyboard spatial/mouse idioms before alias matching.
-    cleaned_ctrl = re.sub(r"[^.;\n]*\b(do nothing|not used|unused|no effect)\b[^.;\n]*", " ", source, flags=re.I)
-    cleaned_ctrl = re.sub(
+def _strip_spatial_and_negated(text: str) -> str:
+    cleaned = re.sub(r"[^.;\n]*\b(do nothing|not used|unused|no effect)\b[^.;\n]*", " ", text, flags=re.I)
+    return re.sub(
         r"\b(?:left|right)[\s-]+click(?:ing|s)?\b"
         r"|\b(?:left|right)\s+(?:mouse\s+)?(?:button|edge|corner|side)\b"
         r"|\b(?:top|bottom)\s+(?:left|right)\b"
@@ -61,9 +63,13 @@ def extract_candidate_keys(controls_text: str, description_text: str = "") -> li
         r"|\bpicks?\s+up\b"
         r"|\b(?:move|steer)\s+(?:the\s+)?(?:mouse|pointer|cursor)\s+(?:left|right|up|down)(?:\s*(?:,|or|and)\s*(?:left|right|up|down))*\b",
         " ",
-        cleaned_ctrl,
+        cleaned,
         flags=re.I,
     )
+
+
+def _scan_keys_in_text(cleaned_ctrl: str) -> list[str]:
+    """Scan sanitized control text for canonical key tokens without adding fallback keys."""
     found: list[str] = []
     seen: set[str] = set()
 
@@ -115,12 +121,82 @@ def extract_candidate_keys(controls_text: str, description_text: str = "") -> li
                 continue
         _add(ch)
 
+    return found
+
+
+def _split_trap_clauses(text: str) -> tuple[list[str], list[str]]:
+    trap_clauses: list[str] = []
+    play_clauses: list[str] = []
+    for sentence in re.split(r"[.;,\n]+", text):
+        if not sentence.strip():
+            continue
+        sub = re.split(r"\s+\band\b\s+", sentence, flags=re.I) if _TRAP_CLAUSE_RE.search(sentence) else [sentence]
+        for raw_clause in sub:
+            clause = raw_clause.strip()
+            if not clause:
+                continue
+            if _TRAP_CLAUSE_RE.search(clause) and not _ACTIVE_PLAY_CLAUSE_RE.search(clause):
+                trap_clauses.append(clause)
+            else:
+                play_clauses.append(clause)
+    return trap_clauses, play_clauses
+
+
+def extract_trap_keys(controls_text: str, description_text: str = "") -> list[str]:
+    """Extract mid-game trap keys (reset/pause/mute/help/surrender) that are not start/play controls."""
+    if re.search(r"\bno keyboard\b", controls_text, re.I):
+        return []
+    source = controls_text.strip() or description_text
+    if not source:
+        return []
+    trap_clauses, play_clauses = _split_trap_clauses(source)
+    if not trap_clauses:
+        return []
+    play_keys = set(_scan_keys_in_text(_strip_spatial_and_negated(" ; ".join(play_clauses))))
+    trap_keys = _scan_keys_in_text(_strip_spatial_and_negated(" ; ".join(trap_clauses)))
+    return [k for k in trap_keys if k not in play_keys]
+
+
+def extract_candidate_keys(controls_text: str, description_text: str = "") -> list[str]:
+    """Extract likely gameplay keys from obs.info['controls'] (falling back to description if empty)."""
+    if re.search(r"\bno keyboard\b", controls_text, re.I):
+        return []
+    raw_ctrl = controls_text.strip()
+    source = raw_ctrl if raw_ctrl else description_text
+    trap_keys = set(extract_trap_keys(controls_text, description_text))
+    _, play_clauses = _split_trap_clauses(source)
+    cleaned_ctrl = _strip_spatial_and_negated(" ; ".join(play_clauses)) if play_clauses else _strip_spatial_and_negated(source)
+    found = [k for k in _scan_keys_in_text(cleaned_ctrl) if k not in trap_keys]
+
     if not found:
         if controls_mention_mouse(controls_text):
             return []
         for fallback in ("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space", "w", "a", "s", "d"):
-            _add(fallback)
+            nk = normalize_key(fallback)
+            if nk not in trap_keys and nk not in found:
+                found.append(nk)
     return found
+
+
+def controls_require_keyup(controls_text: str, description_text: str = "") -> bool:
+    """Return True if controls specify reacting when a key is released (keyup)."""
+    combined = f"{controls_text} {description_text}"
+    return bool(
+        re.search(
+            r"\b(?:on\s+key\s*release|keyup|key[\s-]+release|when\s+(?:the\s+)?key\s+(?:is\s+)?released)\b",
+            combined,
+            re.I,
+        )
+    )
+
+
+def controls_intro_wait_s(controls_text: str, description_text: str = "") -> float:
+    """Return declared pre-play intro/countdown duration in seconds (0.0 if none)."""
+    combined = f"{controls_text} {description_text}"
+    m = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)\s+(?:intro|countdown)\b", combined, re.I)
+    if not m:
+        return 0.0
+    return min(12.0, max(0.0, float(m.group(1))))
 
 
 def controls_mention_mouse(controls_text: str, description_text: str = "") -> bool:

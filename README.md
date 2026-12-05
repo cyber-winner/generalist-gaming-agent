@@ -68,11 +68,12 @@ Measured on the 14-game offline holdout suite (unless noted) and official Kaggle
 | `v45` | `0.33/0.10` `800px` wait + restore `% 3`/`step>=5` `send_prev` + `MenuMemory`/`confirmed_menu`/DSL recovery | **`0.4689`** (14/14) | Pending (`#59381676`) |
 | `v46` | Experiment: `700` think cap + non-thinking post-`CODE: none` + `0.31/0.08` wait (9 truncations & lost deep Strategy/Platformer thinking; reverted) | `0.3418` (14/14) | — |
 | `v47` | Restore `v45` core + `8k` trim + mouse-gated `MODE: live \| turns` + heading steer (`roads=1171`, `dive=4`, `pulse=1.0`, `terraform=0.193`) | **`0.4775`** (14/14) | — |
-| `v48` | `2.4k` full-history image trim (`11k -> 3k` Coach tokens), fast `0.45s` `turns` settle, auto-exit `turns` on 3x live motion, pitch/rotation burst rule | In progress on Kaggle | — |
+| `v48` | Experiment: `2.4k` full-history image trim (broke KV reuse & Strategy `captain=0.031`), `0.45s` `turns` settle, 3-tick auto-exit, pitch/rotation burst rule | `0.3850` (14/14) | — |
+| `v49` | Restore `v47` `8k` KV-safe trim + `turns` + `v48` pitch burst rule, add trap-key exclusion (`extract_trap_keys`), `keyup` (`uses_keyup`) Coach/bridge gate, `intro_wait_s` maturity delay, 2D predictive shooter `CODE:` example & flight guidance | In progress on Kaggle | — |
 
 ## Version History Note
 
-Git tags `v4` through `v19` and `v21` through `v48` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v48`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
+Git tags `v4` through `v19` and `v21` through `v49` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v49`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
 
 ## Setup & Local Usage
 

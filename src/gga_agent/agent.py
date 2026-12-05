@@ -118,7 +118,7 @@ class Agent:
         self._turn_moves: int = 0
         self._turn_live: float = 0.0
         self._turn_live_prev: float = 0.0
-        self._turn_live_ticks: int = 0
+        self._post_intro_coached: bool = False
 
     def _update_feedback(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
         last_action = obs.last_action or {}
@@ -182,6 +182,7 @@ class Agent:
             state.record_action(f"open:salient_req({tx},{ty})")
             return make_click_sequence(tx, ty, state.width, state.height, meta={**meta, "mode": "opener_req_salient"})
 
+        avoid = set(state.avoid_keys)
         safe_unstuck = [
             ("key", "Space"),
             ("click", 0.62),
@@ -190,14 +191,21 @@ class Agent:
             ("key", "ArrowRight"),
             ("click", 0.76),
         ]
-        order = list(self.lifecycle.meta.preferred_opener_order())
+        safe_unstuck = [x for x in safe_unstuck if x[0] != "key" or str(x[1]) not in avoid] or safe_unstuck
+        order = [c for c in self.lifecycle.meta.preferred_opener_order() if c not in avoid] or list(
+            self.lifecycle.meta.preferred_opener_order()
+        )
         if state.candidate_keys == [] and state.uses_mouse:
             order = [c for c in order if c.startswith("click")] or ["click_center", "click_salient"]
             safe_unstuck = [x for x in safe_unstuck if x[0] == "click"]
         elif not state.uses_mouse and not state.require_click_start and self._opener_idx < 8:
-            order = [c for c in order if not c.startswith("click")] or ["Space", "Enter"]
-            extra_keys = [("key", k) for k in state.candidate_keys[:2] if k not in ("Space", "Enter", "ArrowRight")]
-            safe_unstuck = [x for x in safe_unstuck if x[0] == "key"] + extra_keys
+            non_click = [c for c in order if not c.startswith("click") and c not in avoid]
+            fallback_keys = [k for k in ("Space", "Enter") if k not in avoid]
+            order = non_click or fallback_keys or ["click_center", "click_salient"]
+            extra_keys = [("key", k) for k in state.candidate_keys[:2] if k not in ("Space", "Enter", "ArrowRight") and k not in avoid]
+            key_unstuck = [x for x in safe_unstuck if x[0] == "key"] + extra_keys
+            if key_unstuck:
+                safe_unstuck = key_unstuck
         step_mod = self._opener_idx % (len(order) + len(safe_unstuck))
         self._opener_idx += 1
 
@@ -365,7 +373,6 @@ class Agent:
         ctl_active = self._controller is not None and self._controller.on
         menu_screen = bool(_MENU_SCREEN_RE.search(adv.screen_state or ""))
         self._turn_live_prev, self._turn_live = self._turn_live, 0.0
-        self._turn_live_ticks = 0
         # Turn mode: pause fast Actor only for mouse-driven non-menu turns so keyboard-only 2048 stays live.
         if mode_tok and mode_tok[0].startswith("turn") and compiled_act is not None and _has_mouse_command(act_clean) and not ctl_active and not menu_screen:
             self._turn_hold = True
@@ -422,17 +429,27 @@ class Agent:
             and self._turn_act is None
             and self._turn_until is not None
             and obs.elapsed_s >= self._turn_until
-            and (self._turn_still >= 1 or obs.elapsed_s >= self._turn_until + 1.5)
+            and (self._turn_still >= 1 or obs.elapsed_s >= self._turn_until + 2.0)
         )
-        if since_last < self.coach_min_gap_s and not turn_due:
+        eff_ctl_min_s = max(self.ctl_min_elapsed_s, state.intro_wait_s + 1.5 if state.intro_wait_s > 0 else 0.0)
+        post_intro_due = (
+            state.intro_wait_s > 0
+            and not self._post_intro_coached
+            and obs.elapsed_s >= state.intro_wait_s + 1.0
+        )
+        if since_last < self.coach_min_gap_s and not turn_due and not post_intro_due:
             return
         # Fire Coach every ~6s while controller runs or until post-maturity CODE decision, else coach_interval_s.
         post_maturity_ctl_due = (
             enable_ap
+            and not state.uses_keyup
             and self._ctl_quick_deaths < 2
             and not self._ctl_offered
             and self._controller is None
-            and (obs.elapsed_s >= self.ctl_min_elapsed_s or self._ctl_tracker.me() is not None)
+            and (
+                obs.elapsed_s >= eff_ctl_min_s
+                or (state.intro_wait_s <= 0 and self._ctl_tracker.me() is not None)
+            )
         )
         interval = (
             min(self.coach_interval_s, self.coach_ctl_interval_s)
@@ -447,7 +464,16 @@ class Agent:
         )
         initial_orientation = (not state.coach_notes) and (self._last_coach_req_s < 0)
         stuck_event = state.noop_streak >= 8 and since_last >= 24.0
-        if not (periodic_due or fallback_due or initial_orientation or vis.is_scene_change or stuck_event or ctl_alert or turn_due):
+        if not (
+            periodic_due
+            or fallback_due
+            or initial_orientation
+            or vis.is_scene_change
+            or stuck_event
+            or ctl_alert
+            or turn_due
+            or post_intro_due
+        ):
             return
         need_hist = bool(obs.history) and (not state.coach_notes or vis.is_scene_change)
         if (enable_ap or stateful_coach) and (self._prev_raw_jpeg is not None or obs.history):
@@ -504,13 +530,21 @@ class Agent:
             allow_code=(
                 (not enable_ap)
                 or (
-                    self._ctl_quick_deaths < 2
-                    and (obs.elapsed_s >= self.ctl_min_elapsed_s or self._ctl_tracker.me() is not None)
+                    not state.uses_keyup
+                    and self._ctl_quick_deaths < 2
+                    and (
+                        obs.elapsed_s >= eff_ctl_min_s
+                        or (state.intro_wait_s <= 0 and self._ctl_tracker.me() is not None)
+                    )
                 )
             ),
+            avoid_keys=state.avoid_keys,
+            uses_keyup=state.uses_keyup,
         )
         if launched:
             self._last_coach_req_s = obs.elapsed_s
+            if post_intro_due:
+                self._post_intro_coached = True
             state.big_before = None
             state.ctl_note = ""
 
@@ -783,6 +817,8 @@ class Agent:
             dead_on_screen=list(state.screen_noops.get(screen_key, ())) if screen_key else None,
             crop_box=state.crop_box,
             menu_hint=menu_hint,
+            avoid_keys=state.avoid_keys,
+            uses_keyup=state.uses_keyup,
         )
         if launched:
             self._actor_launches = next_launch
@@ -828,7 +864,7 @@ class Agent:
                 self._turn_moves = 0
                 self._turn_live = 0.0
                 self._turn_live_prev = 0.0
-                self._turn_live_ticks = 0
+                self._post_intro_coached = False
                 self._ctl_offered = False
                 self._ctl_quick_deaths = 0
                 self._ctl_tracker.reset()
@@ -980,9 +1016,8 @@ class Agent:
                     self._turn_act = None
                     self._turn_moves += 1
                     prog_s = _action_program_s(t_act, float((obs.info or {}).get("fps") or 20.0))
-                    self._turn_until = obs.elapsed_s + max(0.25, prog_s) + 0.45
+                    self._turn_until = obs.elapsed_s + max(0.3, prog_s) + 0.65
                     self._turn_still = 0
-                    self._turn_live_ticks = 0
                     self._turn_t = obs.elapsed_s
                     t_act.meta = {**meta, "mode": "turn_coach", "dsl": t_lbl[:80]}
                     self._bridge_count = 0
@@ -990,23 +1025,17 @@ class Agent:
                     state.record_action("turn_coach", vis.screen_key)
                     return self._dispatch(state, obs, vis, t_act, launch_coach=False)
                 else:
-                    if self._turn_until is not None and obs.elapsed_s >= self._turn_until + 0.8:
+                    if self._turn_until is not None and obs.elapsed_s >= self._turn_until + 2.0:
                         self._turn_live = max(self._turn_live, vis.step_diff)
-                        self._turn_live_ticks = (self._turn_live_ticks + 1) if vis.step_diff >= 1.5 else 0
-                        if self._turn_live_ticks >= 3:
-                            self._turn_hold = False
-                            self._turn_until = None
-                            self._turn_live_ticks = 0
-                    if self._turn_hold:
-                        self._maybe_launch_coach(state, obs, vis, allow_periodic=True)
-                        state.record_skip()
-                        return self._dispatch(
-                            state,
-                            obs,
-                            vis,
-                            Action("skip", {}, {**meta, "mode": "turn_wait"}),
-                            launch_coach=False,
-                        )
+                    self._maybe_launch_coach(state, obs, vis, allow_periodic=True)
+                    state.record_skip()
+                    return self._dispatch(
+                        state,
+                        obs,
+                        vis,
+                        Action("skip", {}, {**meta, "mode": "turn_wait"}),
+                        launch_coach=False,
+                    )
 
             # 2. Active sequence running cleanly -> pre-fetch Actor and skip without interrupting
             prog_left = float(getattr(obs, "program_left_s", 0.0) or 0.0)
@@ -1081,6 +1110,7 @@ class Agent:
                         and prog_left <= 0.05
                         and vis.step_diff >= 1.2
                         and not vis.is_scene_change
+                        and not state.uses_keyup
                         and self._bridge_count < 1
                         and self._last_bridge_step is not None
                     ):

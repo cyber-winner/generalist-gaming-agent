@@ -79,10 +79,13 @@ AUTOPILOT_COACH_EXT = (
     "    p = s.me() or s.nearest(s.find((240, 240, 240)), 500, 500)\n"
     "    foes = [f for f in s.find((200, 40, 40), tol=50) if not f.static]\n"
     "    if not p or not foes:\n"
-    "        return 'hold Mouse 500 500'\n"
+    "        return f'hold Mouse {int(500 + 220 * math.cos(s.t * 3))} {int(500 + 220 * math.sin(s.t * 3))}'\n"
     "    f = s.nearest(foes, p.x, p.y)\n"
-    "    away = 'a' if f.x > p.x else 'd'\n"
-    "    return f'hold {away}+Mouse {f.x} {f.y}'\n"
+    "    tx, ty = s.lead(f, 0.2)\n"
+    "    kx = 'a' if (f.x > p.x and p.x > 110) else ('d' if p.x < 890 else '')\n"
+    "    ky = 'w' if (f.y > p.y and p.y > 110) else ('s' if p.y < 890 else '')\n"
+    "    mv = '+'.join(k for k in (kx, ky) if k)\n"
+    "    return f'hold {mv + \"+\" if mv else \"\"}Mouse {tx} {ty}'\n"
     "```\n"
     "- CRITICAL: On menus, game-over, tutorials, strategy/artillery/network, puzzle/tile-sliding/rotation, flying/pitch/heading-rotation games, road/terrain `drag` games, timed hold-to-extend bridges, platformer jump-timing, clicker/upgrade-buyer, and tower defence, ALWAYS write `CODE: none`!\n"
     "- No imports/while loops/comments. To resume or preserve a working controller: `CODE: keep`."
@@ -98,9 +101,9 @@ AUTOPILOT_COACH_PROMPT = (
     "- Sliding / merge / rotation puzzles (`2048`, `15-puzzle`, `sokoban`, element-drop): single `tap` steps (`tap ArrowUp 1`), track zero-effect moves; for 2048 lock one corner.\n"
     "- Platformer / runner / bridge-timing: move right/up, jump hazards; on hold-to-extend bridges estimate gap width vs screen (`400ms`~short, `700ms`~medium) and command `hold Mouse 500 500 MS`, adjusting MS from diff (`CODE: none`).\n"
     "- Racing / road-shaping: on `drag` road games draw gentle paths ahead of the vehicle (`CODE: none`); if Left/Right rotate car heading (rather than moving sideways), steer by heading-to-road angle and reverse briefly if stuck.\n"
-    "- Shooter / arena / dodger / line-follower: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups; on flight games maintain airspeed and gentle nose-up pitch.\n"
+    "- Shooter / arena / dodger / line-follower: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups; on flight/plane games select Cadet/Easy, throttle up before gentle 150-250ms rotation taps, never flip/nose-dive into ground, fire/bomb above ground targets.\n"
     "- Tutorials / dialogs / menus / game-over: obey on-screen prompt or click Play/Start/Retry immediately.\n"
-    "MODE: `live` (default for action/shooters/racers/platformers/clickers/diggers/tower-defence/2048-like games, or whenever anything moves on its own) OR `turns` (ONLY when NOTHING moves until you click/drag: turn-based puzzles, board/card games, strategy, or golf/aiming between shots — Actor pauses and ONLY your ACT plays once per reply; chain 2-3 confident moves with ';' when safe).\n"
+    "MODE: `live` (default for action/shooters/racers/platformers/clickers/2048-like rapid games) OR `turns` (ONLY when screen sits still waiting for deliberate mouse clicks/drags like turn-based puzzles, board/card games, strategy, or golf/aiming between shots: Actor pauses and ONLY your ACT plays once per reply).\n"
     "Keep internal thinking brief (<450 words) so replies finish cleanly without truncating.\n"
     "Verify coordinates and COLOURS carefully, then output concisely in this exact format:\n"
     "SCREEN: <menu|playing|game_over|paused + key object>\n"
@@ -253,7 +256,7 @@ class CoachAdvice:
 class CoachConvo:
     """Per-game stateful Coach conversation preserving reasoning prefix for KV reuse."""
 
-    def __init__(self, trim_tokens: int = 2400, keep_pairs: int = 2) -> None:
+    def __init__(self, trim_tokens: int = 8000, keep_pairs: int = 2) -> None:
         self.trim_tokens = trim_tokens
         self.keep_pairs = keep_pairs
         self.messages: list[dict[str, Any]] = []
@@ -277,7 +280,7 @@ class CoachConvo:
             return
         if len(self.messages) >= 2 * (self.keep_pairs + 1):
             kept = json.loads(json.dumps(self.messages[-2 * self.keep_pairs :]))
-            for m in kept:
+            for m in kept[:-2]:
                 if m.get("role") == "user" and isinstance(m.get("content"), list):
                     m["content"] = [p for p in m["content"] if p.get("type") == "text"]
             first = kept[0]
@@ -292,8 +295,8 @@ class CoachConvo:
             self.messages = kept
             self.tokens = 0
             return
-        # Below keep_pairs depth, strip all historical images so current turn re-attaches fresh prev/NOW/diff cheaply.
-        for m in self.messages:
+        # Below keep_pairs depth, strip stale image attachments when token budget is reached.
+        for m in self.messages[:-2]:
             if m.get("role") == "user" and isinstance(m.get("content"), list):
                 m["content"] = [p for p in m["content"] if p.get("type") == "text"]
         self.tokens = 0
@@ -583,6 +586,8 @@ class VLMManager:
         reflections: list[str] | None = None,
         cycle_warning: str = "",
         menu_hint: str = "",
+        avoid_keys: list[str] | None = None,
+        uses_keyup: bool = False,
     ) -> bool:
         if not self.check_ready():
             return False
@@ -627,6 +632,10 @@ class VLMManager:
                     warns.append(
                         f"LOOP WARNING: repeating `{cycle_warning}` returned to same view; break cycle with a different first move."
                     )
+                if avoid_keys:
+                    warns.append(f"AVOID TRAP KEYS (reset/pause/mute/help — NEVER press mid-game): {avoid_keys}")
+                if uses_keyup:
+                    warns.append("KEY-RELEASE GAME: moves fire on KEYUP — use crisp `tap KEY 1` / `tap KEY 2` or <=150ms holds, NEVER >250ms holds.")
                 warn = ("\n".join(warns) + "\n") if warns else ""
                 # Strip probe prefixes so Actor never echoes telemetry strings as DSL commands.
                 clean_diffs = [
@@ -716,6 +725,8 @@ class VLMManager:
         ask_reflect: bool = False,
         cycle_warning: str = "",
         turn_note: str = "",
+        avoid_keys: list[str] | None = None,
+        uses_keyup: bool = False,
     ) -> bool:
         if not self.check_ready():
             return False
@@ -751,6 +762,10 @@ class VLMManager:
                     extra_blocks.append(f"LOOP_WARNING: repeating route `{cycle_warning}` without progress; break loop.")
                 if turn_note:
                     extra_blocks.append(turn_note)
+                if avoid_keys:
+                    extra_blocks.append(f"AVOID_TRAP_KEYS (reset/pause/mute/help — never output): {avoid_keys}")
+                if uses_keyup:
+                    extra_blocks.append("KEY_RELEASE_GAME: inputs fire on KEYUP; instruct `tap KEY 1-2` and output `CODE: none`.")
                 if palette_report:
                     extra_blocks.append(f"COLOURS:\n{palette_report}")
                 if controller_status:
