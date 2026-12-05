@@ -65,18 +65,19 @@ Measured on the 14-game offline holdout suite (unless noted) and official Kaggle
 | `v42` | `800px` Actor + `0.32/0.08` wait + 1-img fast moving turns + full brief/diffs + Coach `temp=0.25` | `0.4270` (14/14) | `0.154` |
 | `v43` | Fix Actor deadline race + `noop_streak` unstuck dead-code + `0.36s` `800px` wait | `0.4042` (14/14) | — |
 | `v44` | Sparse cell-DFS + JPEG `draft` (`p50ms` down to `18–81ms`, `roads=1.000`, `blarglike=105st`) + `0.28/0.08` `800px` wait | `0.3706` (14/14) | — |
-| `v45` | `0.33/0.10` `800px` wait + restore `% 3`/`step>=5` `send_prev` + `MenuMemory`/`confirmed_menu`/DSL recovery | **`0.4689`** (14/14) | Pending (`#59381676`) |
+| `v45` | `0.33/0.10` `800px` wait + restore `% 3`/`step>=5` `send_prev` + `MenuMemory`/`confirmed_menu`/DSL recovery | **`0.4689`** (14/14) | `0.120` |
 | `v46` | Experiment: `700` think cap + non-thinking post-`CODE: none` + `0.31/0.08` wait (9 truncations & lost deep Strategy/Platformer thinking; reverted) | `0.3418` (14/14) | — |
 | `v47` | Restore `v45` core + `8k` trim + mouse-gated `MODE: live \| turns` + heading steer (`roads=1171`, `dive=4`, `pulse=1.0`, `terraform=0.193`) | **`0.4775`** (14/14) | Pending (`#59390989`) |
 | `v48` | Experiment: `2.4k` full-history image trim (broke KV reuse & Strategy `captain=0.031`), `0.45s` `turns` settle, 3-tick auto-exit, pitch/rotation burst rule | `0.3850` (14/14) | — |
 | `v49` | Experiment: `0.65s` `turns` settle + `uses_keyup` `CODE: none` + `v48` pitch burst + 2D shooter `CODE:` (`radius_raid=0.360`, `roads=1.0`, `falling=0.480`, `turns` & pitch burst still throttled `dive/bridge/captain/reverse`) | `0.3497` (14/14) | — |
 | `v50` | Experiment: `ask_reflect`/`reflections` + `cycle_warning` + prompt additions (`dive/falling/pulse` regressed vs `v47`; reverted) | `0.3206` (14/14) | — |
 | `v51` | Clean `v47` (`0.4775`) core + surgical `trap_keys` & `WASD 'a'`/`hero's` key parsing + mouse-only `turns` gate (`not candidate_keys`) + 2D `s.lead()` shooter `CODE:` + 15-tick idle controller exit | `0.4618` (14/14) | — |
-| `v52` | Clean `v51` + silent `intro_wait_s` AutoPILOT gate (`controls_intro_wait_s`), `s.moving()` shooter fallback, `<350 words` / `1300` think cap against Coach timeouts | In progress on Kaggle | — |
+| `v52` | Clean `v51` + silent `intro_wait_s` AutoPILOT gate (`controls_intro_wait_s`), `s.moving()` shooter fallback, `<350 words` / `1300` think cap (`Arcade=1.0`, `Shooter=0.269`, `reverse=0.526`) | `0.4233` (14/14) | — |
+| `v53` | Stale `scene_changes` / crashed-controller `CODE: keep` guards + `CTL_STILL=5`, directional-only `MODE: turns` gate, dead discrete click/tap loop break (`repeat>=2`), `CoachConvo(16k, 3)` KV retention | In progress on Kaggle | — |
 
 ## Version History Note
 
-Git tags `v4` through `v19` and `v21` through `v52` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v52`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
+Git tags `v4` through `v19` and `v21` through `v53` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v53`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
 
 ## Setup & Local Usage
 

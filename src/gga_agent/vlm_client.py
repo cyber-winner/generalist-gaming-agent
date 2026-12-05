@@ -251,12 +251,13 @@ class CoachAdvice:
     code_text: str = ""
     reflect_line: str = ""
     mode_line: str = ""
+    scene_changes: int | None = None
 
 
 class CoachConvo:
     """Per-game stateful Coach conversation preserving reasoning prefix for KV reuse."""
 
-    def __init__(self, trim_tokens: int = 8000, keep_pairs: int = 2) -> None:
+    def __init__(self, trim_tokens: int = 16000, keep_pairs: int = 3) -> None:
         self.trim_tokens = trim_tokens
         self.keep_pairs = keep_pairs
         self.messages: list[dict[str, Any]] = []
@@ -624,7 +625,13 @@ class VLMManager:
                     warns.append(f"NOTE: zero effect from {noops[-3:]}; prefer other targets/keys.")
                 if dead_here:
                     warns.append(f"AVOID dead inputs on this screen: {dead_here[-4:]}")
-                if repeat_count >= 3 and last_dsl:
+                discrete_rep = (
+                    repeat_count >= 2
+                    and last_dsl
+                    and not last_dsl.startswith(("hold ", "move ", "drag "))
+                    and (noop_streak >= 1 or last_dsl[:40] in dead_here)
+                )
+                if (repeat_count >= 3 or discrete_rep) and last_dsl:
                     warns.append(f"WARNING: repeated `{last_dsl}` {repeat_count}x; pick a DIFFERENT command/coords.")
                 if cycle_warning:
                     warns.append(
@@ -719,6 +726,7 @@ class VLMManager:
         ask_reflect: bool = False,
         cycle_warning: str = "",
         turn_note: str = "",
+        scene_changes: int = 0,
     ) -> bool:
         if not self.check_ready():
             return False
@@ -798,6 +806,7 @@ class VLMManager:
                         code_text=fields.get("CODE", ""),
                         reflect_line=fields.get("REFLECT", "")[:200],
                         mode_line=fields.get("MODE", "")[:32],
+                        scene_changes=scene_changes,
                     )
                     with self._lock:
                         if req_start_t >= self._min_valid_wall_t:

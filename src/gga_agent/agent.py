@@ -49,6 +49,8 @@ _MENU_SCREEN_RE = re.compile(
 
 
 _MOUSE_CMD_RE = re.compile(r"\b(?:click|clicks|rclick|drag)\b|Mouse\b", re.I)
+_DIRECTIONAL_KEYS = frozenset({"ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "w", "a", "s", "d"})
+_DISCRETE_CMD_PREFIXES = ("click", "clicks", "rclick", "tap ")
 
 
 def _has_mouse_command(cmd_line: str) -> bool:
@@ -309,6 +311,9 @@ class Agent:
         state.coach_updated_elapsed_s = obs.elapsed_s
         state.coach_scene_hash = adv.scene_hash
         code_raw = (getattr(adv, "code_text", "") or "").strip()
+        menu_screen = bool(_MENU_SCREEN_RE.search(adv.screen_state or ""))
+        adv_sc = getattr(adv, "scene_changes", None)
+        scene_shifted = adv_sc is not None and int(adv_sc) != state.scene_changes
         if code_raw:
             low = code_raw.strip("`., ").lower()
             if low in ("none", "off", "stop"):
@@ -318,20 +323,38 @@ class Agent:
                 state.ctl_note = ""
             elif low in ("keep", "resume", "continue"):
                 if self._controller is not None:
-                    self._controller.on = True
-                    self._controller.renewed = obs.elapsed_s
-                    self._controller.stopped = ""
-                    self._controller.err = ""
-                    self._controller.errors = 0
-                    self._controller.dsl_errors = 0
-                    self._controller.same_n = 0
-                    self._controller.idle_ticks = 0
-                    state.ctl_note = ""
+                    resumable = (
+                        not scene_shifted
+                        and not menu_screen
+                        and state.static_steps < 2
+                        and self._controller.stopped in ("", "DONE", "on_menu", "scene_change", f"timeout {CTL_MAX_S:.0f}s")
+                    )
+                    if resumable:
+                        self._controller.on = True
+                        self._controller.renewed = obs.elapsed_s
+                        self._controller.stopped = ""
+                        self._controller.err = ""
+                        self._controller.errors = 0
+                        self._controller.dsl_errors = 0
+                        self._controller.same_n = 0
+                        self._controller.idle_ticks = 0
+                        state.ctl_note = ""
+                    else:
+                        why_no = self._controller.stopped or ("scene_changed" if scene_shifted else "screen_static")
+                        state.ctl_note = (
+                            f"cannot resume previous controller ({why_no}); write fixed CODE or CODE: none"
+                        )
             else:
                 min_ctl_s = self._ctl_unlock_s(state)
                 if self._ctl_quick_deaths >= 2:
                     self._controller = None
                     state.ctl_note = "controller failed 2x in this game; disabled CODE in favor of Actor"
+                elif scene_shifted or menu_screen:
+                    state.ctl_note = (
+                        "on menu screen — handle menu first and write CODE: none"
+                        if menu_screen
+                        else "scene changed while writing CODE; inspect current frame or write CODE: none"
+                    )
                 elif obs.elapsed_s < min_ctl_s and (state.intro_wait_s > 0 or self._ctl_tracker.me() is None):
                     state.ctl_note = (
                         f"waiting for t>={min_ctl_s:g}s or s.me() lock before installing CODE"
@@ -358,7 +381,7 @@ class Agent:
                         state.ctl_note = f"previous CODE rejected: {err}"
         compiled_act: Action | None = None
         act_clean = ""
-        if adv.act_line and self._controller is None and (obs.elapsed_s - adv.elapsed_s) <= 14.0:
+        if adv.act_line and self._controller is None and not scene_shifted and (obs.elapsed_s - adv.elapsed_s) <= 14.0:
             act_clean = adv.act_line.strip()
             default_hold_ms = int(os.environ.get("GGA_DEFAULT_HOLD_MS", "1400"))
             compiled_act = compile_dsl(
@@ -372,17 +395,18 @@ class Agent:
 
         mode_tok = re.sub(r"[^a-z]", " ", (getattr(adv, "mode_line", "") or "").lower()).split()
         ctl_active = self._controller is not None and self._controller.on
-        menu_screen = bool(_MENU_SCREEN_RE.search(adv.screen_state or ""))
+        has_dir_keys = any(k in _DIRECTIONAL_KEYS for k in state.candidate_keys)
         self._turn_live_prev, self._turn_live = self._turn_live, 0.0
-        # Turn mode: pause fast Actor only for mouse-only non-menu turns so keyboard+mouse sliding puzzles stay live.
+        # Turn mode: pause fast Actor only for non-directional mouse turns so WASD/arrow sliding puzzles stay live.
         if (
             mode_tok
             and mode_tok[0].startswith("turn")
             and compiled_act is not None
             and _has_mouse_command(act_clean)
-            and not state.candidate_keys
+            and not has_dir_keys
             and not ctl_active
             and not menu_screen
+            and not scene_shifted
         ):
             self._turn_hold = True
             self._turn_act = (compiled_act, act_clean, state.game_index)
@@ -545,6 +569,7 @@ class Agent:
                     and ctl_matured
                 )
             ),
+            scene_changes=state.scene_changes,
         )
         if launched:
             self._last_coach_req_s = obs.elapsed_s
@@ -645,7 +670,10 @@ class Agent:
             if ctl.still >= CTL_STILL:
                 ctl.on = False
                 ctl.stopped = f"still {CTL_STILL}x"
-                state.ctl_note = ctl.stopped
+                life_s = obs.elapsed_s - ctl.t0
+                if life_s <= 6.0 and ctl.n >= 3:
+                    self._ctl_quick_deaths += 1
+                state.ctl_note = f"{ctl.stopped} after {life_s:.1f}s; inspect obstacle/game_over or write CODE: none"
                 return None
         if (obs.elapsed_s - ctl.renewed) > CTL_MAX_S:
             ctl.on = False
@@ -1091,13 +1119,24 @@ class Agent:
                             time.sleep(0.01)
                     if dec is None:
                         dec = self.vlm.pop_actor_decision(state.game_index)
+                blocked_dead_dec = False
                 if dec is not None:
-                    state.record_action(f"vlm:{dec.summary[:40]}", vis.screen_key)
-                    self._bridge_count = 0
-                    self._last_bridge_step = self._extract_bridge_step(dec.action)
-                    act = dec.action
-                    act.meta = {**meta, "mode": "vlm_actor", "vlm_lat": round(dec.latency_s, 3), "dsl": dec.summary[:80]}
-                    return self._dispatch(state, obs, vis, act)
+                    dead_here = state.screen_noops.get(vis.screen_key, ())
+                    if (
+                        dec.summary.startswith(_DISCRETE_CMD_PREFIXES)
+                        and dec.summary[:40] in dead_here
+                        and state.opening_escaped
+                        and (state.noop_streak >= 3 or rep_count >= 2)
+                    ):
+                        blocked_dead_dec = True
+                        dec = None
+                    else:
+                        state.record_action(f"vlm:{dec.summary[:40]}", vis.screen_key)
+                        self._bridge_count = 0
+                        self._last_bridge_step = self._extract_bridge_step(dec.action)
+                        act = dec.action
+                        act.meta = {**meta, "mode": "vlm_actor", "vlm_lat": round(dec.latency_s, 3), "dsl": dec.summary[:80]}
+                        return self._dispatch(state, obs, vis, act)
                 if self._pending_coach_act is not None:
                     p_act, p_line, p_t, p_sc = self._pending_coach_act
                     self._pending_coach_act = None
@@ -1107,6 +1146,13 @@ class Agent:
                         self._last_bridge_step = self._extract_bridge_step(p_act)
                         state.record_action("coach_act", vis.screen_key)
                         return self._dispatch(state, obs, vis, p_act)
+                if blocked_dead_dec:
+                    act = (
+                        self._opener_or_unstuck_action(state, obs, meta)
+                        if (not state.opening_escaped or bool(_MENU_SCREEN_RE.search(state.coach_notes)))
+                        else self._reflex_explore_action(state, obs, meta)
+                    )
+                    return self._dispatch(state, obs, vis, act)
                 if self.vlm.actor_busy:
                     state.record_skip()
                     if (
