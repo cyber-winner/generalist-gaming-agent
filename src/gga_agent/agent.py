@@ -904,7 +904,7 @@ class Agent:
                     return self._dispatch(state, obs, vis, probe, launch_coach=False)
 
             # 4. System 2 Actor decision (or Coach fallback / non-destructive VLM wait)
-            stagnant_repeat = rep_count >= 8 and (state.noop_streak >= 6 or vis.step_diff < 1.5)
+            stagnant_repeat = rep_count >= 8 and state.noop_streak >= 4
             truly_static = state.turn == 1 or not state.opening_escaped or (vis.is_static and state.static_steps >= 2)
             if vlm_ready and not stagnant_repeat:
                 dec = self.vlm.pop_actor_decision(state.game_index)
@@ -924,6 +924,8 @@ class Agent:
                             if dec is not None:
                                 break
                             time.sleep(0.01)
+                    if dec is None:
+                        dec = self.vlm.pop_actor_decision(state.game_index)
                 if dec is not None:
                     state.record_action(f"vlm:{dec.summary[:40]}", vis.screen_key)
                     self._bridge_count = 0
@@ -981,8 +983,9 @@ class Agent:
                 return self._dispatch(state, obs, vis, rep_act)
 
             if stagnant_repeat:
+                prev_noop = state.noop_streak
                 state.noop_streak = 0
-                use_unstuck = vis.step_diff < 1.5 and (in_menu_or_open or state.noop_streak >= 8)
+                use_unstuck = vis.step_diff < 1.5 and (in_menu_or_open or prev_noop >= 8)
                 act = (
                     self._opener_or_unstuck_action(state, obs, meta)
                     if use_unstuck

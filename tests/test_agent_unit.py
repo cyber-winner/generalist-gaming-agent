@@ -1254,3 +1254,87 @@ def test_v40_clean_key_extraction_confirmed_menu_gate_and_move_repeat_cap() -> N
         assert res is not None and (res.meta or {}).get("mode") == "controller"
     assert ag._controller.on is True and ag._controller.same_n == 9
 
+
+def test_v43_actor_race_repoll_and_post15s_stagnant_unstuck() -> None:
+    from gga.protocol import Observation
+    from gga_agent.agent import Agent
+    from gga_agent.dsl import compile_dsl
+    from gga_agent.vlm_client import ActorDecision
+
+    img = _make_solid_jpeg((30, 30, 45), (320, 200))
+
+    # 1. If VLM worker finishes right as deadline ends, agent repolls decision instead of falling into probe/reflex
+    ag = Agent()
+    ag.actor_wait_s = 0.0
+    ag.actor_moving_wait_s = 0.0
+    ag.coach_min_gap_s = 999.0
+    act_ok = compile_dsl("click 500 500", 320, 200)
+    assert act_ok is not None
+
+    class _RaceVLM:
+        configured = True
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+        actor_busy = False
+        coach_busy = False
+
+        def __init__(self) -> None:
+            self.pops = 0
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, cur_elapsed_s: float) -> None:
+            return None
+
+        def trigger_coach(self, **kwargs: object) -> bool:
+            return False
+
+        def trigger_actor(self, **kwargs: object) -> bool:
+            self.actor_busy = False  # finished before line 943 busy check
+            return True
+
+        def pop_actor_decision(self, game_index: int) -> ActorDecision | None:
+            self.pops += 1
+            if self.pops == 1:
+                return None  # initial pre-launch pop
+            return ActorDecision(
+                action=act_ok,
+                summary="click 500 500",
+                game_index=game_index,
+                elapsed_s=2.0,
+                created_wall_t=0.0,
+                latency_s=0.05,
+            )
+
+    ag.vlm = _RaceVLM()  # type: ignore[assignment]
+    res = ag.step(
+        Observation(image=img, elapsed_s=2.0, info={"width": 320, "height": 200, "controls": "Arrows"}, frames=[]),
+        [],
+    )
+    assert (res.meta or {}).get("mode") == "vlm_actor"
+
+    # 2. Stagnant repeat with noop_streak >= 8 after t=15s uses _opener_or_unstuck_action (not reflex_key)
+    ag2 = Agent()
+    ag2.actor_wait_s = 0.0
+    ag2.actor_moving_wait_s = 0.0
+    ag2.coach_min_gap_s = 999.0
+    ag2.vlm = _RaceVLM()  # type: ignore[assignment]
+    st, _, _ = ag2.lifecycle.update(
+        Observation(image=img, elapsed_s=1.0, info={"width": 320, "height": 200, "controls": "Click to play"}, frames=[])
+    )
+    st.opening_escaped = True
+    st.noop_streak = 8
+    st.action_history = ["vlm:tap Space 1"] * 8
+    ag2.lifecycle.last_elapsed = 18.0
+    res2 = ag2.step(
+        Observation(image=img, elapsed_s=18.2, info={"width": 320, "height": 200, "controls": "Click to play"}, frames=[(18.0, img), (18.2, img)], last_action={"ok": True}),
+        [],
+    )
+    assert str((res2.meta or {}).get("mode", "")).startswith(("opener", "unstuck"))
+    assert st.noop_streak == 0
+

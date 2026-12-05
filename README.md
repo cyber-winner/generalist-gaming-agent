@@ -62,7 +62,8 @@ Measured on the 14-game offline holdout suite (unless noted) and official Kaggle
 | `v39` | `v29` prompt/cadence/think core + `MenuMemory` + negation/opener guards | `0.2418` (14/14) | — |
 | `v40` | `0.40s` static wait, `confirmed_menu` gate, clean key extraction, `move` steering | `0.2421` (14/14) | — |
 | `v41` | `v29` Actor prompt/`send_prev` + `896px` + `0.28/0.10` wait + Coach `temp=0.25` + `v40` fixes | `0.3061` (14/14) | — |
-| `v42` | `800px` Actor + `0.32/0.08` wait + 1-img fast moving turns + full brief/diffs + Coach `temp=0.25` | In progress on Kaggle | Pending |
+| `v42` | `800px` Actor + `0.32/0.08` wait + 1-img fast moving turns + full brief/diffs + Coach `temp=0.25` | `0.4270` (14/14) | Pending (`#59377361`) |
+| `v43` | Fix Actor deadline race + `noop_streak` unstuck dead-code + `0.36s` `800px` wait | In progress on Kaggle | Pending |
 
 ## Version History Note
 
