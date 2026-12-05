@@ -1460,5 +1460,99 @@ def test_v51_trap_wasd_apostrophe_and_ctl_idle_exit() -> None:
     assert ag_ctl._controller.on is False and ag_ctl._controller.stopped == "idle"
 
 
+def test_v52_intro_wait_gates_tracker_and_triggers_post_intro_coach() -> None:
+    """Declared pre-play intro delays sprite tracking and CODE unlock until intro + 1.5s."""
+    coach_calls: list[dict[str, object]] = []
+    advice_queue: list[CoachAdvice] = []
+
+    class _VLM:
+        configured = True
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+        actor_busy = False
+        coach_busy = False
+        enable_autopilot = True
+        coach_stateful = True
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, cur_elapsed_s: float) -> CoachAdvice | None:
+            return advice_queue.pop(0) if advice_queue else None
+
+        def trigger_coach(self, **kwargs: object) -> bool:
+            coach_calls.append(dict(kwargs))
+            return True
+
+        def trigger_actor(self, **kwargs: object) -> bool:
+            return True
+
+        def pop_actor_decision(self, game_index: int) -> None:
+            return None
+
+    ag = Agent()
+    ag.vlm = _VLM()  # type: ignore[assignment]
+    ag.actor_wait_s = 0.0
+    ag.actor_moving_wait_s = 0.0
+    ag.ctl_min_elapsed_s = 7.0
+    ag.coach_min_gap_s = 6.0
+    ag.coach_interval_s = 15.0
+    img = _scene_jpeg()
+    intro_info = {
+        "width": 256,
+        "height": 256,
+        "description": "8s intro cinematic then explore planet.",
+        "controls": "Use arrows",
+    }
+
+    # During intro (t=4.0 and t=7.2 < 8.0), sprite tracker & CODE unlock stay gated
+    ag.step(Observation(image=img, elapsed_s=4.0, info=intro_info, frames=[]), [])
+    assert ag.lifecycle.state is not None and ag.lifecycle.state.intro_wait_s == 8.0
+    assert ag._ctl_unlock_s(ag.lifecycle.state) == 9.5
+    assert ag._ctl_cur is None
+    assert len(coach_calls) == 1
+    assert coach_calls[-1]["allow_code"] is False
+    assert coach_calls[-1]["allow_think"] is False
+
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="intro",
+            score_text="0",
+            learned="intro playing",
+            plan="wait",
+            act_line="tap ArrowRight 1",
+            code_text="def control(s):\n    return 'tap ArrowRight 1'",
+            game_index=1,
+            elapsed_s=7.2,
+            scene_hash="h",
+        )
+    )
+    ag.step(Observation(image=img, elapsed_s=7.2, info=intro_info, frames=[]), [])
+    assert ag._controller is None
+    assert ag._ctl_cur is None
+    # Note: ctl_alert launched Coach at 7.2, still with allow_code=False because 7.2 < 9.5
+    assert coach_calls[-1]["allow_code"] is False
+
+    # After intro ends (t=8.5 >= 8.0), sprite tracker begins sampling, still waiting for 9.5s unlock
+    ag.step(Observation(image=img, elapsed_s=8.5, info=intro_info, frames=[]), [])
+    assert ag._ctl_cur is not None
+
+    # Once t >= intro_wait_s + 1.5 (= 9.5) and since_last >= 2.5 (10.0 - 7.2 = 2.8), post-intro Coach triggers
+    ag.step(Observation(image=img, elapsed_s=10.0, info=intro_info, frames=[]), [])
+    assert ag._post_intro_coached is True
+    assert coach_calls[-1]["allow_code"] is True
+    assert coach_calls[-1]["allow_think"] is True
+
+    # Games with no declared intro retain default 7.0s ctl_min_elapsed_s
+    ag.step(Observation(image=img, elapsed_s=0.5, info={"width": 256, "height": 256, "controls": "Arrows"}, frames=[]), [])
+    assert ag.lifecycle.state.intro_wait_s == 0.0
+    assert ag._ctl_unlock_s(ag.lifecycle.state) == 7.0
+
+
+
 
 

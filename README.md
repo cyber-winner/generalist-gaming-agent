@@ -71,11 +71,12 @@ Measured on the 14-game offline holdout suite (unless noted) and official Kaggle
 | `v48` | Experiment: `2.4k` full-history image trim (broke KV reuse & Strategy `captain=0.031`), `0.45s` `turns` settle, 3-tick auto-exit, pitch/rotation burst rule | `0.3850` (14/14) | — |
 | `v49` | Experiment: `0.65s` `turns` settle + `uses_keyup` `CODE: none` + `v48` pitch burst + 2D shooter `CODE:` (`radius_raid=0.360`, `roads=1.0`, `falling=0.480`, `turns` & pitch burst still throttled `dive/bridge/captain/reverse`) | `0.3497` (14/14) | — |
 | `v50` | Experiment: `ask_reflect`/`reflections` + `cycle_warning` + prompt additions (`dive/falling/pulse` regressed vs `v47`; reverted) | `0.3206` (14/14) | — |
-| `v51` | Clean `v47` (`0.4775`) core + surgical `trap_keys` & `WASD 'a'`/`hero's` key parsing + mouse-only `turns` gate (`not candidate_keys`) + 2D `s.lead()` shooter `CODE:` + 15-tick idle controller exit | In progress on Kaggle | — |
+| `v51` | Clean `v47` (`0.4775`) core + surgical `trap_keys` & `WASD 'a'`/`hero's` key parsing + mouse-only `turns` gate (`not candidate_keys`) + 2D `s.lead()` shooter `CODE:` + 15-tick idle controller exit | `0.4618` (14/14) | — |
+| `v52` | Clean `v51` + silent `intro_wait_s` AutoPILOT gate (`controls_intro_wait_s`), `s.moving()` shooter fallback, `<350 words` / `1300` think cap against Coach timeouts | In progress on Kaggle | — |
 
 ## Version History Note
 
-Git tags `v4` through `v19` and `v21` through `v51` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v51`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
+Git tags `v4` through `v19` and `v21` through `v52` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v52`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
 
 ## Setup & Local Usage
 

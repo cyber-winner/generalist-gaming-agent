@@ -105,6 +105,7 @@ class Agent:
         self._last_moving_action: Action | None = None
         self._ctl_offered: bool = False
         self._ctl_quick_deaths: int = 0
+        self._post_intro_coached: bool = False
         self._ctl_samples: collections.deque[tuple[float, np.ndarray]] = collections.deque(maxlen=3)
         self._menu_memory = MenuMemory()
         self._prev_any_act: tuple[Action, str] | None = None
@@ -327,12 +328,13 @@ class Agent:
                     self._controller.idle_ticks = 0
                     state.ctl_note = ""
             else:
+                min_ctl_s = self._ctl_unlock_s(state)
                 if self._ctl_quick_deaths >= 2:
                     self._controller = None
                     state.ctl_note = "controller failed 2x in this game; disabled CODE in favor of Actor"
-                elif obs.elapsed_s < self.ctl_min_elapsed_s and self._ctl_tracker.me() is None:
+                elif obs.elapsed_s < min_ctl_s and (state.intro_wait_s > 0 or self._ctl_tracker.me() is None):
                     state.ctl_note = (
-                        f"waiting for t>={self.ctl_min_elapsed_s:.0f}s or s.me() lock before installing CODE"
+                        f"waiting for t>={min_ctl_s:g}s or s.me() lock before installing CODE"
                     )
                 else:
                     fn, err = compile_controller(code_raw)
@@ -410,6 +412,10 @@ class Agent:
                 break
         return count, last[4:]
 
+    def _ctl_unlock_s(self, state: GameState) -> float:
+        """Return earliest elapsed time at which AutoPILOT CODE may unlock for this game."""
+        return max(self.ctl_min_elapsed_s, state.intro_wait_s + 1.5 if state.intro_wait_s > 0 else 0.0)
+
     def _maybe_launch_coach(
         self,
         state: GameState,
@@ -431,6 +437,14 @@ class Agent:
         if obs.elapsed_s < 3.0 and not ctl_alert:
             return
         since_last = obs.elapsed_s - self._last_coach_req_s
+        min_ctl_s = self._ctl_unlock_s(state)
+        ctl_matured = obs.elapsed_s >= min_ctl_s or (state.intro_wait_s <= 0 and self._ctl_tracker.me() is not None)
+        post_intro_due = bool(
+            enable_ap
+            and state.intro_wait_s > 0
+            and not self._post_intro_coached
+            and obs.elapsed_s >= min_ctl_s
+        )
         turn_due = bool(
             self._turn_hold
             and self._turn_act is None
@@ -438,7 +452,7 @@ class Agent:
             and obs.elapsed_s >= self._turn_until
             and (self._turn_still >= 2 or obs.elapsed_s >= self._turn_until + 2.5)
         )
-        if since_last < self.coach_min_gap_s and not turn_due:
+        if since_last < self.coach_min_gap_s and not turn_due and not (post_intro_due and since_last >= 2.5):
             return
         # Fire Coach every ~6s while controller runs or until post-maturity CODE decision, else coach_interval_s.
         post_maturity_ctl_due = (
@@ -446,7 +460,7 @@ class Agent:
             and self._ctl_quick_deaths < 2
             and not self._ctl_offered
             and self._controller is None
-            and (obs.elapsed_s >= self.ctl_min_elapsed_s or self._ctl_tracker.me() is not None)
+            and ctl_matured
         )
         interval = (
             min(self.coach_interval_s, self.coach_ctl_interval_s)
@@ -461,7 +475,16 @@ class Agent:
         )
         initial_orientation = (not state.coach_notes) and (self._last_coach_req_s < 0)
         stuck_event = state.noop_streak >= 8 and since_last >= 24.0
-        if not (periodic_due or fallback_due or initial_orientation or vis.is_scene_change or stuck_event or ctl_alert or turn_due):
+        if not (
+            periodic_due
+            or fallback_due
+            or initial_orientation
+            or vis.is_scene_change
+            or stuck_event
+            or ctl_alert
+            or turn_due
+            or post_intro_due
+        ):
             return
         need_hist = bool(obs.history) and (not state.coach_notes or vis.is_scene_change)
         if (enable_ap or stateful_coach) and (self._prev_raw_jpeg is not None or obs.history):
@@ -503,7 +526,7 @@ class Agent:
                 or bool(state.ctl_note)
                 or (state.noop_streak >= 6)
                 or self._turn_hold
-                or (not controller_active and obs.elapsed_s >= self.ctl_min_elapsed_s)
+                or (not controller_active and obs.elapsed_s >= min_ctl_s)
             ),
             turn_note=(
                 f"MODE=turns active ({self._turn_moves} moves played; Actor paused)."
@@ -519,7 +542,7 @@ class Agent:
                 (not enable_ap)
                 or (
                     self._ctl_quick_deaths < 2
-                    and (obs.elapsed_s >= self.ctl_min_elapsed_s or self._ctl_tracker.me() is not None)
+                    and ctl_matured
                 )
             ),
         )
@@ -527,6 +550,8 @@ class Agent:
             self._last_coach_req_s = obs.elapsed_s
             state.big_before = None
             state.ctl_note = ""
+            if post_intro_due:
+                self._post_intro_coached = True
 
     @staticmethod
     def _extract_bridge_step(act: Action) -> dict[str, Any] | None:
@@ -847,6 +872,7 @@ class Agent:
                 self._turn_live_prev = 0.0
                 self._ctl_offered = False
                 self._ctl_quick_deaths = 0
+                self._post_intro_coached = False
                 self._ctl_tracker.reset()
                 if is_new_game:
                     self._ctl_tracker.prior = None
@@ -899,7 +925,7 @@ class Agent:
                         self._controller.on = False
                         self._controller.stopped = "scene_change"
 
-            if getattr(self.vlm, "enable_autopilot", False) and self._ctl_quick_deaths < 2:
+            if getattr(self.vlm, "enable_autopilot", False) and self._ctl_quick_deaths < 2 and obs.elapsed_s >= state.intro_wait_s:
                 ctl_view = ctl_view_from_bytes(obs.image, crop_box=state.crop_box)
                 if ctl_view is not None:
                     self._ctl_prev, self._ctl_cur = self._ctl_cur, ctl_view
