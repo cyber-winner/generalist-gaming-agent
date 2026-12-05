@@ -886,7 +886,9 @@ def _run_off_rerun_holdout_smoke(harness_root: Path) -> None:
         "GGA_KAGGLE_HOLDOUT_GAMES",
         "roads,lovely_drive,terraform,glitched_15,boing_kat,falling_down,"
         "bridge_the_gap,dive_and_pick,radius_raid,sopwith_back,"
-        "far_from_ground_control,pulse,captain_katamov,reverse_ground_battle",
+        "far_from_ground_control,pulse,captain_katamov,reverse_ground_battle,"
+        "backspace_figadore,cat_out,gauntlet_13c,hyperspace,junojs,"
+        "lazer_car,rainbow_dash,starship_toggle,stay_off_the_line,super_section",
     )
     smoke_mins = os.environ.get("GGA_KAGGLE_HOLDOUT_MINUTES", "0.5")
     smoke_jobs = os.environ.get("GGA_KAGGLE_HOLDOUT_JOBS", "1")

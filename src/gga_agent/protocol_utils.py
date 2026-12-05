@@ -178,13 +178,21 @@ def extract_candidate_keys(controls_text: str, description_text: str = "") -> li
     return found
 
 
+_WORD_NUMS = {"a": 1.0, "one": 1.0, "two": 2.0, "three": 3.0, "four": 4.0, "five": 5.0}
+
+
 def controls_intro_wait_s(controls_text: str, description_text: str = "") -> float:
     """Return declared pre-play intro/countdown duration in seconds (0.0 if none)."""
     combined = f"{controls_text} {description_text}"
     m = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)\s+(?:intro|countdown)\b", combined, re.I)
-    if not m:
-        return 0.0
-    return min(12.0, max(0.0, float(m.group(1))))
+    if m:
+        return min(12.0, max(0.0, float(m.group(1))))
+    m2 = re.search(r"\bwait\s+(\d+(?:\.\d+)?|a|one|two|three|four|five)\s*(?:s|sec|seconds?)\b", combined, re.I)
+    if m2:
+        tok = m2.group(1).lower()
+        val = _WORD_NUMS.get(tok, float(tok) if tok not in _WORD_NUMS else _WORD_NUMS[tok])
+        return min(12.0, max(0.0, val))
+    return 0.0
 
 
 def controls_mention_mouse(controls_text: str, description_text: str = "") -> bool:
@@ -208,7 +216,11 @@ def controls_mention_mouse(controls_text: str, description_text: str = "") -> bo
         cleaned,
         flags=re.I,
     )
-    return bool(re.search(r"\b(mouse|click|aim|pointer|cursor|drag|hover|scroll)\b", cleaned, re.I))
+    if re.search(r"\b(mouse|click|aim|pointer|cursor|drag|hover)\b", cleaned, re.I):
+        return True
+    # Only treat 'scroll' as wheel mouse input when mentioned in controls (and not 'arrow keys scroll' / camera scroll).
+    ctrl_scroll = re.sub(r"\b(?:arrow\s+keys?|keys?|camera|screen|map|view)\s+scroll\b", " ", controls_text, flags=re.I)
+    return bool(re.search(r"\b(?:mouse\s+wheel|scroll\s+wheel|scroll)\b", ctrl_scroll, re.I))
 
 
 def controls_require_click_start(controls_text: str, description_text: str = "") -> bool:

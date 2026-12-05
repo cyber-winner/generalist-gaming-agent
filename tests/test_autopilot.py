@@ -1946,3 +1946,16 @@ def test_v56_wide_gap_coach_frames_reload_and_dual_track_dispatch(monkeypatch: p
 
     monkeypatch.setenv("GGA_ENABLE_SAMPLE_SOLVERS", "0")
     assert wrapper._select_solver(off_obs) is ag
+
+
+def test_v57_protocol_scroll_wait_and_24_game_holdout_list() -> None:
+    from pathlib import Path
+    from gga_agent.protocol_utils import controls_intro_wait_s, controls_mention_mouse
+
+    assert controls_mention_mouse("W, A, S, D move; K attacks.", "Stay off lines that scroll left.") is False
+    assert controls_mention_mouse("Use scroll wheel to zoom.", "") is True
+    assert controls_intro_wait_s("On title screen wait one second, then press Space.") == 1.0
+
+    runner_src = (Path(__file__).resolve().parent.parent / "kaggle" / "submission_runner.py").read_text()
+    for gid in ("cat_out", "backspace_figadore", "gauntlet_13c", "stay_off_the_line", "super_section"):
+        assert gid in runner_src
