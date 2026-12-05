@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .protocol_utils import (
-    controls_intro_wait_s,
     controls_mention_drag,
     controls_mention_mouse,
     controls_require_click_start,
@@ -43,8 +42,6 @@ class GameState:
     require_click_start: bool = False
     uses_drag: bool = False
     avoid_keys: list[str] = field(default_factory=list)
-    intro_wait_s: float = 0.0
-    reflections: list[str] = field(default_factory=list)
     click_start_attempts: int = 0
     turn: int = 0
     restarts: int = 0
@@ -247,7 +244,6 @@ class LifecycleTracker:
                 require_click_start=controls_require_click_start(ctrl, desc),
                 uses_drag=controls_mention_drag(ctrl, desc),
                 avoid_keys=extract_trap_keys(ctrl, desc),
-                intro_wait_s=controls_intro_wait_s(ctrl, desc),
                 probe_queue=list(keys[:8]),
             )
         else:
