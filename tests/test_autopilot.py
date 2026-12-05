@@ -1703,6 +1703,102 @@ def test_v54_guards_keep_menu_gate_turns_and_convo_budget() -> None:
     assert (act_vlm.meta or {}).get("mode") == "vlm_actor"
 
 
+def test_v55_fast_warmup_explicit_dir_grid_and_oscillation_unstuck() -> None:
+    """Verify non-thinking warmup, explicit 4-way grid gate on MODE: turns, and live 2-action oscillation break."""
+    from gga_agent.vlm_client import ActorDecision
+
+    coach_calls: list[dict[str, object]] = []
+    actor_calls: list[dict[str, object]] = []
+    advice_queue: list[CoachAdvice] = []
+    actor_queue: list[ActorDecision] = []
+
+    class _VLM:
+        configured = True
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+        actor_busy = False
+        coach_busy = False
+        enable_autopilot = True
+        coach_stateful = True
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, cur_elapsed_s: float) -> CoachAdvice | None:
+            return advice_queue.pop(0) if advice_queue else None
+
+        def trigger_coach(self, **kwargs: object) -> bool:
+            coach_calls.append(dict(kwargs))
+            return True
+
+        def trigger_actor(self, **kwargs: object) -> bool:
+            actor_calls.append(dict(kwargs))
+            return True
+
+        def pop_actor_decision(self, game_index: int) -> ActorDecision | None:
+            return actor_queue.pop(0) if actor_queue else None
+
+    img = _scene_jpeg()
+
+    # 1. Warmup Coach stays allow_think=False at t=3.5 even if noop_streak=7 (<12)
+    ag = Agent()
+    ag.vlm = _VLM()  # type: ignore[assignment]
+    ag.actor_wait_s = 0.0
+    ag.actor_moving_wait_s = 0.0
+    ag.ctl_min_elapsed_s = 7.0
+    pan_info = {"width": 256, "height": 256, "description": "Strategy map", "controls": "Click map tiles; Left/Right arrows pan camera."}
+    st, _, _ = ag.lifecycle.update(Observation(image=img, elapsed_s=0.2, info=pan_info, frames=[]))
+    st.noop_streak = 7
+    ag.step(Observation(image=img, elapsed_s=3.5, info=pan_info, frames=[]), [])
+    assert coach_calls and coach_calls[-1]["allow_think"] is False
+
+    # 2. Mouse + Left/Right pan keys allow MODE: turns (only explicit 4-way arrow/WASD grids block it)
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="playing",
+            score_text="0",
+            learned="mouse build",
+            plan="click",
+            act_line="click 400 400",
+            game_index=1,
+            elapsed_s=4.0,
+            scene_hash="h",
+            mode_line="turns",
+        )
+    )
+    a_turn = ag.step(Observation(image=img, elapsed_s=4.0, info=pan_info, frames=[]), [])
+    assert ag._turn_hold is True and (a_turn.meta or {}).get("mode") == "turn_coach"
+
+    # 3. Oscillation streak warns Actor at >=4 and breaks live stalemate at opening_escaped + noop>=10 + osc>=6
+    ag2 = Agent()
+    ag2.vlm = _VLM()  # type: ignore[assignment]
+    ag2.actor_wait_s = 0.0
+    ag2.actor_moving_wait_s = 0.0
+    ag2.coach_min_gap_s = 999.0
+    mouse_info = {"width": 256, "height": 256, "description": "Puzzle", "controls": "Click targets"}
+    ag2.step(Observation(image=img, elapsed_s=0.2, info=mouse_info, frames=[]), [])
+    st2 = ag2.lifecycle.state
+    assert st2 is not None
+    st2.opening_escaped = True
+    st2.static_steps = 5
+    st2.noop_streak = 4
+    st2.action_history = ["vlm:click 490 600", "vlm:click 490 650"] * 2
+    ag2._maybe_launch_actor(st2, Observation(image=img, elapsed_s=6.0, info=mouse_info, frames=[]), 0.1, "sk")
+    assert actor_calls and actor_calls[-1]["repeat_count"] == 4
+    assert "click 490 650" in str(actor_calls[-1]["last_dsl"])
+
+    st2.noop_streak = 10
+    st2.action_history = ["vlm:click 490 600", "vlm:click 490 650"] * 3
+    act_osc = ag2.step(Observation(image=img, elapsed_s=8.0, info=mouse_info, frames=[(7.8, img), (8.0, img)]), [])
+    assert (act_osc.meta or {}).get("mode") != "vlm_actor"
+    assert st2.noop_streak == 0
+
+
+
 
 
 

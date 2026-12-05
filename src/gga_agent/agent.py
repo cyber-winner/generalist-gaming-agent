@@ -49,7 +49,8 @@ _MENU_SCREEN_RE = re.compile(
 
 
 _MOUSE_CMD_RE = re.compile(r"\b(?:click|clicks|rclick|drag)\b|Mouse\b", re.I)
-_DIRECTIONAL_KEYS = frozenset({"ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "w", "a", "s", "d"})
+_ARROW_FOUR = frozenset({"ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"})
+_WASD_FOUR = frozenset({"w", "a", "s", "d"})
 
 
 def _has_mouse_command(cmd_line: str) -> bool:
@@ -387,15 +388,19 @@ class Agent:
 
         mode_tok = re.sub(r"[^a-z]", " ", (getattr(adv, "mode_line", "") or "").lower()).split()
         ctl_active = self._controller is not None and self._controller.on
-        has_dir_keys = any(k in _DIRECTIONAL_KEYS for k in state.candidate_keys)
+        has_dir_grid = bool(state.controls.strip()) and (
+            _ARROW_FOUR.issubset(state.candidate_keys) or _WASD_FOUR.issubset(state.candidate_keys)
+        )
+        allow_turn_ctl = state.uses_mouse or state.static_steps >= 2
         self._turn_live_prev, self._turn_live = self._turn_live, 0.0
-        # Turn mode: pause fast Actor only for non-directional mouse turns so WASD/arrow sliding puzzles stay live.
+        # Turn mode: pause fast Actor on mouse/static turn puzzles unless full 4-way arrow/WASD grid controls exist.
         if (
             mode_tok
             and mode_tok[0].startswith("turn")
             and compiled_act is not None
             and _has_mouse_command(act_clean)
-            and not has_dir_keys
+            and allow_turn_ctl
+            and not has_dir_grid
             and not ctl_active
             and not menu_screen
         ):
@@ -426,6 +431,23 @@ class Agent:
             else:
                 break
         return count, last[4:]
+
+    @staticmethod
+    def _vlm_oscillation_streak(state: GameState) -> tuple[int, str]:
+        """Count trailing VLM actions cycling within at most 2 distinct commands."""
+        if not state.action_history or not state.action_history[-1].startswith("vlm:"):
+            return 0, ""
+        distinct: list[str] = []
+        count = 0
+        for item in reversed(state.action_history):
+            if not item.startswith("vlm:"):
+                break
+            if item not in distinct:
+                if len(distinct) >= 2:
+                    break
+                distinct.append(item)
+            count += 1
+        return count, " / ".join(x[4:] for x in distinct)
 
     def _ctl_unlock_s(self, state: GameState) -> float:
         """Return earliest elapsed time at which AutoPILOT CODE may unlock for this game."""
@@ -539,7 +561,7 @@ class Agent:
             allow_think=(
                 (not enable_ap)
                 or bool(state.ctl_note)
-                or (state.noop_streak >= 6)
+                or (state.noop_streak >= (12 if not state.coach_notes and obs.elapsed_s < min_ctl_s else 6))
                 or self._turn_hold
                 or (not controller_active and obs.elapsed_s >= min_ctl_s)
             ),
@@ -799,6 +821,10 @@ class Agent:
         if obs.last_action and obs.last_action.get("ok") is False:
             last_err = str(obs.last_action.get("error", "refused"))
         rep_count, last_dsl = self._vlm_repeat_streak(state)
+        if rep_count < 2 and state.noop_streak >= 2:
+            osc_count, osc_dsl = self._vlm_oscillation_streak(state)
+            if osc_count >= 4:
+                rep_count, last_dsl = osc_count, osc_dsl
         next_launch = self._actor_launches + 1
         # Attach previous frame on opening, after no-ops, large jumps, or every 3rd launch so Actor perceives trajectories.
         send_prev = (
@@ -1088,7 +1114,11 @@ class Agent:
                     return self._dispatch(state, obs, vis, probe, launch_coach=False)
 
             # 4. System 2 Actor decision (or Coach fallback / non-destructive VLM wait)
-            stagnant_repeat = rep_count >= 8 and (state.noop_streak >= 6 or (vis.step_diff < 1.5 and state.noop_streak >= 3))
+            osc_count, _ = self._vlm_oscillation_streak(state)
+            stagnant_repeat = (
+                (rep_count >= 8 and (state.noop_streak >= 6 or (vis.step_diff < 1.5 and state.noop_streak >= 3)))
+                or (state.opening_escaped and vis.is_static and state.noop_streak >= 10 and osc_count >= 6)
+            )
             truly_static = state.turn == 1 or not state.opening_escaped or (vis.is_static and state.static_steps >= 2)
             if vlm_ready and not stagnant_repeat:
                 dec = self.vlm.pop_actor_decision(state.game_index)

@@ -74,11 +74,12 @@ Measured on the 14-game offline holdout suite (unless noted) and official Kaggle
 | `v51` | Clean `v47` (`0.4775`) core + surgical `trap_keys` & `WASD 'a'`/`hero's` key parsing + mouse-only `turns` gate (`not candidate_keys`) + 2D `s.lead()` shooter `CODE:` + 15-tick idle controller exit | `0.4618` (14/14) | — |
 | `v52` | Clean `v51` + silent `intro_wait_s` AutoPILOT gate (`controls_intro_wait_s`), `s.moving()` shooter fallback, `<350 words` / `1300` think cap (`Arcade=1.0`, `Shooter=0.269`, `reverse=0.526`) | `0.4233` (14/14) | — |
 | `v53` | Experiment: `16k/3` CoachConvo caused `6` truncations (`max_in=18k`); `scene_shifted` & discrete `tap` hijack dropped `bridge`/`glitched` (`boing=0.935`, `falling=0.480`, `keep` crash guard fixed `off_line`) | `0.3525` (14/14) | — |
-| `v54` | Restore `CoachConvo(8k, 2)` & `1500` think cap + keep `CODE: keep` crash guard, `CTL_STILL=6`, directional `MODE: turns` gate, discrete `repeat>=2` Actor prompt warn (no VLM hijack) | In progress on Kaggle | — |
+| `v54` | Restore `CoachConvo(8k, 2)` & `1500` think cap (`Coach trunc=1`, `boing=1.0`, `bridge=1.0`); `17–20s` Coach stalls + dir-key block on `MODE: turns` held `terraform=0.0`/`reverse=0.053` | `0.3023` (14/14) | — |
+| `v55` | Fast non-thinking `c#00` warmup orientation + `1100` think cap, explicit 4-way arrow/WASD grid gate on `MODE: turns`, live 2-action oscillation unstuck (`_vlm_oscillation_streak`) | In progress on Kaggle | — |
 
 ## Version History Note
 
-Git tags `v4` through `v19` and `v21` through `v54` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v54`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
+Git tags `v4` through `v19` and `v21` through `v55` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v55`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
 
 ## Setup & Local Usage
 
