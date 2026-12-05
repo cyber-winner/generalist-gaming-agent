@@ -1,0 +1,1230 @@
+"""Tests for AutoPILOT micro-controllers, pixel tracker, diff image, and stateful Coach."""
+from __future__ import annotations
+
+import io
+import time
+
+from PIL import Image, ImageDraw
+
+from gga.protocol import Action, Observation
+from gga_agent.agent import Agent
+from gga_agent.autopilot import (
+    CTL_MAX_ERR,
+    CTL_STILL,
+    Controller,
+    CtlTracker,
+    compile_controller,
+    ctl_palette,
+    ctl_view_from_bytes,
+    extract_controller_source,
+    trial_controller,
+)
+from gga_agent.perception import ScreenTrail, annotate_grid_999_jpeg, compute_visual_metrics, make_diff_image_jpeg
+from gga_agent.vlm_client import CoachAdvice, CoachConvo, VLMManager, parse_coach_reply
+
+
+def _scene_jpeg(
+    *,
+    width: int = 256,
+    height: int = 256,
+    player_xy: tuple[int, int] = (40, 128),
+    goal_xy: tuple[int, int] = (200, 128),
+    bg: tuple[int, int, int] = (15, 18, 28),
+    hud_bar: bool = True,
+) -> bytes:
+    img = Image.new("RGB", (width, height), bg)
+    draw = ImageDraw.Draw(img)
+    if hud_bar:
+        draw.rectangle([10, 8, 90, 20], fill=(150, 165, 200))
+    px, py = player_xy
+    gx, gy = goal_xy
+    draw.rectangle([px - 8, py - 8, px + 8, py + 8], fill=(250, 250, 250))
+    draw.rectangle([gx - 10, gy - 10, gx + 10, gy + 10], fill=(40, 230, 80))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=95)
+    return buf.getvalue()
+
+
+def test_compile_controller_sandbox_rejects_unsafe_and_budget() -> None:
+    good_src = extract_controller_source(
+        """```python
+def control(s):
+    me = s.me() or s.nearest(s.find((250, 250, 250)), 500, 500)
+    targets = s.find((40, 230, 80))
+    if not me or not targets:
+        return "DONE"
+    t = s.nearest(targets, me)
+    return "k Right" if t.x > me.x + 20 else "k Left"
+```"""
+    )
+    assert good_src.startswith("def control")
+    fn, err = compile_controller(good_src)
+    assert fn is not None and err == ""
+
+    unsafe_cases = [
+        "import os\ndef control(s):\n    return 'k a'",
+        "def control(s):\n    while True:\n        pass",
+        "def control(s):\n    return open('/etc/passwd').read()",
+        "def control(s):\n    return s.__dict__",
+        "def control(s):\n    return eval('1+1')",
+        "def helper(s):\n    return 'k a'",
+        "def control(s):\n    if True return 'k a'",
+    ]
+    for bad in unsafe_cases:
+        bad_fn, bad_err = compile_controller(bad)
+        assert bad_fn is None and bad_err
+
+    spin_fn, spin_err = compile_controller("def control(s):\n    for i in range(50000):\n        pass\n    return 'k a'")
+    assert spin_fn is not None and spin_err == ""
+    ctl = Controller(fn=spin_fn, src="spin", t0=0.0)
+    view = ctl_view_from_bytes(_scene_jpeg())
+    assert view is not None
+    cmd, why = ctl.call(view, view, 0.2)
+    assert cmd is None and "step limit" in why
+
+
+def test_ctl_tracker_identifies_player_and_finds_colored_blobs() -> None:
+    tracker = CtlTracker()
+    prev_view = None
+    # Simulate player box moving right/down/left/up in sync with keys across >= 11 frames.
+    moves = [
+        ("ArrowRight", (40, 128)),
+        ("ArrowRight", (54, 128)),
+        ("ArrowRight", (68, 128)),
+        ("ArrowRight", (82, 128)),
+        ("ArrowRight", (96, 128)),
+        ("ArrowDown", (96, 142)),
+        ("ArrowDown", (96, 156)),
+        ("ArrowDown", (96, 170)),
+        ("ArrowLeft", (82, 170)),
+        ("ArrowLeft", (68, 170)),
+        ("ArrowLeft", (54, 170)),
+        ("ArrowUp", (54, 156)),
+        ("ArrowRight", (68, 156)),
+    ]
+    t = 0.2
+    cur_view = None
+    for cmd, (px, py) in moves:
+        prev_view = cur_view
+        jpg = _scene_jpeg(player_xy=(px, py), goal_xy=(210, 160))
+        cur_view = ctl_view_from_bytes(jpg)
+        assert cur_view is not None
+        tracker.update(cur_view, t, cmd=cmd, scene_change=False)
+        t += 0.2
+
+    me = tracker.me()
+    assert me is not None
+    # Final player position (68, 156) on 256px is ~265, 609 on 0-999 grid.
+    assert abs(me.x - 265) <= 45 and abs(me.y - 609) <= 45
+    pal = ctl_palette(cur_view, prev_view, tracker=tracker)
+    assert "player (" in pal and "s.me()" in pal
+    assert "40,230,80" in pal or "40,229,80" in pal or "moving now:" in pal
+
+
+def test_parse_coach_reply_code_make_diff_and_coach_convo() -> None:
+    raw = """SCREEN: gameplay
+SCORE: 10
+LEARNED: Green square is target
+PLAN: Move toward green square
+ACT: k Right
+CODE:
+```python
+def control(s):
+    g = s.find((40, 230, 80))
+    return "k Right" if g else "DONE"
+```"""
+    parsed = parse_coach_reply(raw)
+    assert parsed["SCREEN"] == "gameplay"
+    assert parsed["ACT"] == "k Right"
+    assert parsed["CODE"].startswith("def control(s):")
+    assert "return 'k Right'" in parsed["CODE"] or 'return "k Right"' in parsed["CODE"]
+    assert parse_coach_reply("SCREEN: m\nPLAN: p\nACT: s\nCODE: none")["CODE"] == "none"
+    assert parse_coach_reply("SCREEN: m\nPLAN: p\nACT: s\nCODE: KEEP")["CODE"] == "keep"
+
+    f1 = _scene_jpeg(player_xy=(40, 128), goal_xy=(200, 128))
+    f2 = _scene_jpeg(player_xy=(120, 128), goal_xy=(200, 128))
+    diff_jpg = make_diff_image_jpeg(f1, f2)
+    assert diff_jpg is not None and len(diff_jpg) > 200
+
+    convo = CoachConvo(trim_tokens=500, keep_pairs=2)
+    for i in range(4):
+        msg = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}, {"type": "text", "text": f"t={i}"}]}
+        convo.add(msg, f"PLAN: p{i}", thought=f"think{i}", total_tokens=600)
+    convo.maybe_trim("Brief")
+    assert len(convo.messages) == 4
+    assert convo.messages[0]["content"] == [{"type": "text", "text": "Brief\n(Earlier turns omitted; build on your prior conclusions.)\n\nt=2"}]
+
+
+def test_agent_autopilot_closed_loop_override_keep_done_and_pause() -> None:
+    agent = Agent()
+    advice_queue: list[CoachAdvice] = []
+    coach_payloads: list[dict[str, object]] = []
+
+    class _FakeVLM:
+        configured = True
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+        actor_busy = False
+        coach_busy = False
+        enable_autopilot = True
+        coach_stateful = True
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, cur_elapsed_s: float) -> CoachAdvice | None:
+            return advice_queue.pop(0) if advice_queue else None
+
+        def trigger_coach(self, **kwargs: object) -> bool:
+            coach_payloads.append(dict(kwargs))
+            return True
+
+        def trigger_actor(self, **kwargs: object) -> bool:
+            return True
+
+        def pop_actor_decision(self, game_index: int) -> object:
+            return None
+
+    agent.vlm = _FakeVLM()  # type: ignore[assignment]
+    agent.actor_wait_s = 0.0
+    agent.actor_moving_wait_s = 0.0
+    agent.coach_min_gap_s = 0.0
+
+    info = {
+        "width": 256,
+        "height": 256,
+        "description": "Reach the green square",
+        "controls": "Arrow keys",
+        "remaining_s": 500.0,
+        "fps": 20,
+        "grid_frames": 4,
+    }
+
+    def _obs(
+        px: int,
+        gx: int,
+        t_s: float,
+        *,
+        prog_left: float = 0.0,
+    ) -> Observation:
+        return Observation(
+            image=_scene_jpeg(player_xy=(px, 128), goal_xy=(gx, 128)),
+            elapsed_s=t_s,
+            info=info,
+            frames=[],
+            program_left_s=prog_left,
+            last_action={},
+        )
+
+    # Turn 1 establishes viewport & crop
+    agent.step(_obs(40, 200, 0.2), [])
+
+    # Coach delivers AutoPILOT code that chases green (40,230,80) vs white-ish player (250,250,250)
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="0",
+            learned="go right",
+            plan="chase green",
+            act_line="",
+            game_index=1,
+            elapsed_s=0.4,
+            scene_hash="h",
+            code_text=(
+                "def control(s):\n"
+                "    p = s.nearest(s.find((250, 250, 250)), 500, 500)\n"
+                "    g = s.nearest(s.find((40, 230, 80)), p)\n"
+                "    if abs(g.x - p.x) < 100:\n"
+                "        return 'DONE'\n"
+                "    return 'hold d' if g.x > p.x else 'hold a'\n"
+            ),
+        )
+    )
+
+    t0 = time.perf_counter()
+    act2 = agent.step(_obs(50, 200, 0.4), [])
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert act2.meta["mode"] == "controller"
+    assert act2.meta["ctl"] == "hold d"
+    assert act2.tool == "sequence"
+    assert dt_ms < 100.0
+
+    # Even with prog_left=1.2s, same command under CTL_RESEND_S uses ctl_keep skip
+    act3 = agent.step(_obs(80, 200, 0.6, prog_left=1.2), [])
+    assert act3.tool == "skip" and act3.meta["mode"] == "ctl_keep"
+
+    # When target jumps to left of player, controller immediately overrides active sequence!
+    act4 = agent.step(_obs(110, 30, 0.8, prog_left=1.0), [])
+    assert act4.meta["mode"] == "controller"
+    assert act4.meta["ctl"] == "hold a"
+
+    # Returning DONE pauses controller cleanly and sets ctl_note
+    act5 = agent.step(_obs(190, 200, 1.0, prog_left=0.8), [])
+    assert agent._controller is not None and not agent._controller.on
+    assert agent._controller.stopped == "DONE"
+    assert act5.tool == "skip" and act5.meta["mode"] == "skip_running"
+
+    # Immediate runtime error fails trial without overwriting existing paused controller;
+    # deferred runtime error passes trial and pauses live controller after CTL_MAX_ERR errors.
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="1",
+            learned="",
+            plan="bad_now",
+            act_line="",
+            game_index=1,
+            elapsed_s=1.2,
+            scene_hash="h",
+            code_text="def control(s):\n    return 123\n",
+        )
+    )
+    agent.step(_obs(40, 200, 1.2), [])
+    assert agent._controller is not None and agent._controller.stopped == "DONE"
+    assert any("failed trial" in str(p.get("ctl_note", "")) for p in coach_payloads)
+
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="1",
+            learned="",
+            plan="buggy",
+            act_line="",
+            game_index=1,
+            elapsed_s=1.4,
+            scene_hash="h",
+            code_text=(
+                "def control(s):\n"
+                "    p = s.find((250, 250, 250))\n"
+                "    return 123 if s.n >= 3 else ('hold d' if p else 'tap w')\n"
+            ),
+        )
+    )
+    for idx in range(3 + CTL_MAX_ERR):
+        agent.step(_obs(40 + idx * 12, 200, 1.4 + idx * 0.2), [])
+    assert agent._controller is not None and not agent._controller.on
+    assert "errors" in agent._controller.stopped
+    assert any(p.get("palette_report") and p.get("controller_status") for p in coach_payloads)
+
+    # Identical frames CTL_STILL times pause a live controller automatically
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="1",
+            learned="",
+            plan="still test",
+            act_line="",
+            game_index=1,
+            elapsed_s=3.2,
+            scene_hash="h",
+            code_text=(
+                "def control(s):\n"
+                "    return 'hold ArrowRight' if s.find((250, 250, 250)) else 'tap Space'\n"
+            ),
+        )
+    )
+    for k in range(CTL_STILL + 3):
+        agent.step(_obs(60, 200, 3.2 + k * 0.2), [])
+    assert agent._controller is not None and not agent._controller.on
+    assert f"still {CTL_STILL}x" in agent._controller.stopped
+
+
+def test_controller_rejects_opposing_dirs_and_respects_probe_gate() -> None:
+    agent = Agent()
+    advice_queue: list[CoachAdvice] = []
+    coach_calls: list[float] = []
+    coach_payloads: list[dict[str, object]] = []
+
+    class _FakeVLM:
+        configured = True
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+        actor_busy = False
+        coach_busy = False
+        enable_autopilot = True
+        coach_stateful = True
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, cur_elapsed_s: float) -> CoachAdvice | None:
+            return advice_queue.pop(0) if advice_queue else None
+
+        def trigger_coach(self, **kwargs: object) -> bool:
+            coach_calls.append(float(kwargs.get("elapsed_s", 0.0)))
+            coach_payloads.append(dict(kwargs))
+            return True
+
+        def trigger_actor(self, **kwargs: object) -> bool:
+            return True
+
+        def pop_actor_decision(self, game_index: int) -> object:
+            return None
+
+    agent.vlm = _FakeVLM()  # type: ignore[assignment]
+    agent.actor_wait_s = 0.0
+    agent.actor_moving_wait_s = 0.0
+    agent.coach_min_gap_s = 0.0
+    agent.coach_interval_s = 15.0
+    agent.coach_ctl_interval_s = 6.0
+
+    info = {
+        "width": 256,
+        "height": 256,
+        "description": "Steer ship",
+        "controls": "Arrow keys",
+        "remaining_s": 500.0,
+        "fps": 20,
+        "grid_frames": 4,
+    }
+    # Immediate opposing directions fail trial; deferred opposing triggers runtime guard.
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="playing",
+            score_text="10",
+            learned="steer",
+            plan="go",
+            act_line="",
+            game_index=1,
+            elapsed_s=2.0,
+            scene_hash="h",
+            code_text="def control(s):\n    return 'hold d 100; hold a 100'\n",
+        )
+    )
+    agent.step(
+        Observation(
+            image=_scene_jpeg(player_xy=(40, 128), goal_xy=(200, 128)),
+            elapsed_s=2.0,
+            info=info,
+            frames=[],
+            program_left_s=0.0,
+            last_action={},
+        ),
+        [],
+    )
+    assert agent._controller is None
+    assert any("opposing" in str(p.get("ctl_note", "")) for p in coach_payloads)
+
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="playing",
+            score_text="10",
+            learned="steer",
+            plan="go",
+            act_line="",
+            game_index=1,
+            elapsed_s=2.2,
+            scene_hash="h",
+            code_text=(
+                "def control(s):\n"
+                "    p = s.find((250, 250, 250))\n"
+                "    return 'hold d 100; hold a 100' if s.n >= 3 else ('hold d' if p else 'hold a')\n"
+            ),
+        )
+    )
+    for idx in range(3 + CTL_MAX_ERR):
+        ob = Observation(
+            image=_scene_jpeg(player_xy=(40 + idx * 14, 128), goal_xy=(200, 128)),
+            elapsed_s=2.2 + idx * 0.2,
+            info=info,
+            frames=[],
+            program_left_s=0.0,
+            last_action={},
+        )
+        agent.step(ob, [])
+    assert agent._controller is not None and not agent._controller.on
+    assert "opposing" in agent._controller.stopped
+
+    # Mid-game after 15s (non-menu): probe_queue does not fire even if Actor gives None
+    assert agent.lifecycle.state is not None
+    agent.lifecycle.state.opening_escaped = True
+    agent.lifecycle.state.probe_queue = ["Space", "Enter"]
+    agent._last_moving_action = Action("sequence", {"steps": [{"keys": ["ArrowRight"], "duration_ms": 200}]}, {})
+    ob_late = Observation(
+        image=_scene_jpeg(player_xy=(120, 128), goal_xy=(200, 128)),
+        elapsed_s=18.0,
+        info=info,
+        frames=[],
+        program_left_s=0.0,
+        last_action={},
+    )
+    act_late = agent.step(ob_late, [])
+    assert act_late.meta["mode"] == "repeat_moving"
+    assert agent.lifecycle.state.probe_queue == ["Space", "Enter"]
+
+    # Concurrent SGLang Coach triggers cleanly after t>=3.0s even if actor_busy and turn != 6,
+    # and respects 6s cadence while controller runs.
+    vlm2 = _FakeVLM()
+    vlm2.actor_busy = True
+    agent2 = Agent()
+    agent2.vlm = vlm2  # type: ignore[assignment]
+    agent2.actor_wait_s = 0.0
+    agent2.coach_ctl_interval_s = 6.0
+    agent2.coach_min_gap_s = 4.0
+    for step_t in (1.0, 2.0, 4.0):
+        ob_c = Observation(
+            image=_scene_jpeg(player_xy=(80 + int(step_t * 10), 128), goal_xy=(200, 128)),
+            elapsed_s=step_t,
+            info=info,
+            frames=[],
+            program_left_s=0.8,
+            last_action={},
+        )
+        agent2.step(ob_c, [])
+    assert coach_calls and coach_calls[-1] == 4.0
+
+    # ctl_min_elapsed_s gates premature controllers until t>=7s when s.me() isn't locked,
+    # and a controller causing a scene_change death within 6s clears itself + sets ctl_note.
+    agent2.ctl_min_elapsed_s = 7.0
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="0",
+            learned="",
+            plan="premature",
+            act_line="",
+            game_index=1,
+            elapsed_s=4.0,
+            scene_hash="h",
+            code_text="def control(s):\n    return 'hold ArrowLeft'\n",
+        )
+    )
+    agent2.step(
+        Observation(
+            image=_scene_jpeg(player_xy=(120, 128), goal_xy=(200, 128)),
+            elapsed_s=4.2,
+            info=info,
+            frames=[],
+            program_left_s=0.0,
+            last_action={},
+        ),
+        [],
+    )
+    assert agent2._controller is None
+    assert "waiting for t>=7s" in (agent2.lifecycle.state.ctl_note if agent2.lifecycle.state else "")
+
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="0",
+            learned="",
+            plan="left wall",
+            act_line="",
+            game_index=1,
+            elapsed_s=8.0,
+            scene_hash="h",
+            code_text="def control(s):\n    return 'hold ArrowLeft'\n",
+        )
+    )
+    for idx in range(4):
+        agent2.step(
+            Observation(
+                image=_scene_jpeg(player_xy=(120 - idx * 8, 128), goal_xy=(200, 128)),
+                elapsed_s=8.0 + idx * 0.2,
+                info=info,
+                frames=[],
+                program_left_s=0.0,
+                last_action={},
+            ),
+            [],
+        )
+    assert agent2._controller is not None and agent2._controller.n >= 3
+    # Trigger dramatic scene_change death with solid white flash frame
+    agent2.step(
+        Observation(
+            image=_scene_jpeg(player_xy=(20, 20), goal_xy=(220, 220), bg=(235, 235, 235), hud_bar=False),
+            elapsed_s=9.2,
+            info=info,
+            frames=[],
+            program_left_s=0.0,
+            last_action={},
+        ),
+        [],
+    )
+    assert agent2._controller is None
+    assert "died quickly" in (agent2.lifecycle.state.ctl_note if agent2.lifecycle.state else "")
+
+
+def test_controller_loop_guard_idle_escape_and_hybrid_think(monkeypatch) -> None:
+    agent = Agent()
+    advice_queue: list[CoachAdvice] = []
+    coach_calls: list[dict[str, object]] = []
+
+    class _FakeVLM:
+        configured = True
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+        actor_busy = False
+        coach_busy = False
+        enable_autopilot = True
+        coach_stateful = True
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, cur_elapsed_s: float) -> CoachAdvice | None:
+            return advice_queue.pop(0) if advice_queue else None
+
+        def trigger_coach(self, **kwargs: object) -> bool:
+            coach_calls.append(dict(kwargs))
+            return True
+
+        def trigger_actor(self, **kwargs: object) -> bool:
+            return True
+
+        def pop_actor_decision(self, game_index: int) -> object:
+            return None
+
+    agent.vlm = _FakeVLM()  # type: ignore[assignment]
+    agent.actor_wait_s = 0.0
+    agent.actor_moving_wait_s = 0.0
+    agent.coach_min_gap_s = 0.0
+    agent.coach_interval_s = 3.5
+    agent.ctl_min_elapsed_s = 7.0
+    info = {
+        "width": 256,
+        "height": 256,
+        "description": "Stay on green line",
+        "controls": "Arrow keys",
+        "remaining_s": 500.0,
+        "fps": 20,
+        "grid_frames": 4,
+    }
+
+    # Early turn (t < ctl_min_elapsed_s) launches fast non-thinking orientation Coach;
+    # post-maturity turn launches thinking Coach.
+    agent.step(
+        Observation(
+            image=_scene_jpeg(player_xy=(120, 128), goal_xy=(200, 128)),
+            elapsed_s=3.5,
+            info=info,
+            frames=[],
+            program_left_s=0.0,
+            last_action={},
+        ),
+        [],
+    )
+    assert coach_calls and coach_calls[-1]["allow_think"] is False
+    assert coach_calls[-1]["allow_code"] is False
+
+    agent.step(
+        Observation(
+            image=_scene_jpeg(player_xy=(130, 128), goal_xy=(200, 128)),
+            elapsed_s=7.2,
+            info=info,
+            frames=[],
+            program_left_s=0.0,
+            last_action={},
+        ),
+        [],
+    )
+    assert len(coach_calls) >= 2 and coach_calls[-1]["allow_think"] is True
+    assert coach_calls[-1]["allow_code"] is True
+
+    # Routine active-controller turns stay non-thinking; non-controller post-maturity turns keep thinking.
+    agent._maybe_launch_coach(
+        agent.lifecycle.state,  # type: ignore[arg-type]
+        Observation(
+            image=_scene_jpeg(player_xy=(132, 128), goal_xy=(200, 128)),
+            elapsed_s=15.0,
+            info=info,
+            frames=[],
+            program_left_s=0.0,
+            last_action={},
+        ),
+        compute_visual_metrics(
+            _scene_jpeg(player_xy=(132, 128), goal_xy=(200, 128)),
+            [],
+            None,
+            None,
+        )[0],
+        controller_active=True,
+    )
+    assert coach_calls[-1]["allow_think"] is False
+
+    # 2x quick controller failures disable CODE in favor of Actor.
+    agent._ctl_quick_deaths = 2
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="1",
+            learned="",
+            plan="blocked code",
+            act_line="",
+            game_index=1,
+            elapsed_s=18.0,
+            scene_hash="h",
+            code_text="def control(s):\n    return 'hold ArrowLeft'\n",
+        )
+    )
+    agent.step(
+        Observation(
+            image=_scene_jpeg(player_xy=(134, 128), goal_xy=(200, 128)),
+            elapsed_s=20.0,
+            info=info,
+            frames=[],
+            program_left_s=0.0,
+            last_action={},
+        ),
+        [],
+    )
+    assert agent._controller is None
+    assert coach_calls[-1]["allow_code"] is False
+    agent._ctl_quick_deaths = 0
+
+    # Monotonic non-mouse repeat loop stops even when pixels move!
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="1",
+            learned="",
+            plan="bad loop",
+            act_line="",
+            game_index=1,
+            elapsed_s=8.0,
+            scene_hash="h",
+            code_text="def control(s):\n    return 'hold ArrowRight'\n",
+        )
+    )
+    for k in range(9):
+        agent.step(
+            Observation(
+                image=_scene_jpeg(player_xy=(40 + k * 20, 128), goal_xy=(200, 128)),
+                elapsed_s=8.0 + k * 0.2,
+                info=info,
+                frames=[],
+                program_left_s=0.0,
+                last_action={},
+            ),
+            [],
+        )
+    assert agent._controller is not None and not agent._controller.on
+    assert "stuck_repeat" in agent._controller.stopped
+
+    # Controller returning "" when idle (prog_left <= 0.20) yields to Actor after 3 ticks.
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="1",
+            learned="",
+            plan="idle test",
+            act_line="",
+            game_index=1,
+            elapsed_s=12.0,
+            scene_hash="h",
+            code_text="def control(s):\n    return ''\n",
+        )
+    )
+    modes: list[str] = []
+    for k in range(4):
+        act = agent.step(
+            Observation(
+                image=_scene_jpeg(player_xy=(60 + k * 15, 128), goal_xy=(200, 128)),
+                elapsed_s=12.0 + k * 0.2,
+                info=info,
+                frames=[],
+                program_left_s=0.0,
+                last_action={},
+            ),
+            [],
+        )
+        modes.append(str(act.meta.get("mode")))
+    assert modes[:2] == ["ctl_keep", "ctl_keep"]
+    assert modes[2] != "ctl_keep"
+
+    # Verify VLMManager._chat_coach respects allow_think flag cleanly.
+    monkeypatch.setenv("GGA_VLM_URL", "http://127.0.0.1:9999/v1")
+    monkeypatch.setenv("GGA_COACH_THINK_TOKENS", "700")
+    monkeypatch.setenv("GGA_COACH_MAX_TOKENS", "500")
+    monkeypatch.setenv("GGA_COACH_STATEFUL", "1")
+    mgr = VLMManager()
+    seen_payloads: list[dict[str, object]] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict[str, object]:
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": "SCREEN: play\nSCORE: 1\nLEARNED: ok\nPLAN: go\nACT: tap Space 1\nCODE: none"
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+            }
+
+    class _FakeClient:
+        def post(self, url: str, json: dict[str, object], timeout: float) -> _FakeResp:
+            seen_payloads.append(json)
+            return _FakeResp()
+
+    mgr._client = _FakeClient()  # type: ignore[assignment]
+    mgr._chat_coach("sys", "brief", [{"type": "text", "text": "obs"}], "head", allow_think=False)
+    mgr._chat_coach("sys", "brief", [{"type": "text", "text": "obs"}], "head", allow_think=True)
+    assert seen_payloads[0]["chat_template_kwargs"]["enable_thinking"] is False  # type: ignore[index]
+    assert seen_payloads[0]["max_tokens"] == 500
+    assert seen_payloads[1]["chat_template_kwargs"]["enable_thinking"] is True  # type: ignore[index]
+    assert seen_payloads[1]["max_tokens"] == 1200
+
+
+def test_quick_death_without_me_lock_disables_code() -> None:
+    agent = Agent()
+    advice_queue: list[CoachAdvice] = []
+    coach_calls: list[dict[str, object]] = []
+
+    class _FakeVLM:
+        configured = True
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+        actor_busy = False
+        coach_busy = False
+        enable_autopilot = True
+        coach_stateful = True
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, cur_elapsed_s: float) -> CoachAdvice | None:
+            return advice_queue.pop(0) if advice_queue else None
+
+        def trigger_coach(self, **kwargs: object) -> bool:
+            coach_calls.append(dict(kwargs))
+            return True
+
+        def trigger_actor(self, **kwargs: object) -> bool:
+            return True
+
+        def pop_actor_decision(self, game_index: int) -> object:
+            return None
+
+    agent.vlm = _FakeVLM()  # type: ignore[assignment]
+    agent.actor_wait_s = 0.0
+    agent.actor_moving_wait_s = 0.0
+    agent.coach_min_gap_s = 0.0
+    agent.ctl_min_elapsed_s = 7.0
+    info = {
+        "width": 256,
+        "height": 256,
+        "description": "Stay on green line",
+        "controls": "Arrow keys",
+        "remaining_s": 500.0,
+        "fps": 20,
+        "grid_frames": 4,
+    }
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="0",
+            learned="go",
+            plan="run ctl",
+            act_line="",
+            game_index=1,
+            elapsed_s=8.0,
+            scene_hash="h",
+            code_text="def control(s):\n    return 'tap ArrowRight' if s.t % 2 == 0 else 'tap ArrowUp'\n",
+        )
+    )
+    for k in range(3):
+        agent.step(
+            Observation(
+                image=_scene_jpeg(player_xy=(120, 128), goal_xy=(200, 128)),
+                elapsed_s=8.0 + k * 0.2,
+                info=info,
+                frames=[],
+                program_left_s=0.0,
+                last_action={},
+            ),
+            [],
+        )
+    assert agent._ctl_tracker.me() is None
+    assert agent._controller is not None and agent._controller.n == 3
+    agent.step(
+        Observation(
+            image=_scene_jpeg(player_xy=(120, 128), goal_xy=(200, 128), bg=(235, 35, 35)),
+            elapsed_s=9.0,
+            info=info,
+            frames=[],
+            program_left_s=0.0,
+            last_action={},
+        ),
+        [],
+    )
+    assert agent._ctl_quick_deaths >= 2
+    assert agent._controller is None
+    assert coach_calls and coach_calls[-1]["allow_code"] is False
+
+
+def test_v33_trial_controller_normalize_code_and_coach_act_guard() -> None:
+    import numpy as np
+
+    # 1. ScreenTrail standalone helper still detects 2-step A -> B -> A -> B cycle cleanly.
+    trail = ScreenTrail()
+    vec_a = np.zeros(64, dtype=np.float32)
+    vec_b = np.full(64, 40.0, dtype=np.float32)
+    trail.observe(0.0, vec_a, "")
+    trail.observe(0.3, vec_b, "tap ArrowRight 1")
+    trail.observe(0.6, vec_a, "tap ArrowLeft 1")
+    trail.observe(0.9, vec_b, "tap ArrowRight 1")
+    assert trail.route(1.0) == ""
+    trail.observe(1.2, vec_a, "tap ArrowLeft 1")
+    assert trail.route(1.3) == "tap ArrowRight 1 -> tap ArrowLeft 1"
+    trail.clear()
+    assert trail.route(1.3) == ""
+
+    # 2. trial_controller: rejects pure literal keyboard loops & bad DSL,
+    #    accepts Mouse/click, s.t/s.n state-based, and pixel-branching controllers.
+    samples = []
+    for t, px in [(0.2, 40), (0.6, 110), (1.0, 180)]:
+        view = ctl_view_from_bytes(_scene_jpeg(player_xy=(px, 128)))
+        assert view is not None
+        samples.append((t, view))
+    tracker = CtlTracker()
+
+    const_src = 'def control(s):\n    return "hold ArrowRight"'
+    const_fn, err = compile_controller(const_src)
+    assert const_fn is not None and err == ""
+    assert "constant open-loop" in trial_controller(const_fn, const_src, samples, tracker, 256, 256)
+
+    mouse_src = 'def control(s):\n    return "click 500 500"'
+    mouse_fn, _ = compile_controller(mouse_src)
+    assert mouse_fn is not None
+    assert trial_controller(mouse_fn, mouse_src, samples, tracker, 256, 256) == ""
+
+    timed_src = "def control(s):\n    return 'hold ArrowRight' if s.t >= 0 else 'tap Space'"
+    timed_fn, _ = compile_controller(timed_src)
+    assert timed_fn is not None
+    assert trial_controller(timed_fn, timed_src, samples, tracker, 256, 256) == ""
+
+    reactive_src = (
+        "def control(s):\n"
+        "    p = s.nearest(s.find((250, 250, 250)), 500, 500)\n"
+        "    return 'tap ArrowLeft' if (p and p.x > 400) else 'tap ArrowRight'"
+    )
+    react_fn, err2 = compile_controller(reactive_src)
+    assert react_fn is not None and err2 == ""
+    assert trial_controller(react_fn, reactive_src, samples, tracker, 256, 256) == ""
+
+    same_branch_src = (
+        "def control(s):\n"
+        "    p = s.nearest(s.find((250, 250, 250)), 500, 500)\n"
+        "    return 'tap ArrowLeft' if (p and p.x > 900) else 'tap ArrowRight'"
+    )
+    same_fn, err3 = compile_controller(same_branch_src)
+    assert same_fn is not None and err3 == ""
+    assert trial_controller(same_fn, same_branch_src, samples, tracker, 256, 256) == ""
+
+    bad_dsl_src = 'def control(s):\n    return "bogus_cmd 999"'
+    bad_fn, _ = compile_controller(bad_dsl_src)
+    assert bad_fn is not None
+    assert trial_controller(bad_fn, bad_dsl_src, samples, tracker, 256, 256)
+
+    # 3. normalize_code bare fence fallback inside parse_coach_reply.
+    raw_bare_fence = (
+        "SCREEN: gameplay\n"
+        "SCORE: 10\n"
+        "LEARNED: green dot moves right\n"
+        "PLAN: chase green\n"
+        "ACT: tap ArrowRight 1\n"
+        "```python\n"
+        "def control(s):\n"
+        "    return 'tap Space'\n"
+        "```\n"
+    )
+    parsed = parse_coach_reply(raw_bare_fence)
+    assert parsed["CODE"].startswith("def control(s):")
+    assert "tap Space" in parsed["CODE"]
+
+    # 4. Actor 1024px grid preserves fine resolution for 1600x1000 screens.
+    big_img = Image.new("RGB", (1600, 1000), (20, 30, 40))
+    big_buf = io.BytesIO()
+    big_img.save(big_buf, format="JPEG", quality=90)
+    actor_jpg = annotate_grid_999_jpeg(big_buf.getvalue(), max_side=1024, quality=88)
+    with Image.open(io.BytesIO(actor_jpg)) as im:
+        assert max(im.size) == 1024
+
+    # 5. Agent.step v33: trial() blocks blind loop, keeps v29 1-img static calls,
+    #    allows coach_act on non-static same-scene, and drops stale coach_act across scene_change.
+    agent = Agent()
+    advice_queue: list[CoachAdvice] = []
+    actor_calls: list[dict[str, object]] = []
+    coach_calls: list[dict[str, object]] = []
+
+    class _FakeVLM:
+        configured = True
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+        actor_busy = False
+        coach_busy = False
+        enable_autopilot = True
+        coach_stateful = True
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, cur_elapsed_s: float) -> CoachAdvice | None:
+            return advice_queue.pop(0) if advice_queue else None
+
+        def trigger_coach(self, **kwargs: object) -> bool:
+            coach_calls.append(dict(kwargs))
+            return True
+
+        def trigger_actor(self, **kwargs: object) -> bool:
+            actor_calls.append(dict(kwargs))
+            return True
+
+        def pop_actor_decision(self, game_index: int) -> object:
+            return None
+
+    agent.vlm = _FakeVLM()  # type: ignore[assignment]
+    agent.actor_wait_s = 0.0
+    agent.actor_moving_wait_s = 0.0
+    agent.coach_min_gap_s = 0.0
+    agent.ctl_min_elapsed_s = 0.0
+    info = {
+        "width": 256,
+        "height": 256,
+        "description": "Chase green",
+        "controls": "Arrow keys",
+        "remaining_s": 500.0,
+        "fps": 20,
+        "grid_frames": 4,
+    }
+
+    jpg1 = _scene_jpeg(player_xy=(40, 128), goal_xy=(200, 128))
+    jpg2 = _scene_jpeg(player_xy=(110, 128), goal_xy=(200, 128))
+    jpg3 = _scene_jpeg(player_xy=(180, 128), goal_xy=(200, 128))
+    jpg_menu = _scene_jpeg(bg=(190, 30, 30), player_xy=(128, 128), goal_xy=(128, 40), hud_bar=False)
+
+    agent.step(Observation(image=jpg1, elapsed_s=0.2, info=info, frames=[], program_left_s=0.0, last_action={}), [])
+    agent.step(Observation(image=jpg2, elapsed_s=0.6, info=info, frames=[], program_left_s=0.0, last_action={}), [])
+    agent.step(Observation(image=jpg3, elapsed_s=1.0, info=info, frames=[], program_left_s=0.0, last_action={}), [])
+    assert len(agent._ctl_samples) == 3
+
+    # Trial rejects constant keyboard loop & forwards ctl_note to Coach
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="0",
+            learned="x",
+            plan="move right",
+            act_line="tap ArrowRight 1",
+            game_index=1,
+            elapsed_s=1.2,
+            scene_hash="h",
+            code_text=const_src,
+        )
+    )
+    act_c = agent.step(Observation(image=jpg3, elapsed_s=1.4, info=info, frames=[], program_left_s=0.0, last_action={}), [])
+    assert agent._controller is None
+    assert any("failed trial" in str(c.get("ctl_note", "")) for c in coach_calls)
+    # coach_act fires even when step_diff >= 1.2 if scene didn't change; let's test animated same-scene!
+    assert act_c.meta["mode"] == "coach_act"
+
+    # Stale _pending_coach_act queued during an active sequence is discarded cleanly after scene_change
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="0",
+            learned="x",
+            plan="old",
+            act_line="tap ArrowUp 1",
+            game_index=1,
+            elapsed_s=1.6,
+            scene_hash="h",
+            code_text="none",
+        )
+    )
+    agent.step(Observation(image=jpg3, elapsed_s=1.6, info=info, frames=[], program_left_s=0.8, last_action={}), [])
+    assert agent._pending_coach_act is not None
+    act_sc = agent.step(Observation(image=jpg_menu, elapsed_s=2.0, info=info, frames=[], program_left_s=0.0, last_action={}), [])
+    assert act_sc.meta["mode"] != "coach_act"
+
+    # Settled static turn sends 1 image only (v29 speed/clarity behavior)
+    agent.step(Observation(image=jpg_menu, elapsed_s=2.4, info=info, frames=[], program_left_s=0.0, last_action={}), [])
+    agent.step(Observation(image=jpg_menu, elapsed_s=2.8, info=info, frames=[], program_left_s=0.0, last_action={}), [])
+    assert actor_calls[-1]["prev_image_bytes"] is None
+    assert "cycle_warning" not in actor_calls[-1]
+
+    # Controller scene_change pauses controller and CODE: keep resumes cleanly
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="0",
+            learned="x",
+            plan="chase",
+            act_line="",
+            game_index=1,
+            elapsed_s=3.0,
+            scene_hash="h",
+            code_text=reactive_src,
+        )
+    )
+    for i in range(6):
+        agent.step(
+            Observation(image=[jpg1, jpg2, jpg3][i % 3], elapsed_s=3.2 + i * 1.3, info=info, frames=[], program_left_s=0.0, last_action={}),
+            [],
+        )
+    assert agent._controller is not None and agent._controller.on
+    agent.step(Observation(image=jpg_menu, elapsed_s=11.0, info=info, frames=[], program_left_s=0.0, last_action={}), [])
+    assert agent._controller is not None and not agent._controller.on and agent._controller.stopped == "scene_change"
+
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="0",
+            learned="resume",
+            plan="keep going",
+            act_line="",
+            game_index=1,
+            elapsed_s=11.4,
+            scene_hash="h",
+            code_text="keep",
+        )
+    )
+    agent.step(Observation(image=jpg1, elapsed_s=11.6, info=info, frames=[], program_left_s=0.0, last_action={}), [])
+    assert agent._controller is not None and agent._controller.on
+
+
+def test_v34_velocity_lead_fast_single_img_and_opening_repeat_escape() -> None:
+    from gga_agent.autopilot import CtlState
+    from gga_agent.dsl import compile_dsl
+    from gga_agent.vlm_client import ActorDecision
+
+    # 1. CtlTracker velocity tracking + moving_velocities() + CtlState.lead()
+    tracker = CtlTracker()
+    prev_v = None
+    cur_v = None
+    for idx, gx in enumerate((80, 100, 120, 140)):
+        prev_v = cur_v
+        cur_v = ctl_view_from_bytes(_scene_jpeg(player_xy=(40, 200), goal_xy=(gx, 120)))
+        assert cur_v is not None
+        tracker.update(cur_v, 0.2 * (idx + 1), cmd="", scene_change=False)
+
+    assert cur_v is not None
+    vel_str = tracker.moving_velocities()
+    assert "moves (+" in vel_str
+    pal = ctl_palette(cur_v, prev_v, tracker=tracker)
+    assert "velocities (/0.2s):" in pal
+
+    st = CtlState(cur_v, prev_v, {}, 0.8, 3, "", tracker=tracker)
+    foes = st.find((40, 230, 80))
+    assert foes
+    lx, ly = st.lead(foes[0], 0.2)
+    assert foes[0].x + 30 <= lx <= foes[0].x + 100
+    assert abs(ly - foes[0].y) <= 10
+    # Extreme lead horizon is clamped to <= +100 grid units
+    lx_far, _ = st.lead(foes[0], 5.0)
+    assert lx_far <= foes[0].x + 100
+
+    # 2. Moving turns > 3 with noop_streak == 0 stay 1-img fast (prev_image_bytes is None),
+    #    and static opening repeat >= 3 escapes cleanly at static_steps >= 8.
+    agent = Agent()
+    actor_calls: list[dict[str, object]] = []
+    actor_queue: list[ActorDecision] = []
+
+    class _FakeVLM:
+        configured = True
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+        actor_busy = False
+        coach_busy = False
+        enable_autopilot = True
+        coach_stateful = True
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, cur_elapsed_s: float) -> None:
+            return None
+
+        def trigger_coach(self, **kwargs: object) -> bool:
+            return True
+
+        def trigger_actor(self, **kwargs: object) -> bool:
+            actor_calls.append(dict(kwargs))
+            return True
+
+        def pop_actor_decision(self, game_index: int) -> ActorDecision | None:
+            return actor_queue.pop(0) if actor_queue else None
+
+    agent.vlm = _FakeVLM()  # type: ignore[assignment]
+    agent.actor_wait_s = 0.0
+    agent.actor_moving_wait_s = 0.0
+    agent.coach_min_gap_s = 999.0
+    info = {
+        "width": 256,
+        "height": 256,
+        "description": "Blast enemies",
+        "controls": "Click PLAY, Arrow keys",
+        "remaining_s": 500.0,
+        "fps": 20,
+        "grid_frames": 4,
+    }
+    img_a = _scene_jpeg(bg=(20, 30, 50), player_xy=(40, 128), goal_xy=(200, 128))
+    img_b = _scene_jpeg(bg=(45, 30, 50), player_xy=(180, 128), goal_xy=(60, 128))
+    for i in range(6):
+        im = img_a if i % 2 == 0 else img_b
+        agent.step(Observation(image=im, elapsed_s=0.2 * (i + 1), info=info, frames=[], program_left_s=0.0, last_action={}), [])
+    # Turn 2..3 (step_diff >= 1.2) and turn 6 (large diff / every 3rd launch) include prev;
+    # gentle moving turns outside % 3 keep 1-img speed.
+    assert len(actor_calls) == 6
+    assert actor_calls[1]["prev_image_bytes"] is not None
+    assert actor_calls[5]["prev_image_bytes"] is not None
+    img_a2 = _scene_jpeg(bg=(20, 30, 50), player_xy=(65, 128), goal_xy=(200, 128))
+    img_a3 = _scene_jpeg(bg=(20, 30, 50), player_xy=(90, 128), goal_xy=(200, 128))
+    agent.step(Observation(image=img_a2, elapsed_s=1.4, info=info, frames=[], program_left_s=0.0, last_action={}), [])
+    agent.step(Observation(image=img_a3, elapsed_s=1.6, info=info, frames=[], program_left_s=0.0, last_action={}), [])
+    assert actor_calls[-1]["prev_image_bytes"] is None
+
+    # Opening repeat escape: static screen + 3 identical repeated Actor clicks escapes by static_steps>=8
+    agent2 = Agent()
+    agent2.vlm = _FakeVLM()  # type: ignore[assignment]
+    agent2.actor_wait_s = 0.0
+    agent2.actor_moving_wait_s = 0.0
+    agent2.coach_min_gap_s = 999.0
+    modes: list[str] = []
+    for i in range(10):
+        actor_queue.append(
+            ActorDecision(
+                action=compile_dsl("click 500 500", 256, 256),  # type: ignore[arg-type]
+                summary="click 500 500",
+                game_index=1,
+                elapsed_s=0.2 * (i + 1),
+                created_wall_t=0.0,
+                latency_s=0.05,
+            )
+        )
+        act = agent2.step(Observation(image=img_a, elapsed_s=0.2 * (i + 1), info=info, frames=[], program_left_s=0.0, last_action={}), [])
+        modes.append(str((act.meta or {}).get("mode", "")))
+    assert any(m.startswith(("opener", "unstuck")) for m in modes)
+

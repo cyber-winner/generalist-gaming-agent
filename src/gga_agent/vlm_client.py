@@ -84,7 +84,7 @@ AUTOPILOT_COACH_EXT = (
     "    away = 'a' if f.x > p.x else 'd'\n"
     "    return f'hold {away}+Mouse {f.x} {f.y}'\n"
     "```\n"
-    "- CRITICAL: On menus, game-over, tutorials, strategy/artillery/network, puzzle/tile-sliding/rotation, flying/pitch/heading-rotation games (Left/Right pitch/rotate rather than X-move), road/terrain `drag` games, timed hold-to-extend bridges, platformer jump-timing, clicker/upgrade-buyer, and tower defence, ALWAYS write `CODE: none`!\n"
+    "- CRITICAL: On menus, game-over, tutorials, strategy/artillery/network, wave/base-defense/multi-unit games, puzzle/tile-sliding/rotation, flying/pitch/heading-rotation games (Left/Right pitch/rotate rather than X-move), road/terrain `drag` games, timed hold-to-extend bridges, platformer jump-timing, clicker/upgrade-buyer, and tower defence, ALWAYS write `CODE: none`!\n"
     "- No imports/while loops/comments. To resume or preserve a working controller: `CODE: keep`."
 )
 
@@ -620,39 +620,38 @@ class VLMManager:
                 # Strip probe prefixes so Actor never echoes telemetry strings as DSL commands.
                 clean_diffs = [
                     e.replace("probe:", "").replace("unstuck:", "").replace("vlm:", "")
-                    for e in effect_log[-4:]
+                    for e in effect_log[-6:]
                 ]
-                ptr_str = f"ptr={cursor_xy_999[0]},{cursor_xy_999[1]}" if cursor_xy_999 is not None else ""
+                ptr_str = f"last_ptr={cursor_xy_999[0]},{cursor_xy_999[1]} " if cursor_xy_999 is not None else ""
                 lessons_line = (
                     "lessons=" + " | ".join(reflections) + "\n"
                     if reflections
                     else ""
                 )
                 menu_line = f"{menu_hint}\n" if menu_hint else ""
-                err_line = f"last_err={last_action_err}\n" if last_action_err else ""
                 frames_hint = (
                     f"images=prev({prev_age_s:.1f}s ago) then NOW — compare what your last input changed.\n"
                     if (prev_image_bytes is not None and prev_age_s is not None)
                     else ""
                 )
                 state_txt = (
-                    f"t={elapsed_s:.1f}s left={remaining_s:.1f}s {width}x{height} {ptr_str}\n"
-                    f"keys={responsive_keys[:6]}\n"
+                    f"t={elapsed_s:.1f}s left={remaining_s:.1f}s viewport={width}x{height} {ptr_str}\n"
+                    f"effective_keys={responsive_keys[:6]}\n"
                     f"coach={coach_summary or 'none'}\n"
                     f"{lessons_line}"
                     f"{menu_line}"
-                    f"diff={clean_diffs}\n"
+                    f"diff_log={clean_diffs}\n"
                     f"{warn}"
-                    f"{err_line}"
+                    f"last_err={last_action_err or 'none'}\n"
                     f"{frames_hint}"
-                    "Next DSL:"
+                    "Next DSL command:"
                 )
                 content.append({"type": "text", "text": state_txt})
 
                 messages = [
                     {"role": "system", "content": ACTOR_SYSTEM_PROMPT},
                     # Static game brief kept at message[1] for prefix-cache hits across turns.
-                    {"role": "user", "content": f"Goal: {description[:600]}\nControls: {controls[:600]}"},
+                    {"role": "user", "content": f"Game brief:\nGoal: {description}\nControls: {controls}"},
                     {"role": "user", "content": content},
                 ]
                 raw = self._chat_text(

@@ -1,0 +1,88 @@
+# Generalist Gaming Agent (GGA)
+
+A pure-generalist real-time VLM + AutoPILOT browser gaming agent developed for the Kaggle **Generalist Gaming Agent** competition. No game-specific solvers, heuristics, or per-title branches are used anywhere in the agent.
+
+## Architecture
+
+The runtime uses a three-layer asynchronous design operating strictly on raw browser screenshots, game briefs, and control metadata:
+
+- **System 0 (`src/gga_agent/perception.py`)**: Visual telemetry (`VisualMetrics`, `compute_visual_metrics`), saliency extraction (`find_salient_targets`), normalized `0-999` grid overlays (`annotate_grid_999_jpeg`), multi-frame trails (`ScreenTrail`), and resolution-independent `MenuMemory` (`96x60` layout matching for start/menu replay).
+- **System 1 (`src/gga_agent/agent.py`, `src/gga_agent/dsl.py`, `src/gga_agent/vlm_client.py`)**: Fast non-blocking Actor querying a local OpenAI-compatible VLM server (`Intel-Qwen3.8-Flash-Next-W4A16-AutoRound` + `albucino-Qwen3-8-Flash-Next-drafter` via SGLang, with earlier iterations on Gemma-4 12B/31B) and compiling structured `0-999` DSL actions (`compile_dsl`).
+- **System 2 (`src/gga_agent/vlm_client.py`, `src/gga_agent/autopilot.py`)**: Asynchronous Thinking Coach (`AUTOPILOT_COACH_EXT`) generating strategy guidance and optional AutoPILOT visual micro-control programs (`Controller`, `trial_controller`) with effect/stagnation validation.
+- **Lifecycle & Protocol (`src/gga_agent/lifecycle.py`, `src/gga_agent/protocol_utils.py`, `src/gga_agent/gemma_server.py`)**: Episode start/reset/end-screen handling, negation-aware control parsing (`controls_mention_mouse`), opener modality checks (`_opener_or_unstuck_action`), and local inference server utilities.
+
+## Repository Layout
+
+```text
+.
+├── src/
+│   ├── agent.py                  # Submission entrypoint
+│   └── gga_agent/
+│       ├── agent.py              # Main Agent loop, MenuMemory, Actor/Coach coordination
+│       ├── autopilot.py          # AutoPILOT Controller synthesis & sandboxed execution
+│       ├── dsl.py                # 0-999 normalized action DSL parser & compiler
+│       ├── gemma_server.py       # Local VLM server wrapper / health helpers
+│       ├── lifecycle.py          # Episode lifecycle, end/start/menu transitions
+│       ├── perception.py         # VisualMetrics, ScreenTrail, MenuMemory, overlays
+│       ├── protocol_utils.py     # Control/protocol parsing (e.g. controls_mention_mouse)
+│       └── vlm_client.py         # Actor & Coach prompt construction and VLM client
+├── kaggle/
+│   ├── kernel-metadata.json      # Kaggle notebook configuration (NvidiaRtxPro6000)
+│   └── submission_runner.py      # Offline Kaggle runner + SGLang launcher + holdout evaluator
+├── scripts/
+│   ├── analyze_run.py            # Per-episode latency and lag telemetry analyzer
+│   ├── deploy_kaggle.py          # Dataset sync + Kaggle kernel push helper
+│   └── run_local.py              # Local evaluation runner
+├── tests/
+│   ├── test_agent_unit.py
+│   ├── test_autopilot.py
+│   ├── test_dsl.py
+│   └── test_gemma_server.py
+├── pyproject.toml
+├── .gitignore
+└── LICENSE
+```
+
+## Benchmark & Leaderboard Progression
+
+Measured on the 14-game offline holdout suite (unless noted) and official Kaggle Public Leaderboard submissions:
+
+| Version | Backend / Highlights | Holdout Mean (Normalized) | Kaggle Public LB |
+| :--- | :--- | :--- | :--- |
+| `v4` | Early Gemma-4-31B System 0+1+2 baseline | `0.3052` (14/14) | — |
+| `v9` | Gemma-4-31B + `0-999` DSL + reticle + Coach cooldown | `0.4331` (14/14) | `0.043` |
+| `v12` | Gemma-4-31B-QAT + fixed wait + 1-tick effect attribution | `0.6415` (6/6) | `0.114` |
+| `v18` | Gemma-4-31B tuned baseline | `0.4106` (14/14) | — |
+| `v19` | `Qwen3.8-Flash-Next` + MTP drafter + AutoPILOT (`1500` think) | `0.3978` (14/14) | `0.126` |
+| `v28` | `Qwen3.8` + AutoPILOT + loop/idle/2x-death guards | `0.4181` (14/14) | `0.141` |
+| `v29` | Best offline 14g & Public LB baseline (`send_prev` + `0.25/0.12` wait) | **`0.4501`** (14/14) | **`0.156`** |
+| `v34` | AutoPILOT + `s.lead()` trajectory tuning | `0.3831` (14/14) | — |
+| `v36` | Menu hints + `CODE: none` flying/rotation guard + `800px` test | `0.3847` (14/14) | — |
+| `v38` | `MenuMemory` instant click replay + `1024px` + rich Actor prompt | `0.3363` (14/14) | — |
+| `v39` | `v29` prompt/cadence/think core + `MenuMemory` + negation/opener guards | In progress on Kaggle | Pending |
+
+## Version History Note
+
+Git tags `v4` through `v19` and `v21` through `v39` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and the active workspace (`v39`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
+
+## Setup & Local Usage
+
+Requires Python `3.12` (see `pyproject.toml`):
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -e . pytest
+pytest -v
+```
+
+Syntax check and Kaggle deployment:
+
+```bash
+python -m py_compile kaggle/submission_runner.py src/gga_agent/*.py
+python scripts/deploy_kaggle.py
+```
+
+## License
+
+Released under the [MIT License](LICENSE).

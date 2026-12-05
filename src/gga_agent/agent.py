@@ -672,11 +672,11 @@ class Agent:
             last_err = str(obs.last_action.get("error", "refused"))
         rep_count, last_dsl = self._vlm_repeat_streak(state)
         next_launch = self._actor_launches + 1
-        # Attach previous frame only during initial orientation or right after a no-op so moving turns stay 1-img fast.
+        # Attach previous frame when starting gameplay, after no-ops, on large diffs, or every 3rd launch (v29 motion sense).
         send_prev = (
             self._prev_raw_jpeg is not None
             and step_diff >= 1.2
-            and (state.turn <= 3 or state.noop_streak >= 1)
+            and (state.turn <= 6 or state.noop_streak >= 1 or step_diff >= 6.0 or (next_launch % 3 == 0))
         )
         cursor_xy_999 = (
             px_to_grid_999(
