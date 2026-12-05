@@ -257,7 +257,7 @@ class CoachAdvice:
 class CoachConvo:
     """Per-game stateful Coach conversation preserving reasoning prefix for KV reuse."""
 
-    def __init__(self, trim_tokens: int = 16000, keep_pairs: int = 3) -> None:
+    def __init__(self, trim_tokens: int = 8000, keep_pairs: int = 2) -> None:
         self.trim_tokens = trim_tokens
         self.keep_pairs = keep_pairs
         self.messages: list[dict[str, Any]] = []

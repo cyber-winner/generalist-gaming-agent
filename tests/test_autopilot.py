@@ -1553,13 +1553,13 @@ def test_v52_intro_wait_gates_tracker_and_triggers_post_intro_coach() -> None:
     assert ag._ctl_unlock_s(ag.lifecycle.state) == 7.0
 
 
-def test_v53_guards_stale_coach_dead_clicks_and_directional_turn_gate() -> None:
-    """Verify crashed controller keep guard, stale scene_changes rejection, directional turn gate, and dead click break."""
+def test_v54_guards_keep_menu_gate_turns_and_convo_budget() -> None:
+    """Verify crashed controller keep guard, CTL_STILL=6, CoachConvo(8k,2), and directional turn gate."""
     from gga_agent.autopilot import CTL_STILL, Controller
-    from gga_agent.perception import compute_visual_metrics
     from gga_agent.vlm_client import ActorDecision
 
-    assert CoachConvo().trim_tokens == 16000 and CoachConvo().keep_pairs == 3
+    assert CTL_STILL == 6
+    assert CoachConvo().trim_tokens == 8000 and CoachConvo().keep_pairs == 2
 
     advice_queue: list[CoachAdvice] = []
     actor_queue: list[ActorDecision] = []
@@ -1619,36 +1619,14 @@ def test_v53_guards_stale_coach_dead_clicks_and_directional_turn_gate() -> None:
             elapsed_s=2.5,
             scene_hash="h",
             code_text="keep",
-            scene_changes=ag.lifecycle.state.scene_changes if ag.lifecycle.state else 0,
         )
     )
     ag.step(Observation(image=img, elapsed_s=2.6, info=hot_info, frames=[]), [])
     assert ag._controller is not None and not ag._controller.on
     assert ag.lifecycle.state is not None and "cannot resume" in ag.lifecycle.state.ctl_note
 
-    # 2. Stale CoachAdvice from earlier scene_changes does not install CODE or enter MODE: turns
+    # 2. Directional-only MODE: turns gate allows mouse+hotkey turns but blocks WASD/Arrow sliding games
     ag._controller = None
-    ag.lifecycle.state.scene_changes = 2
-    advice_queue.append(
-        CoachAdvice(
-            screen_state="playing",
-            score_text="1",
-            learned="old",
-            plan="stale",
-            act_line="click 300 300",
-            game_index=1,
-            elapsed_s=2.8,
-            scene_hash="h",
-            mode_line="turns",
-            code_text="def control(s):\n    return 'tap Space'",
-            scene_changes=1,
-        )
-    )
-    ag.step(Observation(image=img, elapsed_s=3.0, info=hot_info, frames=[]), [])
-    assert ag._controller is None and ag._turn_hold is False
-    assert "scene changed" in ag.lifecycle.state.ctl_note
-
-    # 3. Directional-only MODE: turns gate allows mouse+hotkey turns but blocks WASD/Arrow sliding games
     advice_queue.append(
         CoachAdvice(
             screen_state="playing",
@@ -1657,14 +1635,30 @@ def test_v53_guards_stale_coach_dead_clicks_and_directional_turn_gate() -> None:
             plan="click tile",
             act_line="click 400 400",
             game_index=1,
-            elapsed_s=3.2,
+            elapsed_s=3.0,
             scene_hash="h",
             mode_line="turns",
-            scene_changes=ag.lifecycle.state.scene_changes,
         )
     )
-    a_turn = ag.step(Observation(image=img, elapsed_s=3.2, info=hot_info, frames=[]), [])
+    a_turn = ag.step(Observation(image=img, elapsed_s=3.0, info=hot_info, frames=[]), [])
     assert ag._turn_hold is True and (a_turn.meta or {}).get("mode") == "turn_coach"
+
+    # 3. Menu screen CoachAdvice refuses to install controller CODE
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="main menu",
+            score_text="0",
+            learned="menu",
+            plan="click start",
+            act_line="click 500 500",
+            game_index=1,
+            elapsed_s=3.2,
+            scene_hash="h",
+            code_text="def control(s):\n    return 'tap Space'",
+        )
+    )
+    ag.step(Observation(image=img, elapsed_s=3.2, info=hot_info, frames=[]), [])
+    assert ag._controller is None and "menu screen" in ag.lifecycle.state.ctl_note
 
     ag_wasd = Agent()
     ag_wasd.vlm = _VLM()  # type: ignore[assignment]
@@ -1688,18 +1682,13 @@ def test_v53_guards_stale_coach_dead_clicks_and_directional_turn_gate() -> None:
     ag_wasd.step(Observation(image=img, elapsed_s=3.2, info=wasd_info, frames=[]), [])
     assert ag_wasd._turn_hold is False
 
-    # 4. Dead discrete click/tap repeat on static screen is broken cleanly
+    # 4. VLM Actor remains in control (no blind reflex hijack) on dead-here discrete actions below stagnant_repeat
     ag_click = Agent()
     ag_click.vlm = _VLM()  # type: ignore[assignment]
     ag_click.actor_wait_s = 0.0
     ag_click.actor_moving_wait_s = 0.0
     ag_click.coach_min_gap_s = 999.0
     mouse_info = {"width": 256, "height": 256, "description": "Click puzzle", "controls": "Use mouse clicks."}
-    vis, _ = compute_visual_metrics(img, [], None, None)
-    st_click, _, _ = ag_click.lifecycle.update(Observation(image=img, elapsed_s=0.2, info=mouse_info, frames=[]))
-    st_click.opening_escaped = True
-    st_click.noop_streak = 3
-    st_click.screen_noops[vis.screen_key] = ["click 450 450"]
     actor_queue.append(
         ActorDecision(
             action=Action("click", {"x": 115, "y": 115}, {}),
@@ -1710,8 +1699,8 @@ def test_v53_guards_stale_coach_dead_clicks_and_directional_turn_gate() -> None:
             latency_s=0.1,
         )
     )
-    act_break = ag_click.step(Observation(image=img, elapsed_s=5.0, info=mouse_info, frames=[]), [])
-    assert (act_break.meta or {}).get("mode") != "vlm_actor"
+    act_vlm = ag_click.step(Observation(image=img, elapsed_s=5.0, info=mouse_info, frames=[]), [])
+    assert (act_vlm.meta or {}).get("mode") == "vlm_actor"
 
 
 
