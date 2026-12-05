@@ -241,6 +241,26 @@ def compile_dsl(
             steps.append({"keys": [], "buttons": [], "duration_ms": max(50, min(MAX_HOLD_MS, ms))})
             end_release_needed = False
 
+        elif cmd == "scroll" and len(args) >= 2 and _is_num(args[0]) and _is_num(args[1]):
+            px, py = _grid_to_px(float(args[0]), float(args[1]), width, height, crop_box)
+            dy_val = int(round(float(args[2]))) if len(args) >= 3 and _is_num(args[2]) else 300
+            dy_val = max(-3000, min(3000, dy_val or 300))
+            if len(clauses) == 1:
+                return Action("scroll", {"x": px, "y": py, "dx": 0, "dy": dy_val}, meta or {})
+            steps.append({"x": px, "y": py, "duration_frames": 1})
+            skey = "PageDown" if dy_val >= 0 else "PageUp"
+            steps.append({"keys": [skey], "x": px, "y": py, "duration_frames": 2})
+            steps.append({"keys": [], "buttons": [], "duration_frames": 1})
+            end_release_needed = False
+
+        elif cmd == "clear":
+            steps.append({"keys": ["Control", "a"], "duration_frames": 2})
+            steps.append({"keys": [], "buttons": [], "duration_frames": 1})
+            for _ in range(4):
+                steps.append({"keys": ["Backspace"], "duration_frames": 1})
+                steps.append({"keys": [], "buttons": [], "duration_frames": 1})
+            end_release_needed = False
+
         elif cmd == "release":
             steps.append({"keys": [], "buttons": [], "duration_frames": 1})
             end_release_needed = False

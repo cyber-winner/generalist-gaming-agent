@@ -33,6 +33,8 @@ _DSL_GRAMMAR = (
     "  hold Mouse X Y [MS]      move to X Y and hold left button MS ms (releases at end)\n"
     "  hold d+Mouse X Y [MS]    move to X Y and hold key+left button\n"
     "  wait MS                  idle MS\n"
+    "  scroll X Y DY            scroll wheel at X Y (DY>0 down, DY<0 up)\n"
+    "  clear                    clear focused text box\n"
     "  type TEXT                type text\n"
     "Chain with ';', e.g. `hold d 400; hold d+Space 400` or `hold a+ArrowLeft 600; tap Space 1`. "
     "Never prepend `move X Y` to `click`/`hold Mouse` at the same coords. Never write 'KEY', 'KEYS', or 'release'."
@@ -252,6 +254,18 @@ class CoachAdvice:
     reflect_line: str = ""
     mode_line: str = ""
     scene_changes: int | None = None
+
+
+def _format_brief(description: str, controls: str, title: str = "", genre: str = "") -> str:
+    """Build brief header including title/genre when supplied by the harness."""
+    lines: list[str] = []
+    if title:
+        lines.append(f"Title: {title}")
+    if genre:
+        lines.append(f"Genre: {genre}")
+    lines.append(f"Goal: {description}")
+    lines.append(f"Controls: {controls}")
+    return "\n".join(lines)
 
 
 class CoachConvo:
@@ -493,8 +507,8 @@ class VLMManager:
         if use_think and (not out or choice.get("finish_reason") == "length" or "SCREEN" not in out.upper()):
             fb_user = json.loads(json.dumps(user_msg))
             fb_user["content"][-1]["text"] += (
-                f"\n\nANALYSIS SO FAR:\n{thought[-2500:]}\n"
-                "Reply concisely now starting with SCREEN:, SCORE:, LEARNED:, PLAN:, ACT:"
+                f"\n\nANALYSIS SO FAR (unfinished):\n{thought[-3000:]}\n"
+                "Reply concisely now starting with SCREEN:, SCORE:, LEARNED:, PLAN:, MODE:, ACT:"
                 + (", CODE:" if self.enable_autopilot else ".")
             )
             fb_msgs = [{"role": "system", "content": sys_prompt}] + hist + [fb_user]
@@ -502,8 +516,10 @@ class VLMManager:
                 {
                     "model": self.coach_model,
                     "messages": fb_msgs,
-                    "max_tokens": self.coach_max_tokens,
+                    "max_tokens": max(220, self.coach_max_tokens),
                     "temperature": 0.0,
+                    "top_p": 1.0,
+                    "top_k": 1,
                     "chat_template_kwargs": {"enable_thinking": False, "preserve_thinking": True},
                 },
                 max(self.coach_timeout_s, 20.0),
@@ -587,6 +603,8 @@ class VLMManager:
         reflections: list[str] | None = None,
         cycle_warning: str = "",
         menu_hint: str = "",
+        title: str = "",
+        genre: str = "",
     ) -> bool:
         if not self.check_ready():
             return False
@@ -607,9 +625,12 @@ class VLMManager:
                     crop_box=crop_box,
                 )
                 content: list[dict[str, Any]] = []
+                frame_hint = ""
                 if prev_image_bytes is not None:
                     prev_jpg = annotate_grid_999_jpeg(prev_image_bytes, max_side=512, quality=72, crop_box=crop_box)
                     content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(prev_jpg)}})
+                    age_lbl = f"{prev_age_s:.1f}s ago" if prev_age_s is not None else "earlier"
+                    frame_hint = f"First image: {age_lbl}; last image: NOW (use NOW for coords).\n"
                 content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(grid_jpg)}})
 
                 warns: list[str] = []
@@ -651,6 +672,7 @@ class VLMManager:
                 )
                 menu_line = f"{menu_hint}\n" if menu_hint else ""
                 state_txt = (
+                    f"{frame_hint}"
                     f"t={elapsed_s:.1f}s left={remaining_s:.1f}s viewport={width}x{height} {ptr_str}\n"
                     f"effective_keys={responsive_keys[:6]}\n"
                     f"coach={coach_summary or 'none'}\n"
@@ -666,7 +688,7 @@ class VLMManager:
                 messages = [
                     {"role": "system", "content": ACTOR_SYSTEM_PROMPT},
                     # Static game brief kept at message[1] for prefix-cache hits across turns.
-                    {"role": "user", "content": f"Game brief:\nGoal: {description}\nControls: {controls}"},
+                    {"role": "user", "content": f"Game brief:\n{_format_brief(description, controls, title, genre)}"},
                     {"role": "user", "content": content},
                 ]
                 raw = self._chat_text(
@@ -727,6 +749,10 @@ class VLMManager:
         cycle_warning: str = "",
         turn_note: str = "",
         scene_changes: int = 0,
+        title: str = "",
+        genre: str = "",
+        score_history: list[tuple[float, str]] | None = None,
+        remaining_s: float | None = None,
     ) -> bool:
         if not self.check_ready():
             return False
@@ -738,24 +764,33 @@ class VLMManager:
 
         def _worker() -> None:
             try:
-                raw_imgs = list(images[-2:])
+                raw_imgs = list(images[-3:])
                 if big_before_frame is not None and raw_imgs:
                     raw_imgs = [big_before_frame[1]] + raw_imgs
                 content: list[dict[str, Any]] = []
                 for idx, raw_jpg in enumerate(raw_imgs):
-                    max_s = 1024 if idx == len(raw_imgs) - 1 else 512
+                    max_s = 1024 if idx == len(raw_imgs) - 1 else 640
                     ann = annotate_grid_999_jpeg(raw_jpg, max_side=max_s, quality=85, crop_box=crop_box)
                     content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(ann)}})
                 diff_note = ""
                 if (self.enable_autopilot or self.coach_stateful) and len(images) >= 2:
-                    diff_jpg = make_diff_image_jpeg(images[-2], images[-1], crop_box=crop_box)
+                    diff_jpg = make_diff_image_jpeg(
+                        images[-2],
+                        images[-1],
+                        crop_box=crop_box,
+                        max_side=896,
+                        quality=85,
+                        draw_grid=True,
+                    )
                     if diff_jpg is not None:
                         content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(diff_jpg)}})
                         age_txt = f" ({prev_age_s:.1f}s ago -> NOW)" if prev_age_s is not None else ""
-                        diff_note = f"\nLast image highlights changed pixels{age_txt} in color on dark grey."
+                        diff_note = f"\nLast image highlights changed pixels{age_txt} in color on dark grey (with 0-999 grid)."
                 if big_before_frame is not None:
                     diff_note += f"\nFirst image is frame at t={big_before_frame[0]:.1f}s right before scene change."
                 extra_blocks: list[str] = []
+                if score_history:
+                    extra_blocks.append("Scores: " + ", ".join(f"{t:.0f}s={s}" for t, s in score_history[-6:]))
                 if reflections:
                     extra_blocks.append("LESSONS (apply these changes on retry):\n- " + "\n- ".join(reflections))
                 if cycle_warning:
@@ -778,8 +813,9 @@ class VLMManager:
                     if (self.enable_autopilot and not allow_code)
                     else ""
                 )
+                rem_str = f" left={float(remaining_s):.0f}s" if remaining_s is not None else ""
                 state_txt = (
-                    f"t={elapsed_s:.1f}s viewport={width}x{height}\n"
+                    f"t={elapsed_s:.1f}s{rem_str} viewport={width}x{height}\n"
                     f"probed_keys={probe_report}\n"
                     f"recent_effects={effect_log[-10:]}\n"
                     f"prev_notes={prev_notes or 'none'}{extra_str}{diff_note}{warmup_note}"
@@ -788,7 +824,7 @@ class VLMManager:
                 sys_prompt = (
                     AUTOPILOT_COACH_PROMPT if self.enable_autopilot else COACH_SYSTEM_PROMPT
                 )
-                brief_text = f"Goal: {description}\nControls: {controls}"
+                brief_text = _format_brief(description, controls, title, genre)
                 head_summary = f"{brief_text}\nNotes: {prev_notes or 'none'}"
                 raw = self._chat_coach(sys_prompt, brief_text, content, head_summary, allow_think=allow_think)
                 if raw:

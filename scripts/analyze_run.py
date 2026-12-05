@@ -143,6 +143,13 @@ def main() -> int:
 
     if kind == "sample":
         analyze_sample_run(args.run_dir)
+    elif (args.run_dir / "holdout_results").is_dir() or (args.run_dir / "sample_results").is_dir():
+        h_dir = args.run_dir / "holdout_results"
+        s_dir = args.run_dir / "sample_results"
+        if h_dir.is_dir() and list(h_dir.glob("*.json")):
+            analyze_holdout_run(h_dir)
+        if s_dir.is_dir() and list(s_dir.glob("*/episode.json")):
+            analyze_sample_run(s_dir)
     else:
         analyze_holdout_run(args.run_dir)
     return 0

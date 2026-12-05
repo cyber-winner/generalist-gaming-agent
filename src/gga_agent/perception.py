@@ -270,27 +270,55 @@ def annotate_grid_999_jpeg(
         scale = min(1.0, max_side / max(1, max(w, h)))
         nw, nh = max(32, int(round(w * scale))), max(32, int(round(h * scale)))
         canvas = work.resize((nw, nh), Image.Resampling.BILINEAR) if (nw, nh) != (w, h) else work
-        draw = ImageDraw.Draw(canvas)
-        for val in range(100, 1000, 100):
-            gx = int(round(nw * val / 999.0))
-            gy = int(round(nh * val / 999.0))
-            draw.line([(gx, 0), (gx, nh)], fill=(235, 80, 210), width=1)
-            draw.line([(0, gy), (nw, gy)], fill=(235, 80, 210), width=1)
-            draw.rectangle([(gx + 1, 1), (gx + 24, 12)], fill=(15, 15, 20))
-            draw.text((gx + 2, 1), str(val), fill=(255, 220, 80))
-            draw.rectangle([(1, gy + 1), (24, gy + 12)], fill=(15, 15, 20))
-            draw.text((2, gy + 1), str(val), fill=(255, 220, 80))
-        if cursor_xy_999 is not None:
-            cx = max(0, min(nw - 1, int(round(nw * max(0, min(999, cursor_xy_999[0])) / 999.0))))
-            cy = max(0, min(nh - 1, int(round(nh * max(0, min(999, cursor_xy_999[1])) / 999.0))))
-            r = 8
-            draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], outline=(0, 0, 0), width=3)
-            draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], outline=(0, 245, 255), width=2)
-            draw.line([(cx - r - 3, cy), (cx + r + 3, cy)], fill=(0, 245, 255), width=2)
-            draw.line([(cx, cy - r - 3), (cx, cy + r + 3)], fill=(0, 245, 255), width=2)
+        canvas = _apply_grid_999(canvas, cursor_xy_999=cursor_xy_999)
         buf = io.BytesIO()
         canvas.save(buf, format="JPEG", quality=quality)
         return buf.getvalue()
+
+
+_GRID_LAYER_CACHE: dict[tuple[int, int], Image.Image] = {}
+
+
+def _get_grid_layer(nw: int, nh: int) -> Image.Image:
+    """Build or fetch cached RGBA 0-999 magenta coordinate overlay for resolution (nw, nh)."""
+    key = (nw, nh)
+    cached = _GRID_LAYER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(_GRID_LAYER_CACHE) >= 8:
+        _GRID_LAYER_CACHE.pop(next(iter(_GRID_LAYER_CACHE)))
+    layer = Image.new("RGBA", (nw, nh), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    for val in range(100, 1000, 100):
+        gx = int(round(nw * val / 999.0))
+        gy = int(round(nh * val / 999.0))
+        draw.line([(gx, 0), (gx, nh)], fill=(235, 80, 210, 165), width=1)
+        draw.line([(0, gy), (nw, gy)], fill=(235, 80, 210, 165), width=1)
+        draw.rectangle([(gx + 1, 1), (gx + 24, 12)], fill=(15, 15, 20, 220))
+        draw.text((gx + 2, 1), str(val), fill=(255, 220, 80, 245))
+        draw.rectangle([(1, gy + 1), (24, gy + 12)], fill=(15, 15, 20, 220))
+        draw.text((2, gy + 1), str(val), fill=(255, 220, 80, 245))
+    _GRID_LAYER_CACHE[key] = layer
+    return layer
+
+
+def _apply_grid_999(
+    canvas: Image.Image,
+    cursor_xy_999: tuple[int, int] | None = None,
+) -> Image.Image:
+    """Composite cached 0-999 coordinate grid and optional cyan cursor reticle onto RGB image."""
+    nw, nh = canvas.size
+    out = Image.alpha_composite(canvas.convert("RGBA"), _get_grid_layer(nw, nh)).convert("RGB")
+    if cursor_xy_999 is not None:
+        draw = ImageDraw.Draw(out)
+        cx = max(0, min(nw - 1, int(round(nw * max(0, min(999, cursor_xy_999[0])) / 999.0))))
+        cy = max(0, min(nh - 1, int(round(nh * max(0, min(999, cursor_xy_999[1])) / 999.0))))
+        r = 8
+        draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], outline=(0, 0, 0), width=3)
+        draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], outline=(0, 245, 255), width=2)
+        draw.line([(cx - r - 3, cy), (cx + r + 3, cy)], fill=(0, 245, 255), width=2)
+        draw.line([(cx, cy - r - 3), (cx, cy + r + 3)], fill=(0, 245, 255), width=2)
+    return out
 
 
 def make_diff_image_jpeg(
@@ -299,8 +327,9 @@ def make_diff_image_jpeg(
     crop_box: tuple[int, int, int, int] | None = None,
     eps: int = 24,
     min_share: float = 0.0005,
-    max_side: int = 512,
-    quality: int = 80,
+    max_side: int = 896,
+    quality: int = 85,
+    draw_grid: bool = True,
 ) -> bytes | None:
     """Highlight pixels that changed between prev and cur in full color over darkened grey."""
     try:
@@ -328,12 +357,19 @@ def make_diff_image_jpeg(
     out = (b.mean(axis=2, keepdims=True).repeat(3, axis=2) * 0.18 + 12.0).astype(np.uint8)
     out[mask] = b[mask].astype(np.uint8)
     vis = Image.fromarray(out)
+    side = max(vis.size)
+    if crop_box is not None and side < 448:
+        k = min(3, -(-448 // max(1, side)))
+        if k > 1:
+            vis = vis.resize((vis.width * k, vis.height * k), Image.Resampling.NEAREST)
     scale = min(1.0, max_side / max(1, max(vis.size)))
     if scale < 1.0:
         vis = vis.resize(
             (max(32, int(round(vis.width * scale))), max(32, int(round(vis.height * scale)))),
             Image.Resampling.BILINEAR,
         )
+    if draw_grid:
+        vis = _apply_grid_999(vis)
     buf = io.BytesIO()
     vis.save(buf, format="JPEG", quality=quality)
     return buf.getvalue()

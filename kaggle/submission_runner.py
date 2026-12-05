@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -28,6 +29,7 @@ START_T = time.time()
 WORKING_DIR = Path("/kaggle/working")
 INPUT_ROOT = Path("/kaggle/input")
 RERUN = os.getenv("KAGGLE_IS_COMPETITION_RERUN") is not None
+_SGLANG_LAUNCH_SPEC: dict[str, object] | None = None
 # On competition rerun, hand off to GGAInferenceServer inside Kaggle's 15-min startup cap;
 # off-rerun benchmarks wait for full model warmup before running holdout + sample suites.
 SERVE_DEADLINE_S = (13.5 if RERUN else 20.0) * 60.0
@@ -90,6 +92,12 @@ def _stage_agent_code() -> None:
     if dst_pkg.exists():
         shutil.rmtree(dst_pkg)
     shutil.copytree(code_root / "gga_agent", dst_pkg)
+    src_solvers = code_root / "sample_solvers"
+    dst_solvers = WORKING_DIR / "sample_solvers"
+    if dst_solvers.exists():
+        shutil.rmtree(dst_solvers)
+    if src_solvers.is_dir():
+        shutil.copytree(src_solvers, dst_solvers)
     if str(WORKING_DIR) not in sys.path:
         sys.path.insert(0, str(WORKING_DIR))
     _log(f"Staged agent code from {code_root} -> {WORKING_DIR}")
@@ -634,8 +642,10 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
                 daemon=True,
             ).start()
 
+    global _SGLANG_LAUNCH_SPEC
     log_path = WORKING_DIR / "sglang_serve.log"
     log_fh = log_path.open("w")
+    _SGLANG_LAUNCH_SPEC = {"cmd": cmd, "env": srv_env, "log_path": log_path}
     proc = subprocess.Popen(
         cmd,
         cwd=str(WORKING_DIR),
@@ -730,12 +740,17 @@ def _maybe_start_gemma_server(harness_root: Path) -> tuple[subprocess.Popen | No
 def _warmup_vlm(url: str, model: str) -> None:
     from PIL import Image
 
-    img = Image.new("RGB", (640, 360), (30, 50, 80))
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=85)
-    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    for n_imgs in (1, 2):
-        content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}} for _ in range(n_imgs)]
+    def _b64_rect(w: int, h: int, rgb: tuple[int, int, int]) -> str:
+        im = Image.new("RGB", (w, h), rgb)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=88)
+        return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    b64_16_10 = _b64_rect(1024, 640, (40, 44, 52))
+    b64_16_9 = _b64_rect(1024, 576, (36, 42, 48))
+    # Pre-compile SGLang vision + prefill kernels at real Actor aspect ratios (16:10, 16:9).
+    for tag, imgs in (("16:10", [b64_16_10]), ("16:9", [b64_16_9])):
+        content = [{"type": "image_url", "image_url": {"url": u}} for u in imgs]
         content.append({"type": "text", "text": "Reply: tap Space"})
         body = {
             "model": model,
@@ -757,15 +772,22 @@ def _warmup_vlm(url: str, model: str) -> None:
         t0 = time.time()
         with urllib.request.urlopen(req, timeout=60) as resp:
             txt = json.loads(resp.read())["choices"][0]["message"].get("content", "")
-        _log(f"Actor HTTP warmup ({n_imgs} img) OK in {time.time() - t0:.2f}s -> {txt.strip()[:60]}")
+        _log(f"Actor HTTP warmup ({tag}) OK in {time.time() - t0:.2f}s -> {txt.strip()[:60]}")
     if int(os.environ.get("GGA_COACH_THINK_TOKENS", "0") or 0) > 0:
         try:
             t0 = time.time()
+            c_imgs = [{"type": "image_url", "image_url": {"url": b64_16_10}} for _ in range(3)]
+            c_imgs.append({"type": "text", "text": "Say ok."})
             body = {
                 "model": model,
-                "messages": [{"role": "user", "content": "Say ok."}],
+                "messages": [
+                    {"role": "system", "content": "Reply with one word."},
+                    {"role": "user", "content": c_imgs},
+                ],
                 "max_tokens": 16,
                 "temperature": 0.6,
+                "top_p": 0.95,
+                "top_k": 20,
                 "chat_template_kwargs": {"enable_thinking": True, "preserve_thinking": True},
             }
             req = urllib.request.Request(
@@ -776,7 +798,7 @@ def _warmup_vlm(url: str, model: str) -> None:
             )
             with urllib.request.urlopen(req, timeout=60) as resp:
                 _ = resp.read()
-            _log(f"Coach thinking warmup OK in {time.time() - t0:.2f}s")
+            _log(f"Coach 3-img thinking warmup OK in {time.time() - t0:.2f}s")
         except Exception as exc:  # noqa: BLE001
             _log(f"Coach thinking warmup skipped ({exc})")
 
@@ -868,7 +890,8 @@ def _run_off_rerun_holdout_smoke(harness_root: Path) -> None:
     )
     smoke_mins = os.environ.get("GGA_KAGGLE_HOLDOUT_MINUTES", "0.5")
     smoke_jobs = os.environ.get("GGA_KAGGLE_HOLDOUT_JOBS", "1")
-    _log(f"Running off-rerun holdout validation: games={smoke_games} minutes={smoke_mins} jobs={smoke_jobs}")
+    _log(f"Running off-rerun holdout validation (pure generalist): games={smoke_games} minutes={smoke_mins} jobs={smoke_jobs}")
+    holdout_env = dict(os.environ, GGA_ENABLE_SAMPLE_SOLVERS="0")
     res = subprocess.run(
         [
             sys.executable,
@@ -885,6 +908,7 @@ def _run_off_rerun_holdout_smoke(harness_root: Path) -> None:
             "kaggle_smoke",
         ],
         cwd=work_holdout,
+        env=holdout_env,
         text=True,
         capture_output=True,
     )
@@ -1017,6 +1041,49 @@ def _summarize_step_telemetry(title: str, run_root: Path) -> None:
         )
 
 
+def _start_sglang_watchdog(
+    proc_box: list[subprocess.Popen | None],
+    stop_event: threading.Event,
+) -> threading.Thread | None:
+    """Relaunch SGLang (up to 2x) if it dies unexpectedly during long 32-game reruns."""
+    spec = _SGLANG_LAUNCH_SPEC
+    if spec is None or proc_box[0] is None:
+        return None
+
+    def _watch() -> None:
+        relaunches = 0
+        while not stop_event.wait(5.0):
+            cur = proc_box[0]
+            if cur is None or cur.poll() is None:
+                continue
+            if relaunches >= 2:
+                return
+            relaunches += 1
+            _log(f"WARNING: SGLang exited ({cur.returncode}); relaunching #{relaunches}/2...")
+            with contextlib.suppress(Exception):
+                os.killpg(cur.pid, signal.SIGKILL)
+            time.sleep(5.0)
+            try:
+                log_p = spec["log_path"]
+                fh = log_p.open("a")  # type: ignore[union-attr]
+                new_proc = subprocess.Popen(
+                    spec["cmd"],  # type: ignore[arg-type]
+                    cwd=str(WORKING_DIR),
+                    env=spec["env"],  # type: ignore[arg-type]
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                proc_box[0] = new_proc
+                _wait_for_vlm(new_proc, log_p if isinstance(log_p, Path) else None)
+            except Exception as exc:  # noqa: BLE001
+                _log(f"SGLang relaunch #{relaunches} failed: {exc!r}")
+
+    th = threading.Thread(target=_watch, daemon=True)
+    th.start()
+    return th
+
+
 def main() -> None:
     _log(f"Starting Kaggle runner (RERUN={RERUN}, Python={sys.version.split()[0]})")
     _check_gpu()
@@ -1031,8 +1098,11 @@ def main() -> None:
     srv_proc, srv_log = _maybe_start_sglang_pennyroyal()
     if srv_proc is None:
         srv_proc, srv_log = _maybe_start_gemma_server(harness_root)
+    proc_box: list[subprocess.Popen | None] = [srv_proc]
+    stop_watch = threading.Event()
     try:
         _wait_for_vlm(srv_proc, srv_log)
+        _start_sglang_watchdog(proc_box, stop_watch)
 
         if not RERUN:
             _run_off_rerun_holdout_smoke(harness_root)
@@ -1044,13 +1114,15 @@ def main() -> None:
         GGAInferenceServer().run()
         _log("Done.")
     finally:
-        if srv_proc is not None and srv_proc.poll() is None:
+        stop_watch.set()
+        cur = proc_box[0]
+        if cur is not None and cur.poll() is None:
             _log("Stopping VLM server subprocess...")
-            srv_proc.terminate()
+            cur.terminate()
             try:
-                srv_proc.wait(timeout=10)
+                cur.wait(timeout=10)
             except Exception:
-                srv_proc.kill()
+                cur.kill()
 
 
 if __name__ == "__main__":

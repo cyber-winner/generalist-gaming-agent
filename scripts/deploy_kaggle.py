@@ -40,6 +40,12 @@ def sync_dataset(args: argparse.Namespace) -> int:
         DIST_DATASET / "gga_agent",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
+    if (SRC_DIR / "sample_solvers").is_dir():
+        shutil.copytree(
+            SRC_DIR / "sample_solvers",
+            DIST_DATASET / "sample_solvers",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
 
     meta = {
         "title": "GGA Agent Code",

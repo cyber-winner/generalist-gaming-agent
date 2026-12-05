@@ -70,3 +70,15 @@ def test_dsl_drops_opposing_keys_and_handles_ms_tap() -> None:
     assert key_echo is not None
     assert key_echo.params["steps"][0]["keys"] == ["Space"]
     assert key_echo.params["steps"][2]["keys"] == ["ArrowRight"]
+
+
+def test_dsl_scroll_and_clear() -> None:
+    scr = compile_dsl("scroll 500 500 300", 800, 600)
+    assert scr is not None and scr.tool == "scroll"
+    assert scr.params["dy"] == 300
+    validate(scr.tool, scr.params, 800, 600)
+
+    clr_seq = compile_dsl("clear; type hello", 800, 600)
+    assert clr_seq is not None and clr_seq.tool == "sequence"
+    assert clr_seq.params["steps"][0]["keys"] == ["Control", "a"]
+    validate(clr_seq.tool, clr_seq.params, 800, 600)

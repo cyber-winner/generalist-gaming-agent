@@ -29,6 +29,7 @@ from .dsl import compile_dsl, has_opposing_dirs
 from .lifecycle import GameState, LifecycleTracker, ProbeRecord
 from .perception import (
     MenuMemory,
+    ScreenTrail,
     VisualMetrics,
     compute_visual_metrics,
     find_salient_targets,
@@ -37,6 +38,12 @@ from .perception import (
 )
 from .protocol_utils import build_sequence, make_click_sequence
 from .vlm_client import VLMManager
+
+_DEATH_RE = re.compile(
+    r"game ?over|you (died|lose|lost)|try again|retry|continue\?|restart|level failed|failed|"
+    r"lost a life|life lost|crash|dead|killed|out of (lives|time)",
+    re.I,
+)
 
 _MENU_SCREEN_RE = re.compile(
     r"title|main menu|start menu|pause menu|game menu|menu screen|on the menu|"
@@ -83,6 +90,8 @@ class Agent:
         self.coach_min_gap_s = float(os.environ.get("GGA_COACH_MIN_GAP_S", "12.0"))
         self.ctl_min_elapsed_s = float(os.environ.get("GGA_CTL_MIN_ELAPSED_S", "0.0"))
         self._prev_raw_jpeg: bytes | None = None
+        self._frame_history: collections.deque[tuple[float, bytes]] = collections.deque(maxlen=48)
+        self._screen_trail = ScreenTrail()
         self._last_opener_tried: str | None = None
         self._active_opener_tried: str | None = None
         self._opener_idx: int = 0
@@ -303,6 +312,16 @@ class Agent:
             return
         state.coach_goal = adv.plan
         state.coach_notes = f"[{adv.screen_state} | score={adv.score_text}] LEARNED: {adv.learned} | PLAN: {adv.plan}"
+        sc = (adv.score_text or "").strip()
+        if sc and sc != "?" and (not state.score_history or state.score_history[-1][1] != sc):
+            state.score_history.append((obs.elapsed_s, sc[:24]))
+            if len(state.score_history) > 6:
+                del state.score_history[:-6]
+        rf = (getattr(adv, "reflect_line", "") or "").strip().strip("\"'")[:200]
+        if rf and not re.match(r"(?i)^(none|n/?a|-|no\b|nothing)", rf) and rf not in state.reflections:
+            state.reflections.append(rf)
+            if len(state.reflections) > 3:
+                del state.reflections[:-3]
         if _MENU_SCREEN_RE.search(adv.screen_state or ""):
             self._menu_memory.learn_menu(obs.image, obs.elapsed_s, state.static_steps)
         self._coach_journal.append(
@@ -453,6 +472,25 @@ class Agent:
         """Return earliest elapsed time at which AutoPILOT CODE may unlock for this game."""
         return max(self.ctl_min_elapsed_s, state.intro_wait_s + 1.5 if state.intro_wait_s > 0 else 0.0)
 
+    def _pick_coach_frames(self, obs: Observation, *, need_hist: bool) -> tuple[list[bytes], float | None]:
+        """Select wide-gap historical frames (~8s and ~3s ago) plus NOW for Coach perception."""
+        el = float(obs.elapsed_s)
+        chosen: list[tuple[float, bytes]] = []
+        ages_wanted = (8.0, 3.0) if need_hist else (3.0,)
+        hist_src = list(self._frame_history)
+        for age in ages_wanted:
+            older = [f for f in hist_src if f[0] <= el - age + 0.6]
+            if older and all(older[-1][0] != c[0] for c in chosen):
+                chosen.append(older[-1])
+        if not chosen and getattr(obs, "history", None):
+            t_h, img_h = obs.history[-1]
+            chosen.append((float(t_h), img_h))
+        elif not chosen and self._prev_raw_jpeg is not None:
+            chosen.append((float(self._prev_elapsed_s), self._prev_raw_jpeg))
+        imgs = [img for _, img in chosen] + [obs.image]
+        prev_age_s = max(0.0, el - chosen[-1][0]) if chosen else None
+        return imgs, prev_age_s
+
     def _maybe_launch_coach(
         self,
         state: GameState,
@@ -523,12 +561,8 @@ class Agent:
             or post_intro_due
         ):
             return
-        need_hist = bool(obs.history) and (not state.coach_notes or vis.is_scene_change)
-        if (enable_ap or stateful_coach) and (self._prev_raw_jpeg is not None or obs.history):
-            prev_img = self._prev_raw_jpeg or obs.history[-1][1]
-            imgs = [prev_img, obs.image]
-        else:
-            imgs = ([obs.history[-1][1]] if need_hist else []) + [obs.image]
+        need_hist = (not state.coach_notes) or vis.is_scene_change
+        imgs, prev_age_s = self._pick_coach_frames(obs, need_hist=need_hist)
         probe_summary = ", ".join(
             f"{k}:diff={r.mean_diff:.1f}" for k, r in list(state.probe_stats.items())[:8]
         )
@@ -541,6 +575,9 @@ class Agent:
         big_before_frame: tuple[float, bytes] | None = None
         if state.big_before is not None and (obs.elapsed_s - state.big_before[2]) <= 18.0:
             big_before_frame = (state.big_before[0], state.big_before[1])
+        ask_reflect = bool(big_before_frame is not None or _DEATH_RE.search(state.coach_notes or ""))
+        cycle_warn = self._screen_trail.route(obs.elapsed_s)
+        rem_raw = (obs.info or {}).get("remaining_s")
         launched = self.vlm.trigger_coach(
             game_index=state.game_index,
             elapsed_s=obs.elapsed_s,
@@ -582,7 +619,15 @@ class Agent:
                     and ctl_matured
                 )
             ),
+            prev_age_s=prev_age_s,
+            reflections=list(state.reflections),
+            ask_reflect=ask_reflect,
+            cycle_warning=cycle_warn,
             scene_changes=state.scene_changes,
+            title=state.title,
+            genre=state.genre,
+            score_history=list(state.score_history),
+            remaining_s=float(rem_raw) if rem_raw is not None else None,
         )
         if launched:
             self._last_coach_req_s = obs.elapsed_s
@@ -793,6 +838,7 @@ class Agent:
             self._last_ptr_px = ptr
         self._prev_raw_jpeg = obs.image
         self._prev_elapsed_s = obs.elapsed_s
+        self._frame_history.append((float(obs.elapsed_s), obs.image))
         mode = str((act.meta or {}).get("mode", ""))
         self._prev_dispatched_act = act if (act.tool != "skip" and mode == "vlm_actor") else None
         if act.tool != "skip":
@@ -848,6 +894,18 @@ class Agent:
             if (state.require_click_start and not state.opening_escaped and state.turn <= 3)
             else ""
         )
+        actor_extra: dict[str, Any] = {}
+        if send_prev:
+            actor_extra["prev_age_s"] = max(0.0, obs.elapsed_s - self._prev_elapsed_s)
+        if state.reflections:
+            actor_extra["reflections"] = list(state.reflections)
+        cycle_warn = self._screen_trail.route(obs.elapsed_s)
+        if cycle_warn:
+            actor_extra["cycle_warning"] = cycle_warn
+        if state.title:
+            actor_extra["title"] = state.title
+        if state.genre:
+            actor_extra["genre"] = state.genre
         launched = self.vlm.trigger_actor(
             game_index=state.game_index,
             elapsed_s=obs.elapsed_s,
@@ -870,6 +928,7 @@ class Agent:
             dead_on_screen=list(state.screen_noops.get(screen_key, ())) if screen_key else None,
             crop_box=state.crop_box,
             menu_hint=menu_hint,
+            **actor_extra,
         )
         if launched:
             self._actor_launches = next_launch
@@ -882,6 +941,8 @@ class Agent:
             if is_new_game or is_reload:
                 self._prev_raw_jpeg = None
                 self._prev_elapsed_s = 0.0
+                self._frame_history.clear()
+                self._screen_trail.clear()
                 self._last_opener_tried = None
                 self._active_opener_tried = None
                 self._opener_idx = 0
@@ -899,7 +960,16 @@ class Agent:
                 self._ctl_samples.clear()
                 self._last_ran_cmd = ""
                 self._last_ran_mode = ""
-                self._coach_journal.clear()
+                if is_new_game:
+                    self._coach_journal.clear()
+                else:
+                    # Browser reload within same game: keep durable LEARNED facts & reflections, drop stale SCREEN/PLAN.
+                    self._coach_journal = [j for j in self._coach_journal[-2:]]
+                    if "LEARNED:" in state.coach_notes:
+                        learned_part = state.coach_notes.split("LEARNED:", 1)[1].split("| PLAN:", 1)[0].strip()
+                        state.coach_notes = f"LEARNED: {learned_part}" if learned_part else ""
+                    else:
+                        state.coach_notes = ""
                 self._prev_dispatched_act = None
                 self._active_dispatched_act = None
                 self._last_moving_action = None
@@ -940,6 +1010,7 @@ class Agent:
             state.last_frame_vec = cur_vec
 
             self._update_feedback(state, obs, vis)
+            self._screen_trail.observe(obs.elapsed_s, cur_vec, state.active_action_label)
 
             if vis.is_static:
                 state.static_steps += 1

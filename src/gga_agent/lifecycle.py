@@ -79,6 +79,10 @@ class GameState:
     crop_box: tuple[int, int, int, int] | None = None
     ctl_note: str = ""
     big_before: tuple[float, bytes, float] | None = None
+    title: str = ""
+    genre: str = ""
+    score_history: list[tuple[float, str]] = field(default_factory=list)
+    reflections: list[str] = field(default_factory=list)
 
     def _note_noop_action(self, label: str, screen_key: str = "") -> None:
         clean = label.split(":", 1)[-1].strip()
@@ -248,6 +252,8 @@ class LifecycleTracker:
                 avoid_keys=extract_trap_keys(ctrl, desc),
                 intro_wait_s=controls_intro_wait_s(ctrl, desc),
                 probe_queue=list(keys[:8]),
+                title=str(info.get("title", "")).strip(),
+                genre=str(info.get("genre", "")).strip(),
             )
         else:
             assert self.state is not None

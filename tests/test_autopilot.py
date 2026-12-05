@@ -1803,3 +1803,146 @@ def test_v55_fast_warmup_explicit_dir_grid_and_oscillation_unstuck() -> None:
 
 
 
+
+
+def test_v56_wide_gap_coach_frames_reload_and_dual_track_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    import agent as entry_agent
+    from gga_agent.perception import make_diff_image_jpeg
+
+    # 1. Verify make_diff_image_jpeg renders gridded CHANGES image at higher resolution.
+    im_a = Image.new("RGB", (256, 256), (20, 20, 30))
+    buf_a = io.BytesIO()
+    im_a.save(buf_a, format="JPEG", quality=92)
+    img_a = buf_a.getvalue()
+    im_b = Image.new("RGB", (256, 256), (20, 20, 30))
+    for px in range(100, 140):
+        for py in range(100, 140):
+            im_b.putpixel((px, py), (240, 60, 60))
+    buf_b = io.BytesIO()
+    im_b.save(buf_b, format="JPEG", quality=92)
+    img_b = buf_b.getvalue()
+    diff_jpg = make_diff_image_jpeg(img_a, img_b, draw_grid=True)
+    assert diff_jpg is not None and len(diff_jpg) > 1000
+
+    # 2. Verify wide-gap frame selection (~8s, ~3s, NOW), score/reflect propagation, and reload preservation.
+    coach_calls: list[dict[str, object]] = []
+    actor_calls: list[dict[str, object]] = []
+
+    class _VLM:
+        configured = True
+        enable_autopilot = True
+        coach_stateful = True
+        actor_busy = False
+        coach_busy = False
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, elapsed_s: float):
+            return None
+
+        def pop_actor_decision(self, game_index: int, max_age_s: float = 2.0):
+            return None
+
+        def trigger_actor(self, **kw: object) -> bool:
+            actor_calls.append(kw)
+            return True
+
+        def trigger_coach(self, **kw: object) -> bool:
+            coach_calls.append(kw)
+            return True
+
+    ag = Agent()
+    ag.vlm = _VLM()  # type: ignore[assignment]
+    ag.actor_wait_s = 0.0
+    ag.actor_moving_wait_s = 0.0
+    ag.coach_min_gap_s = 0.0
+    ag.coach_interval_s = 1.0
+    info = {
+        "width": 256,
+        "height": 256,
+        "title": "Demo Arena",
+        "genre": "Action",
+        "description": "Unseen action test",
+        "controls": "Use WASD and Mouse",
+    }
+    for t_el in (0.2, 5.2, 8.6):
+        ag.step(Observation(image=img_a, elapsed_s=t_el, info=info, frames=[]), [])
+    st = ag.lifecycle.state
+    assert st is not None
+    assert st.title == "Demo Arena" and st.genre == "Action"
+    ag.vlm.pop_coach_advice = lambda gi, el: CoachAdvice(  # type: ignore[method-assign]
+        screen_state="game_over",
+        score_text="420",
+        learned="Dash dodges laser.",
+        plan="Keep moving left.",
+        act_line="tap Space 1",
+        game_index=gi,
+        elapsed_s=el,
+        scene_hash="h",
+        reflect_line="cause: cornered by boss; change: stay near center",
+    )
+    ag.step(Observation(image=img_b, elapsed_s=9.0, info=info, frames=[]), [])
+    assert st.score_history and st.score_history[-1][1] == "420"
+    assert st.reflections == ["cause: cornered by boss; change: stay near center"]
+    ag.vlm.pop_coach_advice = lambda gi, el: None  # type: ignore[method-assign]
+    ag._maybe_launch_coach(st, Observation(image=img_b, elapsed_s=10.5, info=info, frames=[]), ag._update_crop(st, img_b) or type("V", (), {"frame_hash": "x", "is_scene_change": False, "screen_key": "sk", "step_diff": 2.0})())  # type: ignore[arg-type]
+    assert coach_calls
+    last_cc = coach_calls[-1]
+    assert last_cc["title"] == "Demo Arena" and last_cc["genre"] == "Action"
+    assert last_cc["prev_age_s"] is not None and float(last_cc["prev_age_s"]) >= 2.0  # type: ignore[arg-type]
+    assert last_cc["reflections"] == ["cause: cornered by boss; change: stay near center"]
+
+    # Reload inside same game keeps LEARNED + reflections + score_history.
+    ag.step(
+        Observation(
+            image=img_a,
+            elapsed_s=11.0,
+            info=info,
+            frames=[],
+            last_action={"dropped": [{"code": "reload"}]},
+        ),
+        [],
+    )
+    assert "Dash dodges laser." in st.coach_notes
+    assert st.reflections == ["cause: cornered by boss; change: stay near center"]
+    assert st.score_history and st.score_history[-1][1] == "420"
+
+    # 3. Verify pure-generalist core clean of game names + DispatchAgent routing respects flag.
+    from pathlib import Path
+
+    core_dir = Path(__file__).resolve().parent.parent / "src" / "gga_agent"
+    forbidden = ("asteroid_capitalist", "blarglike", "cavebots", "off_line")
+    for py_file in core_dir.rglob("*.py"):
+        txt = py_file.read_text()
+        for tok in forbidden:
+            assert tok not in txt, f"{tok} found in pure-generalist core {py_file}"
+
+    monkeypatch.setenv("GGA_ENABLE_SAMPLE_SOLVERS", "1")
+    wrapper = entry_agent.Agent(fallback=ag)
+    off_obs = Observation(
+        image=img_a,
+        elapsed_s=0.1,
+        info={"game_id": "off_line", "description": "Stay on the green line to preserve health", "width": 640, "height": 640},
+        frames=[],
+    )
+    wrapper._select_solver(off_obs)
+    assert wrapper.active_sample_game == "off_line"
+
+    unseen_obs = Observation(
+        image=img_a,
+        elapsed_s=0.1,
+        info={"game_id": "totally_unseen", "description": "Brand new unseen game", "width": 640, "height": 640},
+        frames=[],
+    )
+    assert wrapper._select_solver(unseen_obs) is ag
+    assert wrapper.active_sample_game is None
+
+    monkeypatch.setenv("GGA_ENABLE_SAMPLE_SOLVERS", "0")
+    assert wrapper._select_solver(off_obs) is ag
