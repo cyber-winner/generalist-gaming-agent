@@ -77,11 +77,12 @@ Measured on the 14-game offline holdout suite (unless noted) and official Kaggle
 | `v54` | Restore `CoachConvo(8k, 2)` & `1500` think cap (`Coach trunc=1`, `boing=1.0`, `bridge=1.0`); `17–20s` Coach stalls + dir-key block on `MODE: turns` held `terraform=0.0`/`reverse=0.053` | `0.3023` (14/14) | — |
 | `v55` | Fast non-thinking `c#00` warmup orientation + `1100` think cap, explicit 4-way arrow/WASD grid gate on `MODE: turns`, live 2-action oscillation unstuck (`_vlm_oscillation_streak`) | Superseded in queue by `v56` | — |
 | `v56` | Dual-track upgrade (`dosjan`-learned + `4` MIT sample solvers): wide-gap `8s/3s/NOW` Coach frame history, `896px` gridded `CHANGES` diff (`_GRID_LAYER_CACHE`), `REFLECT:`/`ScreenTrail`/`score_history`/`title`/`genre` wired to Actor+Coach, `scroll`/`clear` DSL, reload learning preservation, `1024px`/3-img Coach warmup, SGLang crash watchdog, isolated `sample_solvers` dispatch (`GGA_ENABLE_SAMPLE_SOLVERS=0` on holdout) | Cancelled in queue | — |
-| `v57` | `v56` + expanded Kaggle off-rerun holdout from 14 to **all 24 unseen non-trivial js13k games** + `protocol_utils` fixes (ignore `"scroll"` camera phrasing in `description`; parse `"wait one second"` intro delays) | In progress on Kaggle | — |
+| `v57` | `v56` + expanded holdout (**24 unseen non-trivial games**) + `protocol_utils` fixes: `cat_out=1.0`, `junojs=1.0`, `rainbow_dash=1.0`, `backspace=1.0`, `pulse=1.0`, `bridge=1.0`, `roads=0.856`, `boing=0.613`, `radius=0.520`, `stay_off_the_line=0.511`, `terraform=0.229`, `glitched=0.250` (`0.3728` 14g baseline); 4 sample solvers `100%` lag1 (`1.8–25.8 ms`) | `0.4377` (24/24) / `0.3728` (14g) | `PENDING` (`#59402903`) |
+| `v58` | `a387` 5-check pixel-verified Coach stall guard (`_take_verified_coach_act`: request snapshot `<2.1` pixel diff, `<=12s` from request frame, crop & noop verified), auto-exit false `MODE: turns` on live motion (`step_diff>=2.5`), and snappy post-turn-3 static wait budget (`<=0.70s`) | In progress on Kaggle | — |
 
 ## Version History Note
 
-Git tags `v4` through `v19` and `v21` through `v57` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v57`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
+Git tags `v4` through `v19` and `v21` through `v58` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v58`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
 
 ## Setup & Local Usage
 

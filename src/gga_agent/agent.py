@@ -98,7 +98,8 @@ class Agent:
         self._salient_idx: int = 0
         self._explore_idx: int = 0
         self._last_coach_req_s: float = -999.0
-        self._pending_coach_act: tuple[Action, str, float, int] | None = None
+        self._coach_req_snap: tuple[float, tuple[int, int, int, int] | None, np.ndarray | None] | None = None
+        self._pending_coach_act: tuple[Action, str, float, tuple[int, int, int, int] | None, np.ndarray | None, bool] | None = None
         self._last_ptr_px: tuple[int, int] | None = None
         self._actor_launches: int = 0
         self._last_bridge_step: dict[str, Any] | None = None
@@ -429,12 +430,19 @@ class Agent:
             self._turn_t = obs.elapsed_s
             self._turn_still = 0
             self._pending_coach_act = None
+            self._coach_req_snap = None
         else:
             self._turn_hold = False
             self._turn_act = None
             self._turn_until = None
             if compiled_act is not None:
-                self._pending_coach_act = (compiled_act, act_clean, obs.elapsed_s, state.scene_changes)
+                snap = self._coach_req_snap
+                self._coach_req_snap = None
+                req_el = snap[0] if snap is not None else adv.elapsed_s
+                req_crop = snap[1] if snap is not None else adv.crop_box
+                req_vec = snap[2] if snap is not None else None
+                check_crop = snap is not None or adv.crop_box is not None
+                self._pending_coach_act = (compiled_act, act_clean, req_el, req_crop if check_crop else None, req_vec, check_crop)
 
     @staticmethod
     def _vlm_repeat_streak(state: GameState) -> tuple[int, str]:
@@ -631,10 +639,36 @@ class Agent:
         )
         if launched:
             self._last_coach_req_s = obs.elapsed_s
+            snap_vec = state.last_frame_vec.copy() if state.last_frame_vec is not None else None
+            self._coach_req_snap = (float(obs.elapsed_s), state.crop_box, snap_vec)
             state.big_before = None
             state.ctl_note = ""
             if post_intro_due:
                 self._post_intro_coached = True
+
+    def _take_verified_coach_act(
+        self,
+        state: GameState,
+        obs: Observation,
+        vis: VisualMetrics,
+        cur_vec: np.ndarray,
+    ) -> Action | None:
+        """Consume pending Coach ACT only if age<=12s from request, crop/screen match (<2.1), and not noop."""
+        cand = self._pending_coach_act
+        self._pending_coach_act = None
+        if cand is None:
+            return None
+        p_act, p_line, req_el, req_crop, req_vec, check_crop = cand
+        dead_here = state.screen_noops.get(vis.screen_key, ())
+        if not (0.0 <= obs.elapsed_s - req_el <= 12.0):
+            return None
+        if check_crop and req_crop != state.crop_box:
+            return None
+        if req_vec is not None and (cur_vec.shape != req_vec.shape or float(np.abs(req_vec - cur_vec).mean()) >= 2.1):
+            return None
+        if p_line[:40] in dead_here:
+            return None
+        return p_act
 
     @staticmethod
     def _extract_bridge_step(act: Action) -> dict[str, Any] | None:
@@ -949,6 +983,7 @@ class Agent:
                 self._salient_idx = 0
                 self._explore_idx = 0
                 self._last_coach_req_s = -999.0
+                self._coach_req_snap = None
                 self._pending_coach_act = None
                 self._last_ptr_px = None
                 self._actor_launches = 0
@@ -1147,17 +1182,23 @@ class Agent:
                     state.record_action("turn_coach", vis.screen_key)
                     return self._dispatch(state, obs, vis, t_act, launch_coach=False)
                 else:
-                    if self._turn_until is not None and obs.elapsed_s >= self._turn_until + 2.0:
+                    if self._turn_until is not None and obs.elapsed_s >= self._turn_until + 0.6 and vis.step_diff >= 2.5:
                         self._turn_live = max(self._turn_live, vis.step_diff)
-                    self._maybe_launch_coach(state, obs, vis, allow_periodic=True)
-                    state.record_skip()
-                    return self._dispatch(
-                        state,
-                        obs,
-                        vis,
-                        Action("skip", {}, {**meta, "mode": "turn_wait"}),
-                        launch_coach=False,
-                    )
+                        self._turn_live_prev = max(self._turn_live_prev, self._turn_live)
+                        self._turn_hold = False
+                        self._turn_until = None
+                    else:
+                        if self._turn_until is not None and obs.elapsed_s >= self._turn_until + 2.0:
+                            self._turn_live = max(self._turn_live, vis.step_diff)
+                        self._maybe_launch_coach(state, obs, vis, allow_periodic=True)
+                        state.record_skip()
+                        return self._dispatch(
+                            state,
+                            obs,
+                            vis,
+                            Action("skip", {}, {**meta, "mode": "turn_wait"}),
+                            launch_coach=False,
+                        )
 
             # 2. Active sequence running cleanly -> pre-fetch Actor and skip without interrupting
             prog_left = float(getattr(obs, "program_left_s", 0.0) or 0.0)
@@ -1184,12 +1225,20 @@ class Agent:
                 if probe is not None:
                     return self._dispatch(state, obs, vis, probe, launch_coach=False)
 
-            # 4. System 2 Actor decision (or Coach fallback / non-destructive VLM wait)
+            # 4. System 2 Actor decision (with a387 pixel-verified guarded stall recovery)
             osc_count, _ = self._vlm_oscillation_streak(state)
             stagnant_repeat = (
                 (rep_count >= 8 and (state.noop_streak >= 6 or (vis.step_diff < 1.5 and state.noop_streak >= 3)))
                 or (state.opening_escaped and vis.is_static and state.noop_streak >= 10 and osc_count >= 6)
             )
+            refused_prev = bool(obs.last_action and obs.last_action.get("ok") is False)
+            if not refused_prev and (state.noop_streak >= 3 or rep_count >= 4 or stagnant_repeat):
+                p_act = self._take_verified_coach_act(state, obs, vis, cur_vec)
+                if p_act is not None:
+                    self._bridge_count = 0
+                    self._last_bridge_step = self._extract_bridge_step(p_act)
+                    state.record_action("coach_act", vis.screen_key)
+                    return self._dispatch(state, obs, vis, p_act)
             truly_static = state.turn == 1 or not state.opening_escaped or (vis.is_static and state.static_steps >= 2)
             if vlm_ready and not stagnant_repeat:
                 dec = self.vlm.pop_actor_decision(state.game_index)
@@ -1198,8 +1247,10 @@ class Agent:
                         self._maybe_launch_actor(state, obs, vis.step_diff, vis.screen_key)
                     if not truly_static:
                         wait_budget = min(self.actor_wait_s, self.actor_moving_wait_s)
-                    elif state.turn == 1 or not state.opening_escaped:
+                    elif state.turn <= 3 and not state.opening_escaped:
                         wait_budget = max(1.35, self.actor_wait_s)
+                    elif not state.opening_escaped:
+                        wait_budget = min(max(self.actor_wait_s, 0.55), 0.70)
                     else:
                         wait_budget = min(self.actor_wait_s, 0.95)
                     if wait_budget > 0:
@@ -1218,15 +1269,12 @@ class Agent:
                     act = dec.action
                     act.meta = {**meta, "mode": "vlm_actor", "vlm_lat": round(dec.latency_s, 3), "dsl": dec.summary[:80]}
                     return self._dispatch(state, obs, vis, act)
-                if self._pending_coach_act is not None:
-                    p_act, p_line, p_t, p_sc = self._pending_coach_act
-                    self._pending_coach_act = None
-                    dead_here = state.screen_noops.get(vis.screen_key, ())
-                    if (obs.elapsed_s - p_t) <= 14.0 and state.scene_changes == p_sc and p_line[:40] not in dead_here:
-                        self._bridge_count = 0
-                        self._last_bridge_step = self._extract_bridge_step(p_act)
-                        state.record_action("coach_act", vis.screen_key)
-                        return self._dispatch(state, obs, vis, p_act)
+                p_act = self._take_verified_coach_act(state, obs, vis, cur_vec)
+                if p_act is not None:
+                    self._bridge_count = 0
+                    self._last_bridge_step = self._extract_bridge_step(p_act)
+                    state.record_action("coach_act", vis.screen_key)
+                    return self._dispatch(state, obs, vis, p_act)
                 if self.vlm.actor_busy:
                     state.record_skip()
                     if (

@@ -1959,3 +1959,136 @@ def test_v57_protocol_scroll_wait_and_24_game_holdout_list() -> None:
     runner_src = (Path(__file__).resolve().parent.parent / "kaggle" / "submission_runner.py").read_text()
     for gid in ("cat_out", "backspace_figadore", "gauntlet_13c", "stay_off_the_line", "super_section"):
         assert gid in runner_src
+
+
+def test_v58_a387_pixel_verified_stall_guard_and_live_turn_exit() -> None:
+    import pytest
+
+    coach_calls: list[dict[str, object]] = []
+    actor_calls: list[dict[str, object]] = []
+    advice_queue: list[CoachAdvice] = []
+
+    class _VLM:
+        configured = True
+        enable_autopilot = True
+        coach_stateful = True
+        actor_busy = False
+        coach_busy = False
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, cur_elapsed_s: float) -> CoachAdvice | None:
+            return advice_queue.pop(0) if advice_queue else None
+
+        def pop_actor_decision(self, game_index: int) -> ActorDecision | None:
+            return None
+
+        def trigger_coach(self, **kw: object) -> bool:
+            coach_calls.append(dict(kw))
+            return True
+
+        def trigger_actor(self, **kw: object) -> bool:
+            actor_calls.append(dict(kw))
+            return True
+
+    img_a = _scene_jpeg(bg=(20, 25, 30), player_xy=(128, 128))
+    img_drift = _scene_jpeg(bg=(45, 50, 55), player_xy=(128, 128))
+    ag = Agent()
+    ag.vlm = _VLM()  # type: ignore[assignment]
+    ag.actor_wait_s = 0.0
+    ag.actor_moving_wait_s = 0.0
+    ag.coach_min_gap_s = 0.0
+    ag.ctl_min_elapsed_s = 7.0
+    info = {"width": 256, "height": 256, "description": "Arcade test", "controls": "Click to act."}
+
+    # 1. Coach at t=3.2 snapshots request frame.
+    ag.step(Observation(image=img_a, elapsed_s=0.2, info=info, frames=[]), [])
+    ag.step(Observation(image=img_a, elapsed_s=3.2, info=info, frames=[]), [])
+    assert coach_calls
+    assert ag._coach_req_snap is not None and ag._coach_req_snap[0] == pytest.approx(3.2)
+
+    # 2. Pixel-verified stall guard accepts exact match, then one-use prevents replay.
+    st = ag.lifecycle.state
+    assert st is not None
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="0",
+            learned="click target",
+            plan="click",
+            act_line="click 500 500",
+            game_index=1,
+            elapsed_s=5.0,
+            scene_hash="h",
+            mode_line="live",
+        )
+    )
+    st.noop_streak = 4
+    n_actor_before = len(actor_calls)
+    a_ok = ag.step(Observation(image=img_a, elapsed_s=5.2, info=info, frames=[]), [])
+    assert (a_ok.meta or {}).get("mode") == "coach_act"
+    assert len(actor_calls) == n_actor_before  # guarded stall recovery runs BEFORE calling Actor
+    assert ag._pending_coach_act is None  # one-use consumed
+
+    # 3. Rejects advice when screen drifted >= 2.1 (even < scene_thresh 18) OR request age > 12s.
+    ag._coach_req_snap = (6.0, st.crop_box, st.last_frame_vec.copy())
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="0",
+            learned="x",
+            plan="y",
+            act_line="click 300 300",
+            game_index=1,
+            elapsed_s=8.0,
+            scene_hash="h",
+            mode_line="live",
+        )
+    )
+    a_drift = ag.step(Observation(image=img_drift, elapsed_s=8.2, info=info, frames=[]), [])
+    assert (a_drift.meta or {}).get("mode") != "coach_act"
+
+    ag._coach_req_snap = (1.0, st.crop_box, st.last_frame_vec.copy())
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="0",
+            learned="x",
+            plan="y",
+            act_line="click 300 300",
+            game_index=1,
+            elapsed_s=15.0,
+            scene_hash="h",
+            mode_line="live",
+        )
+    )
+    a_old = ag.step(Observation(image=img_drift, elapsed_s=15.2, info=info, frames=[]), [])
+    assert (a_old.meta or {}).get("mode") != "coach_act"
+
+    # 4. Live-motion auto-exit cancels stale MODE: turns when step_diff >= 2.5 past turn_until + 0.6.
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="play",
+            score_text="0",
+            learned="x",
+            plan="y",
+            act_line="click 400 400",
+            game_index=1,
+            elapsed_s=16.0,
+            scene_hash="h",
+            mode_line="turns",
+        )
+    )
+    a_t = ag.step(Observation(image=img_drift, elapsed_s=16.0, info=info, frames=[]), [])
+    assert ag._turn_hold is True and (a_t.meta or {}).get("mode") == "turn_coach"
+    assert ag._turn_until is not None
+    # Simulate noticeable autonomous motion after turn_until + 0.6s -> auto-exits turns cleanly
+    a_live = ag.step(Observation(image=img_a, elapsed_s=float(ag._turn_until) + 0.8, info=info, frames=[]), [])
+    assert ag._turn_hold is False and (a_live.meta or {}).get("mode") != "turn_wait"
