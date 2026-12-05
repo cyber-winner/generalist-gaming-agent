@@ -1024,8 +1024,8 @@ def test_v35_compact_actor_896_negated_mouse_and_opener_guard(monkeypatch) -> No
         img_url = next(p["image_url"]["url"] for p in parts if p["type"] == "image_url")
         b64 = img_url.split(",", 1)[1]
         with Image.open(BytesIO(base64.b64decode(b64))) as im:
-            assert max(im.size) == 896
-            assert im.size == (896, 560)
+            assert max(im.size) == 800
+            assert im.size == (800, 500)
         txt = next(p["text"] for p in parts if p["type"] == "text")
         assert "last_err=none" in txt
         assert "Easy/Cadet" in txt
