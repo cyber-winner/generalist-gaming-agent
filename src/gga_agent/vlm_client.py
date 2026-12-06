@@ -106,7 +106,7 @@ AUTOPILOT_COACH_PROMPT = (
     "- Shooter / arena / dodger / line-follower: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups; on flight games maintain airspeed and gentle nose-up pitch.\n"
     "- Tutorials / dialogs / menus / game-over: obey on-screen prompt or click Play/Start/Retry immediately.\n"
     "MODE: `live` (default for action/shooters/racers/platformers/clickers/2048-like rapid games) OR `turns` (ONLY when screen sits still waiting for deliberate mouse clicks/drags like turn-based puzzles, board/card games, strategy, or golf/aiming between shots: Actor pauses and ONLY your ACT plays once per reply).\n"
-    "Keep internal thinking brief (<350 words) so replies finish cleanly without truncating.\n"
+    "Keep internal thinking crisp (<200 words) so replies finish quickly without truncating.\n"
     "Verify coordinates and COLOURS carefully, then output concisely in this exact format:\n"
     "SCREEN: <menu|playing|game_over|paused + key object>\n"
     "SCORE: <score/money/level or ?>\n"
@@ -280,8 +280,17 @@ class CoachConvo:
         self.turns: int = 0
         self.tokens: int = 0
         self.think_in_content: bool = False
+        self.think_used: bool = False
 
-    def add(self, user_msg: dict[str, Any], reply_text: str, thought: str, total_tokens: int) -> None:
+    def add(
+        self,
+        user_msg: dict[str, Any],
+        reply_text: str,
+        thought: str,
+        total_tokens: int,
+        *,
+        used_think: bool = False,
+    ) -> None:
         assistant: dict[str, Any] = {"role": "assistant", "content": reply_text}
         if thought:
             if self.think_in_content:
@@ -291,6 +300,8 @@ class CoachConvo:
         self.messages.extend([user_msg, assistant])
         self.turns += 1
         self.tokens = total_tokens
+        if used_think or thought:
+            self.think_used = True
 
     def maybe_trim(self, head_summary: str) -> None:
         if self.tokens < self.trim_tokens or not self.messages:
@@ -333,9 +344,11 @@ class VLMManager:
         self.coach_timeout_s = float(os.environ.get("GGA_COACH_TIMEOUT_S", "12.0"))
         self.disable_thinking = os.environ.get("GGA_DISABLE_THINKING", "1").strip() in {"1", "true", "yes"}
         self.coach_think_tokens = int(os.environ.get("GGA_COACH_THINK_TOKENS", "0"))
+        self.coach_trim_tokens = int(os.environ.get("GGA_COACH_TRIM_TOKENS", "8000"))
+        self.coach_keep_prefix_think = os.environ.get("GGA_COACH_KEEP_PREFIX_THINK", "0").strip() in {"1", "true", "yes"}
         self.coach_stateful = os.environ.get("GGA_COACH_STATEFUL", "0").strip() in {"1", "true", "yes"}
         self.enable_autopilot = os.environ.get("GGA_ENABLE_AUTOPILOT", "0").strip() in {"1", "true", "yes"}
-        self._coach_convo = CoachConvo()
+        self._coach_convo = CoachConvo(trim_tokens=self.coach_trim_tokens)
 
         self._lock = threading.Lock()
         self._actor_busy = False
@@ -453,7 +466,9 @@ class VLMManager:
         convo.maybe_trim(head_summary)
         hist = convo.messages if self.coach_stateful else []
         messages = [{"role": "system", "content": sys_prompt}] + hist + [user_msg]
-        use_think = allow_think and self.coach_think_tokens > 0
+        use_think = (
+            allow_think or (self.coach_keep_prefix_think and convo.think_used)
+        ) and self.coach_think_tokens > 0
         payload: dict[str, Any] = {
             "model": self.coach_model,
             "messages": messages,
@@ -536,7 +551,7 @@ class VLMManager:
             self.total_ok += 1
             self.last_error = ""
             if self.coach_stateful:
-                convo.add(user_msg, out, thought, tot_toks)
+                convo.add(user_msg, out, thought, tot_toks, used_think=use_think)
         return out or None
 
     def reset_epoch(self) -> None:
@@ -545,7 +560,7 @@ class VLMManager:
             self._min_valid_wall_t = time.monotonic()
             self._latest_actor = None
             self._latest_coach = None
-            self._coach_convo = CoachConvo()
+            self._coach_convo = CoachConvo(trim_tokens=self.coach_trim_tokens)
 
     def pop_actor_decision(self, game_index: int, max_age_s: float = 2.0) -> ActorDecision | None:
         with self._lock:
@@ -653,10 +668,13 @@ class VLMManager:
                     warns.append(f"AVOID dead inputs on this screen: {dead_here[-4:]}")
                 if dead_inputs:
                     warns.append(f"DEAD controls overall (zero progress): {dead_inputs[:4]}")
-                if untried_keys and (noop_streak >= 3 or bool(score_alert) or elapsed_s >= 4.0):
-                    warns.append(f"UNTRIED control keys: {untried_keys[:6]}")
                 if score_alert:
                     warns.append(score_alert)
+                if untried_keys and (noop_streak >= 3 or bool(score_alert) or elapsed_s >= 4.0):
+                    if score_alert or elapsed_s >= 10.0:
+                        warns.append(f"TRY UNTRIED key `{untried_keys[0]}` next (untried: {untried_keys[:6]})")
+                    else:
+                        warns.append(f"UNTRIED control keys: {untried_keys[:6]}")
                 discrete_rep = (
                     repeat_count >= 2
                     and last_dsl

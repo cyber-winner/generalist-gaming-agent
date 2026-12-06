@@ -41,7 +41,7 @@ from .protocol_utils import build_sequence, make_click_sequence
 from .vlm_client import VLMManager
 
 _DEATH_RE = re.compile(
-    r"game ?over|you (died|lose|lost)|try again|retry|continue\?|restart|level failed|failed|"
+    r"game[ _-]?over|you (died|lose|lost)|try[ _-]?again|retry|continue\?|restart|level[ _-]?failed|failed|"
     r"lost a life|life lost|crash|dead|killed|out of (lives|time)",
     re.I,
 )
@@ -141,6 +141,8 @@ class Agent:
         self._last_moving_action: Action | None = None
         self._ctl_offered: bool = False
         self._ctl_quick_deaths: int = 0
+        self._pending_coach_code: str | None = None
+        self._last_untried_probe_s: float = -999.0
         self._post_intro_coached: bool = False
         self._ctl_samples: collections.deque[tuple[float, np.ndarray]] = collections.deque(maxlen=3)
         self._menu_memory = MenuMemory()
@@ -236,8 +238,8 @@ class Agent:
         return dec
 
     @staticmethod
-    def _score_dropping_alert(state: GameState) -> str:
-        """Flag negative or strictly dropping numeric Coach score trends."""
+    def _parse_numeric_scores(state: GameState) -> list[float]:
+        """Extract numeric score values from recent Coach score observations."""
         vals: list[float] = []
         for _, raw_s in state.score_history[-4:]:
             m = re.search(r"-?\d+(?:\.\d+)?", raw_s.replace(",", ""))
@@ -246,6 +248,12 @@ class Agent:
                     vals.append(float(m.group(0)))
                 except ValueError:
                     pass
+        return vals
+
+    @classmethod
+    def _score_dropping_alert(cls, state: GameState) -> str:
+        """Flag negative or strictly dropping numeric Coach score trends."""
+        vals = cls._parse_numeric_scores(state)
         if not vals:
             return ""
         if vals[-1] < 0 or (len(vals) >= 2 and vals[-1] < vals[-2] and state.noop_streak >= 2):
@@ -497,10 +505,14 @@ class Agent:
                 if obs.elapsed_s >= self.ctl_min_elapsed_s or self._ctl_tracker.me() is not None:
                     self._ctl_offered = True
                 self._controller = None
+                self._pending_coach_code = None
                 state.ctl_note = ""
             elif low in ("keep", "resume", "continue"):
                 if self._controller is not None:
-                    resumable = (
+                    already_running = bool(
+                        self._controller.on and not self._controller.stopped and not menu_screen
+                    )
+                    resumable = already_running or (
                         not menu_screen
                         and state.static_steps < 2
                         and self._controller.stopped in ("", "DONE", "on_menu", "scene_change", f"timeout {CTL_MAX_S:.0f}s")
@@ -524,33 +536,24 @@ class Agent:
                 min_ctl_s = self._ctl_unlock_s(state)
                 if self._ctl_quick_deaths >= 2:
                     self._controller = None
+                    self._pending_coach_code = None
                     state.ctl_note = "controller failed 2x in this game; disabled CODE in favor of Actor"
                 elif menu_screen:
                     state.ctl_note = "on menu screen — handle menu first and write CODE: none"
                 elif obs.elapsed_s < min_ctl_s and (state.intro_wait_s > 0 or self._ctl_tracker.me() is None):
-                    state.ctl_note = (
-                        f"waiting for t>={min_ctl_s:g}s or s.me() lock before installing CODE"
-                    )
-                else:
-                    fn, err = compile_controller(code_raw)
-                    if fn is not None:
-                        trial_err = trial_controller(
-                            fn,
-                            code_raw,
-                            list(self._ctl_samples),
-                            self._ctl_tracker,
-                            state.width,
-                            state.height,
-                            crop_box=state.crop_box,
+                    fn_pending, err_pending = compile_controller(code_raw)
+                    if fn_pending is not None:
+                        if adv.elapsed_s >= state.intro_wait_s:
+                            self._pending_coach_code = code_raw
+                        state.ctl_note = (
+                            f"waiting for t>={min_ctl_s:g}s or s.me() lock before installing CODE"
                         )
-                        if trial_err:
-                            state.ctl_note = f"previous CODE failed trial: {trial_err}"
-                        else:
-                            self._ctl_offered = True
-                            self._controller = Controller(fn=fn, src=code_raw, t0=obs.elapsed_s)
-                            state.ctl_note = ""
                     else:
-                        state.ctl_note = f"previous CODE rejected: {err}"
+                        self._pending_coach_code = None
+                        state.ctl_note = f"previous CODE rejected: {err_pending}"
+                else:
+                    self._pending_coach_code = None
+                    self._install_controller_source(state, obs, code_raw)
         compiled_act: Action | None = None
         act_clean = ""
         if adv.act_line and self._controller is None and (obs.elapsed_s - adv.elapsed_s) <= 14.0:
@@ -652,6 +655,97 @@ class Agent:
     def _ctl_unlock_s(self, state: GameState) -> float:
         """Return earliest elapsed time at which AutoPILOT CODE may unlock for this game."""
         return max(self.ctl_min_elapsed_s, state.intro_wait_s + 1.5 if state.intro_wait_s > 0 else 0.0)
+
+    def _install_controller_source(self, state: GameState, obs: Observation, code_raw: str) -> bool:
+        """Compile, trial-validate, and activate a Coach pixel controller."""
+        fn, err = compile_controller(code_raw)
+        if fn is None:
+            state.ctl_note = f"previous CODE rejected: {err}"
+            return False
+        trial_err = trial_controller(
+            fn,
+            code_raw,
+            list(self._ctl_samples),
+            self._ctl_tracker,
+            state.width,
+            state.height,
+            crop_box=state.crop_box,
+        )
+        if trial_err:
+            state.ctl_note = f"previous CODE failed trial: {trial_err}"
+            return False
+        self._ctl_offered = True
+        self._controller = Controller(fn=fn, src=code_raw, t0=obs.elapsed_s)
+        state.ctl_note = ""
+        return True
+
+    def _maybe_install_pending_controller(
+        self,
+        state: GameState,
+        obs: Observation,
+        *,
+        confirmed_menu: bool,
+        matched_menu: Any,
+    ) -> None:
+        """Promote a validated early Coach controller as soon as maturity gates unlock."""
+        if (
+            self._pending_coach_code is None
+            or self._controller is not None
+            or self._ctl_quick_deaths >= 2
+            or confirmed_menu
+            or matched_menu is not None
+        ):
+            return
+        min_ctl_s = self._ctl_unlock_s(state)
+        unlocked = obs.elapsed_s >= min_ctl_s or (state.intro_wait_s <= 0 and self._ctl_tracker.me() is not None)
+        if not unlocked or (state.require_click_start and not state.opening_escaped):
+            return
+        pending_src = self._pending_coach_code
+        self._pending_coach_code = None
+        self._install_controller_source(state, obs, pending_src)
+
+    def _maybe_probe_stalled_untried(
+        self,
+        state: GameState,
+        obs: Observation,
+        meta: dict[str, Any],
+        *,
+        confirmed_menu: bool,
+    ) -> Action | None:
+        """Probe one untested control key once when score stalls <=0 past t>=10s."""
+        if (
+            not state.opening_escaped
+            or confirmed_menu
+            or self._paused_overlay
+            or self._controller is not None
+            or self._turn_hold
+            or obs.elapsed_s < 10.0
+            or (obs.elapsed_s - self._last_untried_probe_s) < 4.0
+        ):
+            return None
+        vals = self._parse_numeric_scores(state)
+        if len(vals) < 2 or max(vals) > 0.0:
+            return None
+        skip_keys = set(state.avoid_keys) | set(state.pause_keys)
+        if state.pending_probe:
+            skip_keys.add(state.pending_probe)
+        if state.active_probe:
+            skip_keys.add(state.active_probe)
+        candidates = [k for k in state.untried_keys(limit=12) if k not in skip_keys]
+        if not candidates:
+            return None
+        dir_keys = _ARROW_FOUR | _WASD_FOUR
+        non_dir = [k for k in candidates if k not in dir_keys and k != "Enter"]
+        key = non_dir[0] if non_dir else candidates[0]
+        self._last_untried_probe_s = obs.elapsed_s
+        state.pending_probe = key
+        state.record_action(f"probe:{key}")
+        return build_sequence(
+            [{"keys": [key], "duration_ms": 350}, {"keys": [], "buttons": [], "duration_ms": 0}],
+            state.width,
+            state.height,
+            meta={**meta, "mode": "stalled_untried_probe", "dsl": f"hold {key} 350"},
+        )
 
     def _pick_coach_frames(self, obs: Observation, *, need_hist: bool) -> tuple[list[bytes], float | None]:
         """Select wide-gap historical frames (~8s and ~3s ago) plus NOW for Coach perception."""
@@ -777,7 +871,7 @@ class Agent:
             allow_think=(
                 (not enable_ap)
                 or bool(state.ctl_note)
-                or (state.noop_streak >= (12 if not state.coach_notes and obs.elapsed_s < min_ctl_s else 6))
+                or (bool(state.coach_notes) and state.noop_streak >= 6)
                 or self._turn_hold
                 or (not controller_active and obs.elapsed_s >= min_ctl_s)
             ),
@@ -1212,6 +1306,8 @@ class Agent:
                 self._ctl_cur = None
                 self._ctl_prev = None
                 self._ctl_samples.clear()
+                self._pending_coach_code = None
+                self._last_untried_probe_s = -999.0
                 self._last_ran_cmd = ""
                 self._last_ran_mode = ""
                 if is_new_game:
@@ -1355,7 +1451,7 @@ class Agent:
                 replay_src_lbl,
                 is_static=is_static_screen,
                 is_scene_change=vis.is_scene_change,
-                confirmed_menu=confirmed_menu,
+                confirmed_menu=(confirmed_menu and not self._paused_overlay),
             )
             if matched_menu is not None:
                 self._turn_hold = False
@@ -1364,7 +1460,7 @@ class Agent:
                 if self._controller is not None and self._controller.on:
                     self._controller.on = False
                     self._controller.stopped = "on_menu"
-                if state.turn >= 2:
+                if state.turn >= 2 and not self._paused_overlay:
                     rep = self._menu_memory.next_replay(state.turn)
                     if rep is not None:
                         rep_act, rep_lbl = rep
@@ -1381,14 +1477,15 @@ class Agent:
                             and self._last_non_replay_key[0] >= self._last_menu_replay[0]
                         ):
                             self._note_pause_key(state, rep_key)
-                        self._last_menu_replay = (obs.elapsed_s, rep_key or "", id(matched_menu))
-                        act = Action(
-                            rep_act.tool,
-                            copy.deepcopy(rep_act.params),
-                            {**meta, "mode": "menu_replay", "dsl": rep_lbl[:40]},
-                        )
-                        state.record_action("menu_replay", vis.screen_key)
-                        return self._dispatch(state, obs, vis, act, launch_coach=False)
+                        if not (state.opening_escaped and rep_key and rep_key in state.pause_keys):
+                            self._last_menu_replay = (obs.elapsed_s, rep_key or "", id(matched_menu))
+                            act = Action(
+                                rep_act.tool,
+                                copy.deepcopy(rep_act.params),
+                                {**meta, "mode": "menu_replay", "dsl": rep_lbl[:40]},
+                            )
+                            state.record_action("menu_replay", vis.screen_key)
+                            return self._dispatch(state, obs, vis, act, launch_coach=False)
 
             # 1. Opening screen (offline VLM) or prolonged repeated stalemate
             vlm_ready = self.vlm.check_ready()
@@ -1407,6 +1504,9 @@ class Agent:
                 return self._dispatch(state, obs, vis, self._opener_or_unstuck_action(state, obs, meta), launch_coach=False)
 
             # 1b. Closed-loop 5Hz AutoPILOT pixel controller (runs before skip_running for real-time reaction)
+            self._maybe_install_pending_controller(
+                state, obs, confirmed_menu=confirmed_menu, matched_menu=matched_menu
+            )
             ctl_act = self._step_controller(state, obs, vis, meta)
             if ctl_act is not None:
                 self._turn_hold = False
@@ -1504,6 +1604,13 @@ class Agent:
                     self._last_bridge_step = self._extract_bridge_step(p_act)
                     state.record_action(p_rec, vis.screen_key)
                     return self._dispatch(state, obs, vis, p_act)
+            stalled_probe = (
+                self._maybe_probe_stalled_untried(state, obs, meta, confirmed_menu=confirmed_menu)
+                if not refused_prev
+                else None
+            )
+            if stalled_probe is not None:
+                return self._dispatch(state, obs, vis, stalled_probe)
             truly_static = state.turn == 1 or not state.opening_escaped or (vis.is_static and state.static_steps >= 2)
             if vlm_ready and not stagnant_repeat:
                 dec = self._pop_fresh_actor(state)

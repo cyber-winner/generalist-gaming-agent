@@ -2765,3 +2765,183 @@ def test_v64_pause_overlay_scrub_and_zero_score_playing_gate() -> None:
     ag.step(Observation(image=img_b, elapsed_s=8.4, info=info_x, frames=[]), [])
     assert ag._paused_overlay is False
     assert gst.coach_notes.startswith("[resumed]")
+
+
+def test_v66_kv_prefix_pending_code_keep_running_and_untried_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify v66 KV trim/think preservation, deferred non-intro CODE install, keep-when-running, and stalled untried probe."""
+    from gga_agent.lifecycle import ProbeRecord
+
+    # 1. VLMManager env-driven 24k trim budget & keep-prefix thinking continuity
+    monkeypatch.setenv("GGA_VLM_URL", "http://127.0.0.1:9999/v1")
+    monkeypatch.setenv("GGA_COACH_THINK_TOKENS", "700")
+    monkeypatch.setenv("GGA_COACH_MAX_TOKENS", "500")
+    monkeypatch.setenv("GGA_COACH_TRIM_TOKENS", "24000")
+    monkeypatch.setenv("GGA_COACH_KEEP_PREFIX_THINK", "1")
+    monkeypatch.setenv("GGA_COACH_STATEFUL", "1")
+    mgr = VLMManager()
+    assert mgr._coach_convo.trim_tokens == 24000
+    seen_payloads: list[dict[str, object]] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict[str, object]:
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": "SCREEN: playing\nSCORE: 1\nLEARNED: ok\nPLAN: go\nACT: tap Space 1\nCODE: keep",
+                            "reasoning_content": "brief check",
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+            }
+
+    class _FakeClient:
+        def post(self, url: str, json: dict[str, object], timeout: float) -> _FakeResp:
+            seen_payloads.append(json)
+            return _FakeResp()
+
+    mgr._client = _FakeClient()  # type: ignore[assignment]
+    mgr._chat_coach("sys", "brief", [{"type": "text", "text": "obs1"}], "head", allow_think=False)
+    mgr._chat_coach("sys", "brief", [{"type": "text", "text": "obs2"}], "head", allow_think=True)
+    mgr._chat_coach("sys", "brief", [{"type": "text", "text": "obs3"}], "head", allow_think=False)
+    assert seen_payloads[0]["chat_template_kwargs"]["enable_thinking"] is False  # type: ignore[index]
+    assert seen_payloads[1]["chat_template_kwargs"]["enable_thinking"] is True  # type: ignore[index]
+    assert seen_payloads[2]["chat_template_kwargs"]["enable_thinking"] is True  # type: ignore[index]
+
+    # 2. Deferred early CODE install on non-intro game & keep while already running on low-diff frames
+    advice_queue: list[CoachAdvice] = []
+    coach_calls: list[dict[str, object]] = []
+
+    class _FakeVLM:
+        configured = True
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+        actor_busy = False
+        coach_busy = False
+        enable_autopilot = True
+        coach_stateful = True
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, cur_elapsed_s: float) -> CoachAdvice | None:
+            return advice_queue.pop(0) if advice_queue else None
+
+        def trigger_coach(self, **kwargs: object) -> bool:
+            coach_calls.append(dict(kwargs))
+            return True
+
+        def trigger_actor(self, **kwargs: object) -> bool:
+            return True
+
+        def pop_actor_decision(self, game_index: int) -> None:
+            return None
+
+    ag = Agent()
+    ag.vlm = _FakeVLM()  # type: ignore[assignment]
+    ag.actor_wait_s = 0.0
+    ag.actor_moving_wait_s = 0.0
+    ag.ctl_min_elapsed_s = 7.0
+    ag.coach_min_gap_s = 999.0
+
+    img = _scene_jpeg(player_xy=(120, 128), goal_xy=(200, 128))
+    info = {"width": 256, "height": 256, "description": "Action", "controls": "Arrow keys, Space or X to shoot"}
+    ag.step(Observation(image=img, elapsed_s=0.2, info=info, frames=[]), [])
+    gst = ag.lifecycle.state
+    assert gst is not None
+    gst.opening_escaped = True
+    gst.noop_streak = 14
+    # Turn 1 orientation stays allow_think=False even if noop_streak >= 12
+    ag._maybe_launch_coach(
+        gst,
+        Observation(image=img, elapsed_s=3.2, info=info, frames=[]),
+        compute_visual_metrics(img, [], None, None)[0],
+    )
+    assert coach_calls and coach_calls[-1]["allow_think"] is False
+
+    # Valid non-intro CODE buffered at t=5.4s, auto-installed cleanly at t=7.1s
+    ctl_src = "def control(s):\n    return 'hold ArrowRight' if int(s.t * 10) % 2 == 0 else 'hold ArrowLeft'\n"
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="playing",
+            score_text="10",
+            learned="moving",
+            plan="dodge",
+            act_line="",
+            code_text=ctl_src,
+            game_index=1,
+            elapsed_s=5.4,
+            scene_hash="h1",
+        )
+    )
+    ag.step(Observation(image=img, elapsed_s=5.4, info=info, frames=[]), [])
+    assert ag._controller is None
+    assert "waiting for t>=7s" in gst.ctl_note
+
+    ag.step(Observation(image=img, elapsed_s=7.1, info=info, frames=[]), [])
+    assert ag._controller is not None and ag._controller.on is True
+    assert gst.ctl_note == ""
+
+    # CODE: keep on already-running controller must stay valid even if static_steps >= 2
+    gst.static_steps = 5
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="playing",
+            score_text="20",
+            learned="scoring",
+            plan="continue",
+            act_line="",
+            code_text="keep",
+            game_index=1,
+            elapsed_s=9.0,
+            scene_hash="h2",
+        )
+    )
+    ag.step(Observation(image=img, elapsed_s=9.0, info=info, frames=[]), [])
+    assert ag._controller is not None and ag._controller.on is True
+    assert gst.ctl_note == ""
+
+    # 3. Stalled zero/negative score untried key probe (prefers non-directional keys first)
+    ag._controller = None
+    gst.probe_stats.clear()
+    gst.pending_probe = None
+    gst.active_probe = None
+    gst.probe_stats["ArrowLeft"] = ProbeRecord(action_label="ArrowLeft", attempts=5, total_diff=12.0, max_diff=3.0)
+    gst.score_history = [(4.0, "0"), (9.5, "-400")]
+    stalled_act = ag.step(Observation(image=img, elapsed_s=10.5, info=info, frames=[]), [])
+    assert (stalled_act.meta or {}).get("mode") == "stalled_untried_probe"
+    k1 = stalled_act.params["steps"][0]["keys"][0]
+    assert k1 in ("x", "Space")
+    gst.probe_stats[k1] = ProbeRecord(action_label=k1, attempts=1, total_diff=0.5, max_diff=0.5)
+    gst.pending_probe = None
+    stalled_act2 = ag.step(Observation(image=img, elapsed_s=15.0, info=info, frames=[]), [])
+    assert (stalled_act2.meta or {}).get("mode") == "stalled_untried_probe"
+    k2 = stalled_act2.params["steps"][0]["keys"][0]
+    assert k2 in ("x", "Space") and k2 != k1
+
+    # Positive score or unknown '?' never triggers stalled untried probe
+    gst.score_history = [(4.0, "10"), (12.0, "20")]
+    assert ag._maybe_probe_stalled_untried(gst, Observation(image=img, elapsed_s=15.0, info=info, frames=[]), {}, confirmed_menu=False) is None
+    gst.score_history = [(4.0, "?"), (12.0, "?")]
+    assert ag._maybe_probe_stalled_untried(gst, Observation(image=img, elapsed_s=15.0, info=info, frames=[]), {}, confirmed_menu=False) is None
+
+    # 4. MenuMemory never replays known pause_keys or replays while _paused_overlay is active
+    ag._menu_memory.reset()
+    ag._menu_memory.observe(img, 0.4, Action("press_key", {"key": "Space", "hold_ms": 100}, {}), "tap Space 1", is_static=True, is_scene_change=False, confirmed_menu=True)
+    ag._menu_memory.observe(img, 1.0, Action("press_key", {"key": "Space", "hold_ms": 100}, {}), "tap Space 1", is_static=False, is_scene_change=True, confirmed_menu=False)
+    gst.pause_keys = ["Space"]
+    gst.opening_escaped = True
+    gst.coach_notes = "[playing] ok"
+    act_pause_skip = ag.step(Observation(image=img, elapsed_s=16.0, info=info, frames=[]), [])
+    assert (act_pause_skip.meta or {}).get("mode") != "menu_replay"
