@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT / "competition"))
 sys.path.insert(0, str(ROOT / "src"))
 
 from gga.protocol import Action, Observation, tools, validate  # noqa: E402
-from agent import Agent  # noqa: E402
+from gga_agent.agent import Agent  # noqa: E402
 from gga_agent.vlm_client import resolve_pct_params  # noqa: E402
 
 

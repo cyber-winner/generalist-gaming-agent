@@ -1,0 +1,366 @@
+"""Unit tests for v78 StartStepAgent / QwenAgent / o1 fixes on ozertuu_core."""
+from __future__ import annotations
+
+import io
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+_ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(_ROOT / "competition"), str(_ROOT / "src")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from gga.protocol import Observation, ToolSpec
+
+
+def _jpeg_from_arr(arr: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(arr.astype(np.uint8)).save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+def _solid_jpeg(rgb: tuple[int, int, int], box: tuple[int, int, int, int, tuple[int, int, int]] | None = None) -> bytes:
+    arr = np.full((180, 320, 3), rgb, dtype=np.uint8)
+    if box is not None:
+        x0, y0, x1, y1, col = box
+        arr[y0:y1, x0:x1] = col
+    return _jpeg_from_arr(arr)
+
+
+def _tools() -> list[ToolSpec]:
+    return [
+        ToolSpec(
+            name="sequence",
+            description="Run sequence",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "maxItems": 200,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "keys": {"type": "array"},
+                                "buttons": {"type": "array"},
+                                "x": {"type": "integer"},
+                                "y": {"type": "integer"},
+                                "duration_ms": {"type": "integer", "maximum": 10000},
+                            },
+                        },
+                    }
+                },
+            },
+        ),
+        ToolSpec(name="click", description="Click", parameters={"type": "object", "properties": {"x": {}, "y": {}}}),
+        ToolSpec(name="press_key", description="Key", parameters={"type": "object", "properties": {"key": {}}}),
+        ToolSpec(name="wait", description="Wait", parameters={"type": "object", "properties": {"duration_ms": {}, "release_inputs": {}}}),
+    ]
+
+
+def _obs(elapsed_s: float, img: bytes, controls: str = "Press Space to start", desc: str = "Test game", last_action=None) -> Observation:
+    return Observation(
+        image=img,
+        elapsed_s=elapsed_s,
+        frames=[],
+        last_action=last_action or {"ok": True},
+        info={
+            "width": 640,
+            "height": 360,
+            "controls": controls,
+            "description": desc,
+            "remaining_s": max(0.0, 600.0 - elapsed_s),
+        },
+    )
+
+
+def test_v78_start_candidates_avoids_blind_clicks_on_hold_mouse_only():
+    from gga_agent.o1.o1_actions import start_candidates
+
+    hold_cands = [o.label for o in start_candidates("Hold the mouse button (or touch) to grow something and release to lay it down.")]
+    assert "tap Space" in hold_cands
+    assert all(not c.startswith("click ") for c in hold_cands)
+
+    click_start = [o.label for o in start_candidates("Click NEW GAME to start. Hold the mouse button to drag.")]
+    assert any(c.startswith("click ") for c in click_start)
+
+    click_anywhere = [o.label for o in start_candidates("Click or tap to switch.")]
+    assert any(c.startswith("click ") for c in click_anywhere)
+
+
+def test_v78_menu_flicker_hysteresis_and_worked_validation():
+    from gga_agent.o1.o1_agent import TwoTierAgent
+    from gga_agent.o1.o1_actions import Option
+    from gga_agent.o1.o1_perception import Scene
+
+    class _DummyPicker:
+        def new_game(self):
+            pass
+
+        def pick(self, options, ctx):
+            return 0
+
+    menu_img = _solid_jpeg((15, 15, 30), (80, 40, 240, 140, (240, 200, 40)))
+    # One-frame flicker (e.g. blank flash) followed by return to menu must not break on_menu or set worked
+    flash_img = _solid_jpeg((240, 240, 240))
+    # Genuine gameplay screen (different layout & distance >= 0.03)
+    play_img = _solid_jpeg((40, 90, 150), (10, 10, 60, 160, (20, 220, 80)))
+
+    ag = TwoTierAgent(None, _DummyPicker())
+    ag._new_game({"controls": "Click to start"})
+    cand = Option("click 50%,50%", "click", target=(0.5, 0.5))
+
+    ag.steps = 1
+    ag._menu_state(_obs(0.2, menu_img), Scene(menu_img))
+    assert ag.on_menu is True
+
+    # Simulate sending a start candidate, then 1 flicker frame, then menu again
+    ag.last_candidate = cand
+    ag.menu_cand_used = True
+    ag._menu_state(_obs(0.4, flash_img), Scene(flash_img))
+    assert ag.on_menu is True  # single flicker kept on_menu
+    assert ag.worked is None
+
+    ag._menu_state(_obs(0.6, menu_img), Scene(menu_img))
+    assert ag.on_menu is True
+    assert ag.worked is None
+
+    # Now two genuine off-menu frames confirm menu_left and set worked
+    ag._menu_state(_obs(0.8, play_img), Scene(play_img))
+    assert ag.on_menu is True  # 1st off-menu frame waits for confirmation
+    ag._menu_state(_obs(1.0, play_img), Scene(play_img))
+    assert ag.on_menu is False
+    assert ag.worked is not None and ag.worked.label == "click 50%,50%"
+
+
+def test_v78_start_step_yields_when_coach_reads_playing_and_reengages_on_gameover(monkeypatch):
+    from gga_agent import ozertuu_core as oc
+
+    monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
+    monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
+    monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "hold d")
+
+    menu_img = _solid_jpeg((15, 15, 30), (80, 40, 240, 140, (240, 200, 40)))
+    # Sparse gameplay frame sharing >= 60% of opening ink (would stay on_menu=1 for 15s before v78)
+    sparse_play = _solid_jpeg((15, 15, 30), (80, 40, 240, 140, (240, 200, 40)))
+    real_play = _solid_jpeg((30, 120, 40), (10, 10, 60, 60, (250, 50, 50)))
+
+    ag = oc.StartStepAgent()
+    tools = _tools()
+    # Initial steps probe via start step
+    ag.step(_obs(0.2, menu_img), tools)
+    ag.step(_obs(0.4, menu_img), tools)
+    assert ag.gemma.steps == 0
+
+    # Coach inspects at t=4.0s and reads active playing screen
+    ag.gemma.notes = "SCREEN: Playing active level"
+    ag.gemma.notes_asked_t = 4.0
+    act = ag.step(_obs(4.6, sparse_play), tools)
+    # Should yield immediately to QwenAgent (no longer stuck probing up to 15s!)
+    assert ag.gemma.steps == 1
+    assert act.tool == "sequence"
+
+    # Leave menu genuinely for 2+ steps during real play
+    ag.step(_obs(5.0, real_play), tools)
+    ag.step(_obs(5.2, real_play), tools)
+    assert ag.on_menu is False
+
+    # Now player dies back to opening screen at t=20s (> notes_asked_t=4.0)
+    ag.last_candidate = ag.candidates[0]
+    ag.menu_cand_used = True
+    ag.step(_obs(20.0, menu_img), tools)
+    assert ag.on_menu is True
+    # Next even step must immediately probe via StartStepAgent rather than waiting for Coach
+    before_gemma_steps = ag.gemma.steps
+    ag.step(_obs(20.2, menu_img), tools)
+    # steps was incremented, start candidate fires on even ag.steps
+    if ag.steps % 2 == 0:
+        assert ag.gemma.steps == before_gemma_steps
+
+
+def test_v78_polarity_flip_does_not_kill_controller(monkeypatch):
+    from gga_agent import ozertuu_core as oc
+
+    monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
+    monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
+    monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "hold d")
+
+    ag = oc.QwenAgent()
+    tools = _tools()
+    dark = _solid_jpeg((10, 10, 10), (130, 70, 180, 110, (40, 180, 250)))
+    light = _solid_jpeg((245, 245, 245), (130, 70, 180, 110, (215, 75, 5)))  # exact polarity inversion
+    completely_new = _solid_jpeg((40, 200, 90), (20, 120, 300, 170, (200, 30, 30)))
+
+    ag.step(_obs(1.0, dark), tools)
+    ag._ctl_advice("CODE:\n```python\ndef control(s):\n    return 'hold ArrowRight'\n```")
+    assert ag.ctl is not None and ag.ctl.on
+
+    # Polarity flip must NOT stop Controller
+    ag.step(_obs(1.2, light), tools)
+    assert ag.ctl is not None and ag.ctl.on, "polarity inversion must not kill running controller"
+    assert ag.frozen == 0
+
+    # Genuine unrelated scene change MUST still stop Controller
+    ag.step(_obs(1.4, completely_new), tools)
+    assert not ag.ctl.on
+
+
+def test_v78_turn_hold_exits_on_sustained_live_motion(monkeypatch):
+    from gga_agent import ozertuu_core as oc
+
+    monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
+    monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
+    monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "hold Mouse 500 500 500")
+
+    ag = oc.QwenAgent()
+    tools = _tools()
+    f0 = _solid_jpeg((20, 20, 20))
+    f_move1 = _solid_jpeg((20, 20, 20), (40, 20, 260, 140, (220, 220, 220)))
+    f_move2 = _solid_jpeg((20, 20, 20), (10, 80, 200, 170, (60, 210, 240)))
+
+    ag.step(_obs(1.0, f0), tools)
+    ag._turn_advice({"MODE": "turns", "ACT": "click 500 500"})
+    assert ag.turn_hold is True
+
+    # Plays turn move
+    act = ag.step(_obs(1.2, f0), tools)
+    assert act.tool in ("click", "sequence")
+    assert ag.turn_until is not None
+
+    # After turn_until passes, 4 consecutive live moving frames (>2.5% diff) exit turn_hold
+    frames = [f_move1, f_move2, f_move1, f_move2]
+    for idx, img in enumerate(frames):
+        t = ag.turn_until + 0.2 * (idx + 1)
+        ag.step(_obs(t, img), tools)
+    assert ag.turn_hold is False
+
+
+def test_v78_ctl_compile_indented_import_and_timings():
+    from gga_agent import ozertuu_core as oc
+
+    fn, err = oc.ctl_compile("def control(s):\n    import math\n    return 'hold ArrowRight'\n")
+    assert fn is not None and err == ""
+
+    fn2, err2 = oc.ctl_compile("def control(s):\n    if s.t < 1:\n        import math\n    return 'wait 100'\n")
+    assert fn2 is not None and err2 == ""
+
+    assert oc.FlashNextBackend.timing["ACT_SECONDS"] == 0.0
+    assert oc.COACH_THINK == 1400
+    assert oc.FlashNextBackend.timing["PLAN_MAX_TOKENS"] == 850
+    assert oc.CONVO_TRIM_AT == 44000
+    assert oc.CONVO_KEEP_PAIRS == 3
+
+    ops = oc.parse_program("hold left_button 500 500 600")
+    assert len(ops) == 1 and ops[0]["buttons"] == ["left"] and ops[0]["ms"] == 600
+
+
+def test_v78_entrypoint_agent_sample_and_unseen_routing(monkeypatch):
+    import agent as entry_agent
+    from gga_agent import ozertuu_core as oc
+
+    monkeypatch.setattr(oc.MANAGER, "ready", lambda: False)
+    ag = entry_agent.Agent()
+    assert isinstance(ag.fallback, oc.StartStepAgent)
+
+    # Pure generalist path when sample solvers disabled
+    monkeypatch.setenv("GGA_ENABLE_SAMPLE_SOLVERS", "0")
+    obs = _obs(0.2, _solid_jpeg((10, 10, 10), (50, 50, 150, 120, (250, 250, 250))))
+    act = ag.step(obs, _tools())
+    assert act is not None
+
+
+def test_v78_mock_http_sglang_end_to_end(monkeypatch):
+    import json
+    import threading
+    import time as _time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from gga_agent import ozertuu_core as oc
+
+    seen = {"coach": 0, "actor": 0, "warmup": 0, "preserve": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/health":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n))
+            sys_msg = body["messages"][0]["content"]
+            if "Reply with one word." in sys_msg:
+                seen["warmup"] += 1
+                resp = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 100, "completion_tokens": 1}}
+            elif "expert video-game player and coach" in sys_msg:
+                seen["coach"] += 1
+                seen["preserve"].append((body.get("chat_template_kwargs") or {}).get("preserve_thinking"))
+                content = (
+                    "SCREEN: playing shooter\n"
+                    "SCORE: 100\n"
+                    "LEARNED: arrow keys move\n"
+                    "PLAN: track moving enemy\n"
+                    "MODE: live\n"
+                    "ACT: hold ArrowRight 300\n"
+                    "CODE:\n```python\ndef control(s):\n    import math\n    return 'hold ArrowRight'\n```"
+                )
+                resp = {
+                    "choices": [{"message": {"content": content, "reasoning_content": "brief thoughts"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 60, "prompt_tokens_details": {"cached_tokens": 200}},
+                }
+            else:
+                seen["actor"] += 1
+                resp = {"choices": [{"message": {"content": "hold ArrowRight"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 200, "completion_tokens": 5}}
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(resp).encode())
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        url = f"http://127.0.0.1:{port}"
+        monkeypatch.setattr(oc, "FLASH_URL", url)
+        mgr = oc.BackendManager()
+        mgr.flash = oc.FlashNextBackend(url, "flashnext")
+        coach = oc.BackgroundCoach(oc.FlashNextBackend(url, "flashnext"))
+        monkeypatch.setattr(oc, "MANAGER", mgr)
+        monkeypatch.setattr(oc, "BACKGROUND_COACH", coach)
+
+        ag = oc.StartStepAgent()
+        tools = _tools()
+        menu_img = _solid_jpeg((15, 15, 30), (80, 40, 240, 140, (240, 200, 40)))
+        play_img = _solid_jpeg((30, 100, 40), (10, 20, 70, 80, (240, 60, 60)))
+
+        # Step 1 triggers warmup + opening start step
+        a1 = ag.step(_obs(0.2, menu_img), tools)
+        assert a1 is not None
+        # Step 2..3 transition into play and let background coach start & finish
+        ag.step(_obs(0.4, play_img), tools)
+        ag.step(_obs(0.6, play_img), tools)
+        # Wait up to 3s for background coach future to finish
+        deadline = _time.time() + 3.0
+        while ag.gemma.pending_plan is not None and not ag.gemma.pending_plan[0].done() and _time.time() < deadline:
+            _time.sleep(0.02)
+        act_ctl = ag.step(_obs(1.0, play_img), tools)
+        assert act_ctl is not None
+        assert ag.gemma.ctl is not None and ag.gemma.ctl.on
+        assert seen["warmup"] == 4
+        assert seen["coach"] >= 1
+        assert all(p is True for p in seen["preserve"])
+    finally:
+        srv.shutdown()
+        srv.server_close()
