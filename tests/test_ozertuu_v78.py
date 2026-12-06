@@ -169,17 +169,58 @@ def test_v78_start_step_yields_when_coach_reads_playing_and_reengages_on_gameove
     ag.step(_obs(5.2, real_play), tools)
     assert ag.on_menu is False
 
-    # Now player dies back to opening screen at t=20s (> notes_asked_t=4.0)
-    ag.last_candidate = ag.candidates[0]
-    ag.menu_cand_used = True
-    ag.step(_obs(20.0, menu_img), tools)
+    # Past opening window (t=17s): moving overlap with opening (rainbow_dash/pulse bug) must NOT hijack
+    # unless screen is static (>=6 static steps) or Coach explicitly reads menu.
+    ag.step(_obs(17.0, menu_img), tools)
     assert ag.on_menu is True
-    # Next even step must immediately probe via StartStepAgent rather than waiting for Coach
+    act_moving = ag.step(_obs(17.2, menu_img), tools)
+    assert ag.gemma.mode != "start" and ag.previous != ag.candidates[0].label
+
+    # Once genuinely static for >=6 steps on opening/game-over screen at t>15s, StartStepAgent restarts immediately
+    for i in range(6):
+        ag.step(_obs(19.0 + 0.2 * i, menu_img), tools)
+    assert ag.static_steps >= 6
     before_gemma_steps = ag.gemma.steps
-    ag.step(_obs(20.2, menu_img), tools)
-    # steps was incremented, start candidate fires on even ag.steps
+    ag.step(_obs(20.4, menu_img), tools)
     if ag.steps % 2 == 0:
         assert ag.gemma.steps == before_gemma_steps
+
+
+def test_v79_controller_protected_on_menu_overlap_and_coach_launches_during_start(monkeypatch):
+    from concurrent.futures import Future
+    from gga_agent import ozertuu_core as oc
+
+    launched = []
+    fut = Future()
+    fut.set_result("SCREEN: playing arena\nSCORE: 10\nLEARNED: move\nPLAN: dodge\nMODE: live\nACT: hold Mouse 500 500")
+    monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
+    monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "hold d")
+    monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: True)
+    monkeypatch.setattr(oc.BACKGROUND_COACH, "start", lambda req: launched.append(req) or fut)
+
+    ag = oc.StartStepAgent()
+    tools = _tools()
+    menu_img = _solid_jpeg((15, 15, 30), (80, 40, 240, 140, (240, 200, 40)))
+    # On menu at t=0.2..0.8s: does NOT launch coach yet (lets cheap start probes escape first)
+    ag.step(_obs(0.2, menu_img), tools)
+    ag.step(_obs(0.4, menu_img), tools)
+    assert len(launched) == 0
+
+    # By t=1.0s while still on menu, Coach launches cleanly in background
+    ag.step(_obs(1.0, menu_img), tools)
+    assert len(launched) == 1
+
+    # Next step collects future -> SCREEN: playing -> StartStepAgent yields immediately!
+    ag.step(_obs(1.2, menu_img), tools)
+    assert ag.gemma.steps >= 1
+    assert "arena" in ag.gemma.notes
+
+    # Running Controller must NOT be stopped when opening screen overlaps during active play
+    ag.gemma._ctl_advice("CODE:\n```python\ndef control(s):\n    return 'hold Mouse 450 450'\n```")
+    assert ag.gemma.ctl is not None and ag.gemma.ctl.on
+    act = ag.step(_obs(25.6, menu_img), tools)
+    assert ag.gemma.ctl.on is True
+    assert ag.gemma.mode == "ctl" and act is not None
 
 
 def test_v78_polarity_flip_does_not_kill_controller(monkeypatch):
@@ -249,8 +290,8 @@ def test_v78_ctl_compile_indented_import_and_timings():
     assert fn2 is not None and err2 == ""
 
     assert oc.FlashNextBackend.timing["ACT_SECONDS"] == 0.0
-    assert oc.COACH_THINK == 1400
-    assert oc.FlashNextBackend.timing["PLAN_MAX_TOKENS"] == 850
+    assert oc.COACH_THINK == 1100
+    assert oc.FlashNextBackend.timing["PLAN_MAX_TOKENS"] == 800
     assert oc.CONVO_TRIM_AT == 44000
     assert oc.CONVO_KEEP_PAIRS == 3
 

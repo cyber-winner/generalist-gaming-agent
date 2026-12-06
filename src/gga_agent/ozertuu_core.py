@@ -49,7 +49,7 @@ import base64, contextlib, io, json, os, re, signal, threading, time, urllib.req
 from PIL import Image
 
 
-COACH_THINK = 1400   # tokens of coach reasoning per call (fast 3-6s Coach replies, 0 length stalls)
+COACH_THINK = 1100   # tokens of coach reasoning per call (fast 3-5s Coach replies, 0 length stalls)
 COACH_STATS = {'calls': 0, 'fallbacks': 0, 'think_chars': 0, 'seconds': 0.0}
 
 
@@ -82,7 +82,7 @@ class FlashNextBackend:
     name = 'flashnext'
     # 6B active params + MTP drafting -> far faster replies than a dense 31B: no artificial actor sleep
     timing = dict(ACT_SECONDS=0.0, PLAN_SECONDS=2.5, PLAN_EVERY_S=15.0, PLAN_MIN_GAP_S=6.0,
-                  ACT_MAX_TOKENS=56, PLAN_MAX_TOKENS=850)
+                  ACT_MAX_TOKENS=56, PLAN_MAX_TOKENS=800)
 
     def __init__(self, url, model):
         self.url, self.model = url.rstrip('/'), model
@@ -1297,9 +1297,9 @@ LEARNED: the rules and facts established so far in this game (carry earlier ones
 PLAN: the best concrete tactic for the next 30 seconds (where to click, which keys, what to avoid)
 MODE: live or turns
 ACT: one line of commands to run now (turns: your move, played once as written)'''
-SYSTEM_PLAN = (SYSTEM_PLAN.replace('\nReply in exactly this format', CTL_COACH + '\nReply in exactly this format')
-               + '\nCODE: none, keep, or a controller in a ```python block (fast real-time games only)'
-               + '\nKeep internal thinking focused and brief (<350 words) before replying in the exact format above.')
+SYSTEM_PLAN = (SYSTEM_PLAN.replace('\nReply in exactly this format',
+                                   CTL_COACH + '\nKeep internal thinking brief (under 250 words) before answering.\nReply in exactly this format')
+               + '\nCODE: none, keep, or a controller in a ```python block (fast real-time games only)')
 _TB_TIP = '''
 TURN-BASED / GRID GAMES: read the HUD first (battery, energy, steps, health, floor, score) and plan a route to the goal, exit or next pickup before moving. Never walk into walls, and never repeat a move that changed nothing: try another direction or key instead. Prefer moves that make progress (new tiles, next floor, score up).'''
 SYSTEM_ACT = SYSTEM_ACT + _TB_TIP
@@ -1847,6 +1847,7 @@ class QwenAgent:
         self.game_epoch = getattr(self, 'game_epoch', 0) + 1
         print('coach thinking so far:', COACH_STATS)
         self.steps = 0
+        self.obs_steps = 0
         self.notes = ''
         self.big_before = None
         self.convo = CoachConvo()
@@ -1904,13 +1905,14 @@ class QwenAgent:
         return action
 
     # -- core --------------------------------------------------------------------------------------------
-    def _step(self, obs, tools):
+    def observe_and_coach(self, obs, tools, delay_first_coach_until=0.0):
+        """Process observation, update tracker/frames, and poll/launch BackgroundCoach without blocking."""
         el = float(getattr(obs, 'elapsed_s', 0.0) or 0.0)
         info = getattr(obs, 'info', None) or {}
         desc = str(info.get('description', ''))
         receipt = getattr(obs, 'last_action', None) or {}
         restarted = any(d.get('code') in ('reload', 'relaunch') for d in (receipt.get('dropped') or []))
-        if restarted or el < self.last_elapsed - 0.5 or (self.desc is not None and desc != self.desc):
+        if self.obs_steps > 0 and (restarted or el < self.last_elapsed - 0.5 or (self.desc is not None and desc != self.desc)):
             self._new_game()
         self.desc = desc
         self.last_elapsed = el
@@ -1921,7 +1923,6 @@ class QwenAgent:
         W = int(info.get('width') or frame.size[0])
         H = int(info.get('height') or frame.size[1])
 
-        # screen change in the interval that just ended
         small = _small(frame)
         delta = 1.0 if self.prev_small is None else float(np.abs(small - self.prev_small).mean())
         inv_delta = delta if self.prev_small is None else float(np.abs((1.0 - small) - self.prev_small).mean())
@@ -1934,8 +1935,6 @@ class QwenAgent:
             if a and b:
                 motion = float(np.abs(_small(Image.open(io.BytesIO(b))) - _small(Image.open(io.BytesIO(a)))).mean())
         active = max(delta, motion) if self.prev_small is not None else 1.0
-        # A reply takes effect at the grid point of the NEXT observation, so the change seen now belongs to the
-        # program that was running before this point, not to the one sent last step (that one starts now).
         if self.run_entry is not None and self.prev_small is not None:
             e = self.run_entry
             e['change'] = max(e['change'] or 0.0, delta)
@@ -1955,15 +1954,15 @@ class QwenAgent:
         if refused and self.last_tool == 'sequence':
             self.seq_refusals += 1
             if self.seq_refusals >= 3:
-                self.use_sequence = False      # harness keeps refusing programs: degrade to single tools
+                self.use_sequence = False
         elif self.last_tool == 'sequence':
             self.seq_refusals = 0
 
         self._update_crop(frame, W, H)
         if scene_delta > BIG_CHANGE:
             self.coach_reply_can_act = False
-            if self.frames and self.steps > 2:
-                self.big_before = (self.frames[-1][0], self.frames[-1][1], el)   # the screen just before a scene change
+            if self.frames and self.obs_steps > 2:
+                self.big_before = (self.frames[-1][0], self.frames[-1][1], el)
         self.frames.append((el, obs.image))
         try:
             held = ran['cmd'] if ran is not None and el - ran['t'] < 2.0 else None
@@ -1973,6 +1972,43 @@ class QwenAgent:
         except Exception as e:
             print('ctl tracker error:', repr(e)[:160])
             self.ctl_vnow = None
+        self.obs_steps += 1
+
+        if MANAGER.ready():
+            if self.pending_plan is not None:
+                fut, fut_epoch = self.pending_plan
+                if fut.done():
+                    try:
+                        advice = fut.result()
+                    except Exception as e:
+                        print('coach error:', repr(e)[:200])
+                        advice = ''
+                    self.pending_plan = None
+                    if fut_epoch == self.game_epoch and advice and self.plan_t is not None and el - self.plan_t <= COACH_STALE_S:
+                        self._read_advice(advice, self.plan_t, allow_actions=self.coach_reply_can_act, asked_t=self.plan_t)
+            since = None if self.plan_t is None else el - self.plan_t
+            need_plan = ((since is None and el >= delay_first_coach_until)
+                         or (since is not None and (
+                             since >= (CTL_PLAN_EVERY_S if self.ctl is not None and self.ctl.on else T('PLAN_EVERY_S'))
+                             or (self.frozen >= 3 and since >= T('PLAN_MIN_GAP_S'))
+                             or (scene_delta > BIG_CHANGE and since >= T('PLAN_MIN_GAP_S'))
+                             or (self._looping() and since >= T('PLAN_MIN_GAP_S')))))
+            if self.turn_hold and not (self.ctl is not None and self.ctl.on):
+                need_plan = (self.turn_ops is None and self.turn_until is not None and el >= self.turn_until
+                             and (self.turn_still >= 3 or el >= self.turn_until + TURN_SETTLE_MAX_S))
+            if need_plan and self.pending_plan is None and BACKGROUND_COACH.available():
+                self.coach_reply_can_act = True
+                self.pending_plan = (BACKGROUND_COACH.start(self._plan_request(info, el, refused)), self.game_epoch)
+                self.plan_t = el
+
+        return (frame, W, H, el, info, delta, scene_delta, active, refused, skey)
+
+    def _step(self, obs, tools):
+        ctx = self.observe_and_coach(obs, tools)
+        return self.act_with_ctx(obs, tools, ctx)
+
+    def act_with_ctx(self, obs, tools, ctx):
+        frame, W, H, el, info, delta, scene_delta, active, refused, skey = ctx
         self.steps += 1
 
         if not MANAGER.ready():   # model server still loading or restarting: cheap probes, no model
@@ -1980,33 +2016,6 @@ class QwenAgent:
             ops = parse_program(UNSTICK[self.unstick_i % len(UNSTICK)])
             self.unstick_i += 1
             return self._send(ops, W, H, el, None), 1.0
-
-        since = None if self.plan_t is None else el - self.plan_t
-        need_plan = (since is None or since >= (CTL_PLAN_EVERY_S if self.ctl is not None and self.ctl.on
-                                               else T('PLAN_EVERY_S'))
-                     or (self.frozen >= 3 and since >= T('PLAN_MIN_GAP_S'))
-                     or (scene_delta > BIG_CHANGE and since >= T('PLAN_MIN_GAP_S'))
-                     or (self._looping() and since >= T('PLAN_MIN_GAP_S')))
-
-        if self.pending_plan is not None:
-            fut, fut_epoch = self.pending_plan
-            if fut.done():
-                try:
-                    advice = fut.result()
-                except Exception as e:
-                    print('coach error:', repr(e)[:200])
-                    advice = ''
-                self.pending_plan = None
-                if fut_epoch == self.game_epoch and advice and self.plan_t is not None and el - self.plan_t <= COACH_STALE_S:
-                    self._read_advice(advice, self.plan_t, allow_actions=self.coach_reply_can_act, asked_t=self.plan_t)
-        if self.turn_hold and not (self.ctl is not None and self.ctl.on):
-            # turns: ask again once the coach's move has played and the screen has settled
-            need_plan = (self.turn_ops is None and self.turn_until is not None and el >= self.turn_until
-                         and (self.turn_still >= 3 or el >= self.turn_until + TURN_SETTLE_MAX_S))
-        if need_plan and self.pending_plan is None and BACKGROUND_COACH.available():
-            self.coach_reply_can_act = True
-            self.pending_plan = (BACKGROUND_COACH.start(self._plan_request(info, el, refused)), self.game_epoch)
-            self.plan_t = el
 
         # The coach's controller plays every grid point between model replies (variant C).
         if self.ctl is not None and self.ctl.on:
@@ -2516,18 +2525,23 @@ class Agent(TwoTierAgent):
         self._menu_state(obs, scene)
         if prev_on_menu != self.on_menu:
             _tlog(f"t={obs.elapsed_s:.1f}s MENU on={int(self.on_menu)} worked={self.worked.label if self.worked else None!r}")
+        ctx = self.gemma.observe_and_coach(obs, tools, delay_first_coach_until=(1.0 if self.on_menu else 0.0))
         notes = getattr(self.gemma, 'notes', '')
         notes_t = float(getattr(self.gemma, 'notes_asked_t', -1.0))
         coach_known = bool(notes)
         coach_menu = coach_reads_menu(notes)
-        if not coach_known or notes_t < self.menu_since:
-            wants_menu = (obs.elapsed_s <= PROBE_OPEN_S) or coach_menu or (self.menu_since > PROBE_OPEN_S and self.on_menu)
-        else:
-            wants_menu = coach_menu or (getattr(self.gemma, 'frozen', 0) >= 15)
-
         ctl = getattr(self.gemma, 'ctl', None)
+        ctl_running = ctl is not None and ctl.on
+        if ctl_running:
+            # Protect live Controller from false ink_match overlaps (only yield if Coach sees menu)
+            wants_menu = coach_menu
+        elif obs.elapsed_s <= PROBE_OPEN_S:
+            wants_menu = (not coach_known) or (notes_t < self.menu_since) or coach_menu or (self.static_steps >= 15)
+        else:
+            wants_menu = coach_menu or (self.on_menu and self.static_steps >= 6)
+
         if (self.on_menu and wants_menu and not getattr(self.gemma, 'turn_hold', False)):
-            if ctl is not None and ctl.on:
+            if ctl_running:
                 self.gemma._ctl_stop('menu appeared', obs.elapsed_s)
             option = self._start_candidate(obs)
             if option is not None:
@@ -2539,7 +2553,14 @@ class Agent(TwoTierAgent):
             if obs.elapsed_s - self.menu_since < START_PATIENCE_S:
                 self.step_s = time.time() - began
                 return Action('skip')            # between two candidates: let the last one take effect
-        action = self.gemma.step(obs, tools)
+        t_act0 = time.time()
+        try:
+            action, pad = self.gemma.act_with_ctx(obs, tools, ctx)
+        except Exception as e:
+            print('agent error:', repr(e)[:300])
+            action, pad = Action('skip'), T('ACT_SECONDS')
+        self.gemma.thought_s = time.time() - t_act0
+        time.sleep(max(0.0, pad - self.gemma.thought_s))
         self.previous = self.gemma.last_action
         self.step_s = time.time() - began
         if self.steps <= 6 or self.steps % 10 == 0:
