@@ -2964,6 +2964,56 @@ def test_v66_kv_prefix_pending_code_keep_running_and_untried_probe(monkeypatch: 
     ag._menu_memory.observe(img, 1.0, Action("press_key", {"key": "Space", "hold_ms": 100}, {}), "tap Space 1", is_static=False, is_scene_change=True, confirmed_menu=False)
     gst.pause_keys = ["Space"]
     gst.opening_escaped = True
-    gst.coach_notes = "[playing] ok"
+    gst.coach_notes = "[playing | score=0] LEARNED: Space caused paused menu | PLAN: move"
     act_pause_skip = ag.step(Observation(image=img, elapsed_s=22.0, info=info, frames=[]), [])
     assert (act_pause_skip.meta or {}).get("mode") != "menu_replay"
+
+    # 5. Pause guard enforces >=3.0s cooldown even when _paused_overlay is False and ignores "paused" in LEARNED
+    from types import SimpleNamespace
+    from gga_agent.agent import _MENU_SCREEN_RE
+
+    ag._pause_unpause_t = 22.0
+    ag._paused_overlay = False
+    gst.static_steps = 5
+    act_space_blocked, m_blocked, _ = ag._guard_pause_action(
+        gst,
+        Observation(image=img, elapsed_s=22.5, info=info, frames=[]),
+        SimpleNamespace(is_static=True),  # type: ignore[arg-type]
+        Action("press_key", {"key": "Space"}, {}),
+        "vlm_actor",
+        "vlm:tap Space 1",
+        {},
+        confirmed_menu=True,
+    )
+    assert m_blocked == "pause_guard" and act_space_blocked.tool != "press_key"
+    assert not _MENU_SCREEN_RE.search(gst.coach_notes.split("]", 1)[0].split("|", 1)[0])
+
+    # 6. Pure-mouse game (candidate_keys=[]) defers Turn-1 CODE and installs at t>=7s
+    mouse_info = {"width": 256, "height": 256, "description": "Pick items", "controls": "Click targets."}
+    ag_m = Agent()
+    ag_m.vlm = _FakeVLM()  # type: ignore[assignment]
+    ag_m.actor_wait_s = 0.0
+    ag_m.actor_moving_wait_s = 0.0
+    ag_m.coach_min_gap_s = 999.0
+    ag_m.ctl_min_elapsed_s = 7.0
+    ag_m.step(Observation(image=img, elapsed_s=0.2, info=mouse_info, frames=[]), [])
+    mgst = ag_m.lifecycle.state
+    assert mgst is not None and not mgst.candidate_keys
+    mgst.opening_escaped = True
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="playing",
+            score_text="0",
+            learned="click items",
+            plan="move",
+            act_line="",
+            code_text="def control(s):\n    return 'click 500 500'\n",
+            game_index=1,
+            elapsed_s=5.0,
+            scene_hash="hm1",
+        )
+    )
+    ag_m.step(Observation(image=img, elapsed_s=5.2, info=mouse_info, frames=[]), [])
+    assert ag_m._pending_coach_code is not None and ag_m._controller is None
+    ag_m.step(Observation(image=img, elapsed_s=7.2, info=mouse_info, frames=[]), [])
+    assert ag_m._controller is not None and ag_m._controller.on is True

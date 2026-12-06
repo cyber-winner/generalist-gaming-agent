@@ -166,6 +166,7 @@ class Agent:
         self._last_menu_replay: tuple[float, str, int] | None = None
         self._paused_overlay: bool = False
         self._pause_unpause_t: float = -10.0
+        self._pending_coach_code: str | None = None
 
     @staticmethod
     def _note_pause_key(state: GameState, key: str) -> None:
@@ -193,13 +194,11 @@ class Agent:
         pk = _single_key_from_action(act)
         if pk not in state.pause_keys:
             return act, mode, summary
-        allow_one_unpause = confirmed_menu and (
-            (not self._paused_overlay)
-            or (
-                vis.is_static
-                and state.static_steps >= 2
-                and (obs.elapsed_s - self._pause_unpause_t) >= 3.0
-            )
+        allow_one_unpause = (
+            confirmed_menu
+            and vis.is_static
+            and state.static_steps >= 2
+            and (obs.elapsed_s - self._pause_unpause_t) >= 3.0
         )
         if allow_one_unpause:
             self._pause_unpause_t = obs.elapsed_s
@@ -508,6 +507,7 @@ class Agent:
                 if obs.elapsed_s >= self.ctl_min_elapsed_s or self._ctl_tracker.me() is not None:
                     self._ctl_offered = True
                 self._controller = None
+                self._pending_coach_code = None
                 state.ctl_note = ""
             elif low in ("keep", "resume", "continue"):
                 if self._controller is not None:
@@ -538,14 +538,28 @@ class Agent:
                 min_ctl_s = self._ctl_unlock_s(state)
                 if self._ctl_quick_deaths >= 2:
                     self._controller = None
+                    self._pending_coach_code = None
                     state.ctl_note = "controller failed 2x in this game; disabled CODE in favor of Actor"
                 elif menu_screen:
                     state.ctl_note = "on menu screen — handle menu first and write CODE: none"
                 elif obs.elapsed_s < min_ctl_s and (state.intro_wait_s > 0 or self._ctl_tracker.me() is None):
-                    state.ctl_note = (
-                        f"waiting for t>={min_ctl_s:g}s or s.me() lock before installing CODE"
-                    )
+                    if not state.candidate_keys and adv.elapsed_s >= state.intro_wait_s:
+                        fn_pending, err_pending = compile_controller(code_raw)
+                        if fn_pending is not None:
+                            self._pending_coach_code = code_raw
+                            state.ctl_note = (
+                                f"waiting for t>={min_ctl_s:g}s or s.me() lock before installing CODE"
+                            )
+                        else:
+                            self._pending_coach_code = None
+                            state.ctl_note = f"previous CODE rejected: {err_pending}"
+                    else:
+                        self._pending_coach_code = None
+                        state.ctl_note = (
+                            f"waiting for t>={min_ctl_s:g}s or s.me() lock before installing CODE"
+                        )
                 else:
+                    self._pending_coach_code = None
                     self._install_controller_source(state, obs, code_raw)
         compiled_act: Action | None = None
         act_clean = ""
@@ -671,6 +685,32 @@ class Agent:
         self._controller = Controller(fn=fn, src=code_raw, t0=obs.elapsed_s)
         state.ctl_note = ""
         return True
+
+    def _maybe_install_pending_controller(
+        self,
+        state: GameState,
+        obs: Observation,
+        *,
+        confirmed_menu: bool,
+        matched_menu: Any,
+    ) -> None:
+        """Promote validated Turn-1 CODE on pure-mouse games once maturity gates unlock."""
+        if (
+            self._pending_coach_code is None
+            or state.candidate_keys
+            or self._controller is not None
+            or self._ctl_quick_deaths >= 2
+            or confirmed_menu
+            or matched_menu is not None
+        ):
+            return
+        min_ctl_s = self._ctl_unlock_s(state)
+        unlocked = obs.elapsed_s >= min_ctl_s or (state.intro_wait_s <= 0 and self._ctl_tracker.me() is not None)
+        if not unlocked or (state.require_click_start and not state.opening_escaped):
+            return
+        pending_src = self._pending_coach_code
+        self._pending_coach_code = None
+        self._install_controller_source(state, obs, pending_src)
 
     def _maybe_probe_stalled_untried(
         self,
@@ -1311,6 +1351,7 @@ class Agent:
                 self._last_menu_replay = None
                 self._paused_overlay = False
                 self._pause_unpause_t = -10.0
+                self._pending_coach_code = None
                 self._ctl_offered = False
                 self._ctl_quick_deaths = 0
                 self._post_intro_coached = False
@@ -1406,9 +1447,14 @@ class Agent:
 
             replay_src_act = self._last_non_skip_act[0] if self._last_non_skip_act else None
             replay_src_lbl = self._last_non_skip_act[1] if self._last_non_skip_act else ""
+            scr_hdr = (
+                state.coach_notes.split("]", 1)[0].split("|", 1)[0]
+                if state.coach_notes.startswith("[")
+                else ""
+            )
             confirmed_menu = bool(
                 (state.require_click_start and not state.opening_escaped)
-                or _MENU_SCREEN_RE.search(state.coach_notes)
+                or _MENU_SCREEN_RE.search(scr_hdr)
             )
             is_static_screen = bool(vis.is_static or (len(obs.frames) >= 2 and vis.intra_diff < 0.8))
             matched_menu = self._menu_memory.observe(
@@ -1471,6 +1517,9 @@ class Agent:
                 return self._dispatch(state, obs, vis, self._opener_or_unstuck_action(state, obs, meta), launch_coach=False)
 
             # 1b. Closed-loop 5Hz AutoPILOT pixel controller (runs before skip_running for real-time reaction)
+            self._maybe_install_pending_controller(
+                state, obs, confirmed_menu=confirmed_menu, matched_menu=matched_menu
+            )
             ctl_act = self._step_controller(state, obs, vis, meta)
             if ctl_act is not None:
                 self._turn_hold = False
