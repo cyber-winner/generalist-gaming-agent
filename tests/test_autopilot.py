@@ -3017,3 +3017,22 @@ def test_v66_kv_prefix_pending_code_keep_running_and_untried_probe(monkeypatch: 
     assert ag_m._pending_coach_code is not None and ag_m._controller is None
     ag_m.step(Observation(image=img, elapsed_s=7.2, info=mouse_info, frames=[]), [])
     assert ag_m._controller is not None and ag_m._controller.on is True
+
+    # 7. CODE: keep when no controller is active nudges Coach to emit CODE or CODE: none
+    ag_m._controller = None
+    ag_m._pending_coach_code = None
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="playing",
+            score_text="-400",
+            learned="crashed",
+            plan="recover",
+            act_line="tap Space 1",
+            code_text="keep",
+            game_index=1,
+            elapsed_s=10.0,
+            scene_hash="hm2",
+        )
+    )
+    ag_m.step(Observation(image=img, elapsed_s=10.2, info=mouse_info, frames=[]), [])
+    assert "no controller active" in mgst.ctl_note

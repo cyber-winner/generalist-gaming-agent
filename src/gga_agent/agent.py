@@ -534,6 +534,13 @@ class Agent:
                         state.ctl_note = (
                             f"cannot resume previous controller ({why_no}); write fixed CODE or CODE: none"
                         )
+                elif (
+                    self._pending_coach_code is None
+                    and not menu_screen
+                    and self._ctl_quick_deaths < 2
+                    and (obs.elapsed_s >= self._ctl_unlock_s(state) or self._ctl_tracker.me() is not None)
+                ):
+                    state.ctl_note = "no controller active — write python CODE or CODE: none"
             else:
                 min_ctl_s = self._ctl_unlock_s(state)
                 if self._ctl_quick_deaths >= 2:
