@@ -2584,3 +2584,148 @@ def test_v63_gameover_regex_pause_trap_and_early_probe() -> None:
     act_no_probe = ag2.step(Observation(image=img_a, elapsed_s=10.8, info=tube_info, frames=[]), [])
     assert (act_no_probe.meta or {}).get("mode") != "probe"
     assert gst2.probe_queue == ["Backspace"]
+
+
+def test_v64_pause_overlay_scrub_and_zero_score_playing_gate() -> None:
+    from gga_agent.agent import Agent
+    from gga_agent.vlm_client import ActorDecision, CoachAdvice
+
+    img_a = _scene_jpeg(bg=(20, 25, 30), player_xy=(128, 128))
+    img_b = _scene_jpeg(bg=(80, 90, 100), player_xy=(40, 40))
+    advice_q: list[CoachAdvice] = []
+    actor_q: list[ActorDecision] = []
+
+    class _VLM:
+        configured = True
+        enable_autopilot = True
+        coach_stateful = True
+        actor_busy = False
+        coach_busy = False
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, elapsed_s: float):
+            return advice_q.pop(0) if advice_q else None
+
+        def pop_actor_decision(self, game_index: int, max_age_s: float = 2.0):
+            return actor_q.pop(0) if actor_q else None
+
+        def trigger_actor(self, **kw: object) -> bool:
+            return True
+
+        def trigger_coach(self, **kw: object) -> bool:
+            return True
+
+    ag = Agent()
+    ag.vlm = _VLM()  # type: ignore[assignment]
+    ag.actor_wait_s = 0.0
+    ag.actor_moving_wait_s = 0.0
+    ag.coach_min_gap_s = 999.0
+    info = {"width": 256, "height": 256, "description": "Tube", "controls": "Press Space to start, A/D turn."}
+    ag.step(Observation(image=img_a, elapsed_s=0.2, info=info, frames=[]), [])
+    gst = ag.lifecycle.state
+    assert gst is not None
+
+    # 1. Zero-score "playing" does NOT prematurely mark a start menu as escaped.
+    advice_q.append(
+        CoachAdvice(
+            screen_state="playing — hero on backdrop",
+            score_text="POINTS: 0",
+            learned="click start",
+            plan="click",
+            act_line="click 500 500",
+            game_index=1,
+            elapsed_s=5.0,
+            scene_hash="h0",
+            mode_line="live",
+        )
+    )
+    ag.step(Observation(image=img_a, elapsed_s=5.2, info=info, frames=[]), [])
+    assert gst.opening_escaped is False
+
+    # Positive score DOES unlock opening_escaped even on low-diff screens.
+    advice_q.append(
+        CoachAdvice(
+            screen_state="playing",
+            score_text="12",
+            learned="moving",
+            plan="steer",
+            act_line="tap d 1",
+            game_index=1,
+            elapsed_s=6.0,
+            scene_hash="h1",
+            mode_line="live",
+        )
+    )
+    ag.step(Observation(image=img_a, elapsed_s=6.2, info=info, frames=[]), [])
+    assert gst.opening_escaped is True
+
+    # 2. Paused overlay allows one unpause Space on static pause screen, then blocks repeats
+    #    and scrubs stale [paused] header once visual transition (>= 2.5) happens.
+    actor_q.append(
+        ActorDecision(
+            action=Action("press_key", {"key": "Space"}, {}),
+            summary="tap Space 1",
+            game_index=1,
+            elapsed_s=7.0,
+            created_wall_t=time.monotonic(),
+            latency_s=0.1,
+        )
+    )
+    ag.step(Observation(image=img_a, elapsed_s=7.2, info=info, frames=[]), [])
+    gst.static_steps = 3
+    advice_q.append(
+        CoachAdvice(
+            screen_state="paused — PAUSE text visible",
+            score_text="12",
+            learned="paused",
+            plan="unpause",
+            act_line="wait 200",
+            game_index=1,
+            elapsed_s=7.4,
+            scene_hash="h2",
+            mode_line="live",
+        )
+    )
+    ag.step(Observation(image=img_a, elapsed_s=7.4, info=info, frames=[]), [])
+    assert ag._paused_overlay is True and "Space" in gst.pause_keys
+
+    # First Space on static pause screen is allowed once to unpause.
+    actor_q.append(
+        ActorDecision(
+            action=Action("press_key", {"key": "Space"}, {}),
+            summary="tap Space 1",
+            game_index=1,
+            elapsed_s=7.6,
+            created_wall_t=time.monotonic(),
+            latency_s=0.1,
+        )
+    )
+    act1 = ag.step(Observation(image=img_a, elapsed_s=7.8, info=info, frames=[]), [])
+    assert (act1.meta or {}).get("mode") == "vlm_actor"
+
+    # Immediate repeat Space (<3s) is intercepted even if coach_notes still mentions paused!
+    actor_q.append(
+        ActorDecision(
+            action=Action("press_key", {"key": "Space"}, {}),
+            summary="tap Space 1",
+            game_index=1,
+            elapsed_s=8.0,
+            created_wall_t=time.monotonic(),
+            latency_s=0.1,
+        )
+    )
+    act2 = ag.step(Observation(image=img_a, elapsed_s=8.2, info=info, frames=[]), [])
+    assert (act2.meta or {}).get("mode") == "pause_guard"
+
+    # Visual transition >= 2.5 clears _paused_overlay and scrubs stale [paused] header.
+    ag.step(Observation(image=img_b, elapsed_s=8.4, info=info, frames=[]), [])
+    assert ag._paused_overlay is False
+    assert gst.coach_notes.startswith("[resumed]")
