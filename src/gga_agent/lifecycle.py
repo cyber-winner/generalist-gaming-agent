@@ -91,6 +91,7 @@ class GameState:
     require_click_start: bool = False
     uses_drag: bool = False
     avoid_keys: list[str] = field(default_factory=list)
+    pause_keys: list[str] = field(default_factory=list)
     intro_wait_s: float = 0.0
     click_start_attempts: int = 0
     turn: int = 0
@@ -188,7 +189,7 @@ class GameState:
                 x0, y0, x1, y1 = diff_bbox_999
                 loc = f"@({x0}..{x1},{y0}..{y1})"
             self.effect_log.append(f"{elapsed_s:.1f}s {self.active_action_label} -> diff={step_diff:.1f}{loc}")
-            if self.opening_escaped or elapsed_s >= 2.2:
+            if self.opening_escaped or elapsed_s >= 2.2 or step_diff >= 1.5:
                 for tok in _extract_effect_tokens(self.active_action_label):
                     rec = self.probe_stats.setdefault(tok, ProbeRecord(action_label=tok))
                     rec.attempts += 1

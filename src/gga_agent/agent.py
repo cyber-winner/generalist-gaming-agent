@@ -47,11 +47,11 @@ _DEATH_RE = re.compile(
 )
 
 _MENU_SCREEN_RE = re.compile(
-    r"title|main menu|start menu|pause menu|game menu|menu screen|on the menu|"
-    r"start screen|splash|press (any key|a key|space|enter|start)|"
+    r"title|main[ _-]menu|start[ _-]menu|pause[ _-]menu|game[ _-]menu|menu[ _-]screen|on the menu|"
+    r"start[ _-]screen|splash|press (any key|a key|space|enter|start)|"
     r"click (to |on )?(start|play|begin|continue)|tap to (start|play)|"
-    r"play button|start button|game ?over|you (died|lose|lost)|try again|retry|"
-    r"continue\?|paused|level (complete|cleared|select)|stage clear|victory|you win|loading",
+    r"play[ _-]button|start[ _-]button|game[ _-]?over|you (died|lose|lost)|try[ _-]again|retry|"
+    r"continue\?|paused|level[ _-](complete|cleared|select)|stage[ _-]clear|victory|you win|loading",
     re.I,
 )
 
@@ -63,6 +63,29 @@ _WASD_FOUR = frozenset({"w", "a", "s", "d"})
 
 def _has_mouse_command(cmd_line: str) -> bool:
     return bool(_MOUSE_CMD_RE.search(cmd_line or ""))
+
+
+def _single_key_from_action(act: Action | None) -> str | None:
+    """Return the sole keyboard key pressed by an action, or None for mouse/multi-key actions."""
+    if act is None:
+        return None
+    if act.tool == "press_key":
+        k = str((act.params or {}).get("key", "") or "").strip()
+        return k or None
+    if act.tool == "sequence":
+        pressed: set[str] = set()
+        for st in (act.params or {}).get("steps") or ():
+            if not isinstance(st, dict):
+                continue
+            if st.get("buttons"):
+                return None
+            for k in st.get("keys") or ():
+                ks = str(k).strip()
+                if ks:
+                    pressed.add(ks)
+        if len(pressed) == 1:
+            return next(iter(pressed))
+    return None
 
 
 def _action_program_s(act: Action, fps: float = 20.0) -> float:
@@ -137,6 +160,53 @@ class Agent:
         self._trace_last_mode: str = ""
         self._trace_was_escaped: bool = False
         self._min_actor_frame_s: float = -1.0
+        self._last_non_replay_key: tuple[float, str] | None = None
+        self._last_menu_replay: tuple[float, str, int] | None = None
+
+    @staticmethod
+    def _note_pause_key(state: GameState, key: str) -> None:
+        if not key:
+            return
+        if key not in state.pause_keys:
+            state.pause_keys.append(key)
+        if key not in state.avoid_keys:
+            state.avoid_keys.append(key)
+
+    def _guard_pause_action(
+        self,
+        state: GameState,
+        vis: VisualMetrics,
+        act: Action,
+        mode: str,
+        summary: str,
+        meta: dict[str, Any],
+        confirmed_menu: bool,
+    ) -> tuple[Action, str, str]:
+        """Swap out a learned pause-toggle key when already in active play."""
+        if not (state.opening_escaped and state.pause_keys and not confirmed_menu):
+            return act, mode, summary
+        pk = _single_key_from_action(act)
+        if pk not in state.pause_keys:
+            return act, mode, summary
+        safe_keys = [
+            k
+            for k in (state.responsive_keys() + state.candidate_keys)
+            if k not in state.pause_keys
+            and k not in state.avoid_keys
+            and k not in ("click", "move", "drag", "scroll", "Backspace", "Escape")
+        ]
+        if safe_keys:
+            rk = safe_keys[self._explore_idx % len(safe_keys)]
+            self._explore_idx += 1
+            rep = build_sequence(
+                [{"keys": [rk], "duration_ms": 500}, {"keys": [], "buttons": [], "duration_ms": 0}],
+                state.width,
+                state.height,
+                meta={**meta, "mode": "pause_guard", "dsl": f"hold {rk} 500"},
+            )
+            return rep, "pause_guard", f"pause_guard:{rk}"
+        rep = Action("wait", {"duration_ms": 300}, {**meta, "mode": "pause_guard", "dsl": "wait 300"})
+        return rep, "pause_guard", "pause_guard:wait"
 
     def _trace(self, msg: str) -> None:
         if self._trace_stderr:
@@ -313,8 +383,8 @@ class Agent:
                     state.height,
                     meta={**meta, "mode": "reflex_move"},
                 )
-            if sub == 3:
-                fb_keys = keys or ["ArrowLeft", "ArrowRight", "Space", "Enter"]
+            if sub == 3 and keys:
+                fb_keys = keys
                 k_fb = fb_keys[(idx // 4) % len(fb_keys)]
                 state.record_action(f"reflex:{k_fb}")
                 return build_sequence(
@@ -386,6 +456,14 @@ class Agent:
         menu_screen = bool(_MENU_SCREEN_RE.search(scr_txt))
         if menu_screen:
             self._menu_memory.learn_menu(obs.image, obs.elapsed_s, state.static_steps)
+            if (
+                state.opening_escaped
+                and re.search(r"\bpaus(e|ed)\b", scr_txt, re.I)
+                and self._last_non_replay_key is not None
+                and (obs.elapsed_s - self._last_non_replay_key[0]) <= 3.0
+                and self._last_non_replay_key[1] not in (_ARROW_FOUR | _WASD_FOUR)
+            ):
+                self._note_pause_key(state, self._last_non_replay_key[1])
         elif re.match(r"(?i)^playing\b", scr_txt):
             state.opening_escaped = True
         self._coach_journal.append(
@@ -950,6 +1028,10 @@ class Agent:
         if act.tool != "skip":
             lbl = str((act.meta or {}).get("dsl") or mode or act.tool)[:48]
             self._prev_any_act = (act, lbl)
+            if mode not in ("menu_replay", "opener_key", "unstuck_key"):
+                sk = _single_key_from_action(act)
+                if sk:
+                    self._last_non_replay_key = (obs.elapsed_s, sk)
         else:
             self._prev_any_act = None
         if act.tool != "skip":
@@ -1136,6 +1218,8 @@ class Agent:
                 self._trace_last_mode = ""
                 self._trace_was_escaped = False
                 self._min_actor_frame_s = -1.0
+                self._last_non_replay_key = None
+                self._last_menu_replay = None
                 self._ctl_offered = False
                 self._ctl_quick_deaths = 0
                 self._post_intro_coached = False
@@ -1252,6 +1336,20 @@ class Agent:
                     rep = self._menu_memory.next_replay(state.turn)
                     if rep is not None:
                         rep_act, rep_lbl = rep
+                        rep_key = _single_key_from_action(rep_act)
+                        if (
+                            state.opening_escaped
+                            and rep_key
+                            and self._last_menu_replay is not None
+                            and self._last_menu_replay[2] == id(matched_menu)
+                            and (obs.elapsed_s - self._last_menu_replay[0]) <= 4.0
+                            and self._last_menu_replay[1] == rep_key
+                            and self._last_non_replay_key is not None
+                            and self._last_non_replay_key[1] == rep_key
+                            and self._last_non_replay_key[0] >= self._last_menu_replay[0]
+                        ):
+                            self._note_pause_key(state, rep_key)
+                        self._last_menu_replay = (obs.elapsed_s, rep_key or "", id(matched_menu))
                         act = Action(
                             rep_act.tool,
                             copy.deepcopy(rep_act.params),
@@ -1334,9 +1432,10 @@ class Agent:
                             launch_coach=False,
                         )
 
-            # 1d. Pure mouse hover/drag sweep only when repeated clicks failed with no controller/turns lock
+            # 1d. Pure mouse hover/drag sweep only when repeated clicks failed in live play without controller/turns lock
             if (
-                (self._controller is None or not self._controller.on)
+                state.opening_escaped
+                and (self._controller is None or not self._controller.on)
                 and not self._turn_hold
                 and state.uses_mouse
                 and not state.candidate_keys
@@ -1345,7 +1444,7 @@ class Agent:
                 and state.noop_streak >= 10
                 and state.turn % 3 == 0
                 and (click_rec := state.probe_stats.get("click")) is not None
-                and click_rec.attempts >= 5
+                and click_rec.attempts >= 6
                 and click_rec.max_diff < 0.8
             ):
                 return self._dispatch(state, obs, vis, self._reflex_explore_action(state, obs, meta), launch_coach=False)
@@ -1385,9 +1484,10 @@ class Agent:
             if not refused_prev and (state.noop_streak >= 3 or (rep_count >= 5 and vis.is_static) or stagnant_repeat):
                 p_act = self._take_verified_coach_act(state, obs, vis, cur_vec)
                 if p_act is not None:
+                    p_act, _, p_rec = self._guard_pause_action(state, vis, p_act, "coach_act", "coach_act", meta, confirmed_menu)
                     self._bridge_count = 0
                     self._last_bridge_step = self._extract_bridge_step(p_act)
-                    state.record_action("coach_act", vis.screen_key)
+                    state.record_action(p_rec, vis.screen_key)
                     return self._dispatch(state, obs, vis, p_act)
             truly_static = state.turn == 1 or not state.opening_escaped or (vis.is_static and state.static_steps >= 2)
             if vlm_ready and not stagnant_repeat:
@@ -1413,17 +1513,21 @@ class Agent:
                     if dec is None:
                         dec = self._pop_fresh_actor(state)
                 if dec is not None:
-                    state.record_action(f"vlm:{dec.summary[:40]}", vis.screen_key)
+                    act, a_mode, a_rec = self._guard_pause_action(
+                        state, vis, dec.action, "vlm_actor", f"vlm:{dec.summary[:40]}", meta, confirmed_menu
+                    )
+                    state.record_action(a_rec, vis.screen_key)
                     self._bridge_count = 0
-                    self._last_bridge_step = self._extract_bridge_step(dec.action)
-                    act = dec.action
-                    act.meta = {**meta, "mode": "vlm_actor", "vlm_lat": round(dec.latency_s, 3), "dsl": dec.summary[:80]}
+                    self._last_bridge_step = self._extract_bridge_step(act)
+                    if a_mode == "vlm_actor":
+                        act.meta = {**meta, "mode": "vlm_actor", "vlm_lat": round(dec.latency_s, 3), "dsl": dec.summary[:80]}
                     return self._dispatch(state, obs, vis, act)
                 p_act = self._take_verified_coach_act(state, obs, vis, cur_vec)
                 if p_act is not None:
+                    p_act, _, p_rec = self._guard_pause_action(state, vis, p_act, "coach_act", "coach_act", meta, confirmed_menu)
                     self._bridge_count = 0
                     self._last_bridge_step = self._extract_bridge_step(p_act)
-                    state.record_action("coach_act", vis.screen_key)
+                    state.record_action(p_rec, vis.screen_key)
                     return self._dispatch(state, obs, vis, p_act)
                 if self.vlm.actor_busy:
                     state.record_skip()
@@ -1459,7 +1563,14 @@ class Agent:
                 or obs.elapsed_s <= 15.0
                 or bool(_MENU_SCREEN_RE.search(state.coach_notes))
             )
-            if vlm_ready and not stagnant_repeat and not in_menu_or_open and self._last_moving_action is not None and state.noop_streak < 3:
+            if (
+                vlm_ready
+                and not stagnant_repeat
+                and not in_menu_or_open
+                and self._last_moving_action is not None
+                and state.noop_streak < 3
+                and _single_key_from_action(self._last_moving_action) not in state.pause_keys
+            ):
                 mv = self._last_moving_action
                 rep_act = Action(mv.tool, copy.deepcopy(mv.params), {**meta, "mode": "repeat_moving"})
                 state.record_action("repeat_moving", vis.screen_key)
@@ -1476,7 +1587,7 @@ class Agent:
                 )
                 return self._dispatch(state, obs, vis, act)
 
-            if state.probe_queue and (not vlm_ready or in_menu_or_open):
+            if state.probe_queue and (not vlm_ready or not state.opening_escaped):
                 probe = self._probe_action(state, meta)
                 if probe is not None:
                     return self._dispatch(state, obs, vis, probe)

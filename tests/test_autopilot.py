@@ -2296,7 +2296,7 @@ def test_v61_live_effects_unstuck_stale_actor_and_opposing_trim() -> None:
     gst.score_history = [(2.0, "0"), (5.0, "-200")]
     assert "SCORE DROPPING (0 -> -200)" in ag._score_dropping_alert(gst)
 
-    for k in range(5):
+    for k in range(6):
         gst.record_action(f"vlm:click {400 + k * 20} 500", "sk2")
         gst.record_effect(3.0 + k * 0.2, 0.2, False, screen_key="sk2")
     gst.record_effect(4.2, 0.2, False, screen_key="sk2")
@@ -2438,3 +2438,149 @@ def test_v62_no_hijack_controller_keyed_and_playing_escape() -> None:
     act_ctl = ag.step(Observation(image=img_a, elapsed_s=6.2, info=keyed_info, frames=[]), [])
     assert not str((act_ctl.meta or {}).get("mode", "")).startswith(("opener", "reflex"))
     assert "ArrowRight" in str(act_ctl.params)
+
+
+def test_v63_gameover_regex_pause_trap_and_early_probe() -> None:
+    from gga_agent.agent import _MENU_SCREEN_RE, Agent
+    from gga_agent.lifecycle import GameState
+    from gga_agent.vlm_client import ActorDecision, CoachAdvice
+
+    assert _MENU_SCREEN_RE.search("game_over") is not None
+    assert _MENU_SCREEN_RE.search("pause_menu") is not None
+
+    # 1. Early (<2.2s) step_diff >= 1.5 records into probe_stats so real inputs aren't masked.
+    st_early = GameState(
+        game_index=1,
+        description="Switch",
+        controls="Click",
+        width=256,
+        height=256,
+        candidate_keys=[],
+        uses_mouse=True,
+        opening_escaped=False,
+    )
+    st_early.record_action("vlm:click 500 500", "sk")
+    st_early.record_effect(0.6, 0.9, False, screen_key="sk")
+    st_early.record_action("vlm:click 500 500", "sk")
+    st_early.record_effect(1.0, 2.6, False, screen_key="sk")
+    assert st_early.probe_stats["click"].max_diff == 2.6
+    assert st_early.dead_inputs() == []
+
+    img_a = _scene_jpeg(bg=(20, 25, 30), player_xy=(128, 128))
+    advice_q: list[CoachAdvice] = []
+    actor_q: list[ActorDecision] = []
+
+    class _VLM:
+        configured = True
+        enable_autopilot = True
+        coach_stateful = True
+        actor_busy = False
+        coach_busy = False
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, elapsed_s: float):
+            return advice_q.pop(0) if advice_q else None
+
+        def pop_actor_decision(self, game_index: int, max_age_s: float = 2.0):
+            return actor_q.pop(0) if actor_q else None
+
+        def trigger_actor(self, **kw: object) -> bool:
+            return True
+
+        def trigger_coach(self, **kw: object) -> bool:
+            return True
+
+    # 2. Coach scr="game_over" with mode="turns" must NOT engage _turn_hold.
+    ag = Agent()
+    ag.vlm = _VLM()  # type: ignore[assignment]
+    ag.actor_wait_s = 0.0
+    ag.actor_moving_wait_s = 0.0
+    ag.coach_min_gap_s = 999.0
+    info_m = {"width": 256, "height": 256, "description": "Bridge", "controls": "Click to act."}
+    ag.step(Observation(image=img_a, elapsed_s=0.2, info=info_m, frames=[]), [])
+    gst = ag.lifecycle.state
+    assert gst is not None
+    gst.opening_escaped = True
+    advice_q.append(
+        CoachAdvice(
+            screen_state="game_over",
+            score_text="1",
+            learned="lost",
+            plan="restart",
+            act_line="click 500 488",
+            game_index=1,
+            elapsed_s=5.0,
+            scene_hash="h",
+            mode_line="turns",
+        )
+    )
+    ag.step(Observation(image=img_a, elapsed_s=5.2, info=info_m, frames=[]), [])
+    assert ag._turn_hold is False
+
+    # 3. Pause-trap detection on paused screen swaps subsequent cached Space into non-pause key.
+    ag2 = Agent()
+    ag2.vlm = _VLM()  # type: ignore[assignment]
+    ag2.actor_wait_s = 0.0
+    ag2.actor_moving_wait_s = 0.0
+    ag2.coach_min_gap_s = 999.0
+    tube_info = {"width": 256, "height": 256, "description": "Tube", "controls": "Press Space to start, A/D turn."}
+    ag2.step(Observation(image=img_a, elapsed_s=0.2, info=tube_info, frames=[]), [])
+    gst2 = ag2.lifecycle.state
+    assert gst2 is not None
+    gst2.opening_escaped = True
+    actor_q.append(
+        ActorDecision(
+            action=Action("press_key", {"key": "Space"}, {}),
+            summary="tap Space 1",
+            game_index=1,
+            elapsed_s=10.0,
+            created_wall_t=time.monotonic(),
+            latency_s=0.1,
+        )
+    )
+    ag2.step(Observation(image=img_a, elapsed_s=10.2, info=tube_info, frames=[]), [])
+    advice_q.append(
+        CoachAdvice(
+            screen_state="paused",
+            score_text="0",
+            learned="paused overlay",
+            plan="unpause",
+            act_line="tap d 1",
+            game_index=1,
+            elapsed_s=10.4,
+            scene_hash="h",
+            mode_line="live",
+        )
+    )
+    ag2.step(Observation(image=img_a, elapsed_s=10.4, info=tube_info, frames=[]), [])
+    assert "Space" in gst2.pause_keys and "Space" in gst2.avoid_keys
+
+    # Clear coach_notes back to playing so active-play pause guard intercepts stale tap Space 1.
+    gst2.coach_notes = "[playing | score=0] LEARNED: a/d turn | PLAN: turn"
+    actor_q.append(
+        ActorDecision(
+            action=Action("press_key", {"key": "Space"}, {}),
+            summary="tap Space 1",
+            game_index=1,
+            elapsed_s=10.5,
+            created_wall_t=time.monotonic(),
+            latency_s=0.1,
+        )
+    )
+    act_guarded = ag2.step(Observation(image=img_a, elapsed_s=10.6, info=tube_info, frames=[]), [])
+    assert (act_guarded.meta or {}).get("mode") == "pause_guard"
+    assert "Space" not in str(act_guarded.params)
+
+    # 4. Already-escaped game with vlm_ready=True does NOT drain probe_queue mid-play.
+    gst2.probe_queue = ["Backspace"]
+    act_no_probe = ag2.step(Observation(image=img_a, elapsed_s=10.8, info=tube_info, frames=[]), [])
+    assert (act_no_probe.meta or {}).get("mode") != "probe"
+    assert gst2.probe_queue == ["Backspace"]
