@@ -65,6 +65,26 @@ def _has_mouse_command(cmd_line: str) -> bool:
     return bool(_MOUSE_CMD_RE.search(cmd_line or ""))
 
 
+def _action_keys(act: Action | None) -> list[str]:
+    """Return unique keyboard keys pressed across press_key or sequence actions."""
+    if act is None:
+        return []
+    if act.tool == "press_key":
+        k = str((act.params or {}).get("key", "") or "").strip()
+        return [k] if k else []
+    if act.tool == "sequence":
+        seen: list[str] = []
+        for st in (act.params or {}).get("steps") or ():
+            if not isinstance(st, dict):
+                continue
+            for k in st.get("keys") or ():
+                ks = str(k).strip()
+                if ks and ks not in seen:
+                    seen.append(ks)
+        return seen
+    return []
+
+
 def _single_key_from_action(act: Action | None) -> str | None:
     """Return the sole keyboard key pressed by an action, or None for mouse/multi-key actions."""
     if act is None:
@@ -192,8 +212,8 @@ class Agent:
         """Swap out a learned pause-toggle key when already in active play (or right after unpausing)."""
         if not (state.opening_escaped and state.pause_keys):
             return act, mode, summary
-        pk = _single_key_from_action(act)
-        if pk not in state.pause_keys:
+        keys = _action_keys(act)
+        if not any(k in state.pause_keys for k in keys):
             return act, mode, summary
         allow_one_unpause = (
             confirmed_menu
@@ -832,8 +852,6 @@ class Agent:
             and obs.elapsed_s >= self._turn_until
             and (self._turn_still >= 2 or obs.elapsed_s >= self._turn_until + 2.5)
         )
-        if since_last < self.coach_min_gap_s and not turn_due and not (post_intro_due and since_last >= 2.5):
-            return
         # Fire Coach every ~6s while controller runs or until post-maturity CODE decision, else coach_interval_s.
         post_maturity_ctl_due = (
             enable_ap
@@ -842,6 +860,14 @@ class Agent:
             and self._controller is None
             and ctl_matured
         )
+        fast_ctl_due = bool(post_maturity_ctl_due and self.coach_min_gap_s <= 10.0 and since_last >= 3.5)
+        if (
+            since_last < self.coach_min_gap_s
+            and not turn_due
+            and not (post_intro_due and since_last >= 2.5)
+            and not fast_ctl_due
+        ):
+            return
         interval = (
             min(self.coach_interval_s, self.coach_ctl_interval_s)
             if (controller_active or post_maturity_ctl_due)
@@ -864,6 +890,7 @@ class Agent:
             or ctl_alert
             or turn_due
             or post_intro_due
+            or fast_ctl_due
         ):
             return
         need_hist = (not state.coach_notes) or vis.is_scene_change
@@ -1189,6 +1216,10 @@ class Agent:
             self._last_ran_cmd = ""
         if mode != "ctl_keep" and (act.tool != "skip" or mode != "skip_running"):
             self._last_ran_mode = mode
+        if mode == "coach_act" and self._paused_overlay:
+            ckeys = _action_keys(act)
+            if ckeys and (not state.pause_keys or any(k in state.pause_keys for k in ckeys)):
+                self._pause_unpause_t = max(self._pause_unpause_t, float(obs.elapsed_s))
         if mode in (
             "menu_replay",
             "opener_key",

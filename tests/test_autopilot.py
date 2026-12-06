@@ -3046,3 +3046,64 @@ def test_v66_kv_prefix_pending_code_keep_running_and_untried_probe(monkeypatch: 
     assert ag_m._maybe_refresh_ctl_cooldown(mgst, 80.0) is True
     assert ag_m._ctl_quick_deaths == 0 and ag_m._ctl_disabled_s == -999.0
     assert "cooldown expired" in mgst.ctl_note
+
+    # 9. Multi-step coach_act unpause sets pause cooldown so follow-up Actor tap Space is blocked, and compound Space+d is guarded
+    gst.pause_keys = ["Space"]
+    ag._paused_overlay = True
+    ag._pause_unpause_t = -10.0
+    coach_unpause = Action(
+        "sequence",
+        {"steps": [{"keys": ["Space"], "duration_ms": 80}, {"keys": ["d"], "duration_ms": 500}]},
+        {"mode": "coach_act", "dsl": "tap Space 1; hold d 500"},
+    )
+    cu_act, _, _ = ag._guard_pause_action(
+        gst,
+        Observation(image=img, elapsed_s=24.0, info=info, frames=[]),
+        SimpleNamespace(is_static=True),  # type: ignore[arg-type]
+        coach_unpause,
+        "coach_act",
+        "coach_act",
+        {},
+        confirmed_menu=True,
+    )
+    assert cu_act is coach_unpause and ag._pause_unpause_t == 24.0
+    follow_act, follow_mode, _ = ag._guard_pause_action(
+        gst,
+        Observation(image=img, elapsed_s=24.2, info=info, frames=[]),
+        SimpleNamespace(is_static=True),  # type: ignore[arg-type]
+        Action("press_key", {"key": "Space"}, {}),
+        "vlm_actor",
+        "vlm:tap Space 1",
+        {},
+        confirmed_menu=True,
+    )
+    assert follow_mode == "pause_guard" and follow_act.tool != "press_key"
+    # Even if pause_keys has not learned the key yet, coach_act while _paused_overlay stamps _pause_unpause_t in _dispatch
+    gst.pause_keys = []
+    ag._paused_overlay = True
+    ag._pause_unpause_t = -10.0
+    ag._dispatch(
+        gst,
+        Observation(image=img, elapsed_s=25.0, info=info, frames=[]),
+        compute_visual_metrics(img, [], None, None)[0],
+        Action("sequence", {"steps": [{"keys": ["p"], "duration_ms": 80}]}, {"mode": "coach_act", "dsl": "tap p 1"}),
+        launch_coach=False,
+    )
+    assert ag._pause_unpause_t == 25.0
+
+    # 10. post_maturity_ctl_due triggers Turn 2 at since_last>=3.5 when coach_min_gap_s=6.0 (unless 999 test override)
+    ag_fast = Agent()
+    ag_fast.vlm = _FakeVLM()  # type: ignore[assignment]
+    ag_fast.coach_min_gap_s = 6.0
+    ag_fast.ctl_min_elapsed_s = 7.0
+    ag_fast.step(Observation(image=img, elapsed_s=0.2, info=info, frames=[]), [])
+    fgst = ag_fast.lifecycle.state
+    assert fgst is not None
+    ag_fast._last_coach_req_s = 3.5
+    coach_calls.clear()
+    ag_fast._maybe_launch_coach(
+        fgst,
+        Observation(image=img, elapsed_s=7.1, info=info, frames=[]),
+        compute_visual_metrics(img, [], None, None)[0],
+    )
+    assert coach_calls and coach_calls[-1]["allow_code"] is True
