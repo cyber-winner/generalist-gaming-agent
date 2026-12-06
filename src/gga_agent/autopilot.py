@@ -502,6 +502,9 @@ class CtlTracker:
             self.tracks.clear()
             self.ghist.clear()
             self.follow = self.follow_known = False
+            self.me_ref = None
+            self._me = (None, None)
+            self.changed_t = np.full(view.shape[:2], self.t, dtype=np.float32)
 
         u = ctl_keys_dir(cmd) or (0.0, 0.0)
         self.moves += int(u != (0.0, 0.0))
@@ -977,11 +980,15 @@ class Controller:
     err: str = ""
     on: bool = True
     stopped: str = ""
+    last_progress: float = field(init=False)
+    cycle: collections.deque = field(default_factory=lambda: collections.deque(maxlen=4))
+    cycle_n: int = 0
     trace: collections.deque = field(default_factory=lambda: collections.deque(maxlen=CTL_TRACE))
     last_seen: dict[tuple[Any, ...], list[Blob]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.renewed = self.t0
+        self.last_progress = self.t0
 
     def call(
         self,

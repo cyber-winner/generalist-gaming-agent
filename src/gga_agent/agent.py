@@ -163,6 +163,8 @@ class Agent:
         self._ctl_quick_deaths: int = 0
         self._ctl_disabled_s: float = -999.0
         self._last_untried_probe_s: float = -999.0
+        self._mouse_probe_idx: int = 0
+        self._nondir_probe_streak: int = 0
         self._post_intro_coached: bool = False
         self._ctl_samples: collections.deque[tuple[float, np.ndarray]] = collections.deque(maxlen=3)
         self._menu_memory = MenuMemory()
@@ -570,6 +572,9 @@ class Agent:
                         self._controller.dsl_errors = 0
                         self._controller.same_n = 0
                         self._controller.idle_ticks = 0
+                        self._controller.last_progress = obs.elapsed_s
+                        self._controller.cycle.clear()
+                        self._controller.cycle_n = 0
                         state.ctl_note = ""
                     else:
                         why_no = self._controller.stopped or ("on_menu" if menu_screen else "screen_static")
@@ -754,6 +759,52 @@ class Agent:
         self._pending_coach_code = None
         self._install_controller_source(state, obs, pending_src)
 
+    def _maybe_probe_stalled_mouse(
+        self,
+        state: GameState,
+        obs: Observation,
+        meta: dict[str, Any],
+    ) -> Action | None:
+        """Probe drag, hover sweep, and multi-click patterns on stalled mouse-only games."""
+        if state.noop_streak < 20:
+            return None
+        vals = self._parse_numeric_scores(state)
+        if vals and vals[-1] > 0.0 and (len(vals) < 2 or vals[-1] >= vals[0]):
+            return None
+        self._last_untried_probe_s = obs.elapsed_s
+        pats = ("drag_vert", "drag_horiz", "hover_sweep", "clicks_center")
+        pat = pats[self._mouse_probe_idx % len(pats)]
+        self._mouse_probe_idx += 1
+        w, h = state.width, state.height
+        cx, cy = w // 2, h // 2
+        if pat == "drag_vert":
+            steps = [
+                {"x": cx, "y": int(h * 0.22), "buttons": ["left"], "duration_ms": 60},
+                {"x": cx, "y": int(h * 0.82), "buttons": ["left"], "duration_ms": 550},
+                {"x": cx, "y": int(h * 0.82), "buttons": [], "duration_ms": 0},
+            ]
+        elif pat == "drag_horiz":
+            steps = [
+                {"x": int(w * 0.22), "y": cy, "buttons": ["left"], "duration_ms": 60},
+                {"x": int(w * 0.82), "y": cy, "buttons": ["left"], "duration_ms": 550},
+                {"x": int(w * 0.82), "y": cy, "buttons": [], "duration_ms": 0},
+            ]
+        elif pat == "hover_sweep":
+            steps = [
+                {"x": int(w * 0.25), "y": cy, "buttons": [], "duration_ms": 380},
+                {"x": int(w * 0.75), "y": cy, "buttons": [], "duration_ms": 380},
+            ]
+        else:
+            tx, ty = int(w * 0.55), cy
+            steps = [
+                {"x": tx, "y": ty, "buttons": ["left"], "duration_ms": 70},
+                {"x": tx, "y": ty, "buttons": [], "duration_ms": 90},
+                {"x": tx, "y": ty, "buttons": ["left"], "duration_ms": 70},
+                {"x": tx, "y": ty, "buttons": [], "duration_ms": 0},
+            ]
+        state.record_action(f"probe_mouse:{pat}")
+        return build_sequence(steps, w, h, meta={**meta, "mode": "stalled_mouse_probe", "dsl": pat})
+
     def _maybe_probe_stalled_untried(
         self,
         state: GameState,
@@ -762,7 +813,7 @@ class Agent:
         *,
         confirmed_menu: bool,
     ) -> Action | None:
-        """Probe one untested control key once when score stalls <=0 past t>=10s."""
+        """Probe an untested key or mouse pattern when score declines or stalls <=0 past t>=10s."""
         if (
             not state.opening_escaped
             or confirmed_menu
@@ -773,8 +824,12 @@ class Agent:
             or (obs.elapsed_s - self._last_untried_probe_s) < 4.0
         ):
             return None
+        if not state.candidate_keys and state.uses_mouse:
+            return self._maybe_probe_stalled_mouse(state, obs, meta)
         vals = self._parse_numeric_scores(state)
-        if len(vals) < 2 or max(vals) > 0.0:
+        declining = len(vals) >= 2 and vals[-1] < vals[0]
+        stalled_nonpositive = len(vals) >= 2 and max(vals) <= 0.0
+        if not (declining or stalled_nonpositive):
             return None
         skip_keys = set(state.avoid_keys) | set(state.pause_keys)
         if state.pending_probe:
@@ -786,7 +841,16 @@ class Agent:
             return None
         dir_keys = _ARROW_FOUR | _WASD_FOUR
         non_dir = [k for k in candidates if k not in dir_keys and k != "Enter"]
-        key = non_dir[0] if non_dir else candidates[0]
+        dirs = [k for k in candidates if k in dir_keys]
+        if non_dir and (self._nondir_probe_streak < 2 or not dirs):
+            key = non_dir[0]
+            self._nondir_probe_streak += 1
+        elif dirs:
+            key = dirs[0]
+            self._nondir_probe_streak = 0
+        else:
+            key = candidates[0]
+            self._nondir_probe_streak = 0
         self._last_untried_probe_s = obs.elapsed_s
         state.pending_probe = key
         state.record_action(f"probe:{key}")
@@ -1083,6 +1147,14 @@ class Agent:
             return None
         if ctl.n >= 2:
             ctl.still = ctl.still + 1 if ctl_still(self._ctl_cur, self._ctl_prev) else 0
+            if ctl.still == 0:
+                ctl.last_progress = obs.elapsed_s
+            elif (obs.elapsed_s - ctl.last_progress) > 20.0:
+                ctl.on = False
+                ctl.stopped = "stalled 20s"
+                self._record_ctl_quick_death(obs.elapsed_s, 1)
+                state.ctl_note = "stalled 20s (no sustained visual progress); write pixel-reactive CODE or CODE: none"
+                return None
             if ctl.still >= CTL_STILL:
                 ctl.on = False
                 ctl.stopped = f"still {CTL_STILL}x"
@@ -1162,14 +1234,30 @@ class Agent:
                 state.ctl_note = ctl.err
             return None
 
+        ctl.cycle.append(line)
+        is_osc = (
+            len(ctl.cycle) == 4
+            and ctl.cycle[-1] == ctl.cycle[-3]
+            and ctl.cycle[-2] == ctl.cycle[-4]
+            and ctl.cycle[-1] != ctl.cycle[-2]
+        )
+        ctl.cycle_n = ctl.cycle_n + 1 if is_osc else 0
         ctl.same_n = ctl.same_n + 1 if line == ctl.last else 1
         repeat_cap = 14 if ("Mouse" in line or line.startswith("move ")) else 8
-        if ctl.still == 0 and ctl.same_n >= repeat_cap:
-            self._ctl_quick_deaths += 1
+        score_vals = self._parse_numeric_scores(state)
+        score_stagnant = (
+            (not score_vals)
+            or max(score_vals) <= 0.0
+            or (len(score_vals) >= 2 and score_vals[-1] < score_vals[0])
+        )
+        osc_stuck = ctl.cycle_n >= repeat_cap and state.noop_streak >= 16 and score_stagnant
+        if (ctl.still == 0 and ctl.same_n >= repeat_cap) or osc_stuck:
+            self._record_ctl_quick_death(obs.elapsed_s, 1)
             ctl.on = False
-            ctl.stopped = f"stuck_repeat {ctl.same_n}x"
+            why_rep = "oscillating" if osc_stuck and ctl.same_n < repeat_cap else "repeat"
+            ctl.stopped = f"stuck_{why_rep} {max(ctl.same_n, ctl.cycle_n)}x"
             state.ctl_note = (
-                f"controller looped identical cmd {line!r} ({ctl.same_n}x); write pixel-reactive branching or CODE: none"
+                f"controller looped {line!r} ({ctl.stopped}); write pixel-reactive branching or CODE: none"
             )
             return None
 
@@ -1408,6 +1496,8 @@ class Agent:
                 self._ctl_offered = False
                 self._ctl_quick_deaths = 0
                 self._ctl_disabled_s = -999.0
+                self._mouse_probe_idx = 0
+                self._nondir_probe_streak = 0
                 self._post_intro_coached = False
                 self._ctl_tracker.reset()
                 if is_new_game:

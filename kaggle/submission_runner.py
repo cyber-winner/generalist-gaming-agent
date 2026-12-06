@@ -77,6 +77,8 @@ def _stage_agent_code() -> None:
         [
             INPUT_ROOT / "datasets/cyberwinner/gga-agent-code/gga_agent/agent.py",
             INPUT_ROOT / "gga-agent-code/gga_agent/agent.py",
+            INPUT_ROOT / "datasets/cyberwinner/gga-agent-code-b/gga_agent/agent.py",
+            INPUT_ROOT / "gga-agent-code-b/gga_agent/agent.py",
         ],
         "*/*/gga_agent/agent.py",
         parent_levels=1,

@@ -497,17 +497,16 @@ class VLMManager:
                 payload["messages"] = [{"role": "system", "content": sys_prompt}] + convo.messages + [user_msg]
                 data = self._post_chat_raw(payload, timeout_s)
             else:
-                convo.tokens = 10**9
+                if exc.response.status_code in (400, 413, 422):
+                    convo.tokens = 10**9
                 self.last_error = repr(exc)[:100]
                 return None
         except Exception as exc:
-            convo.tokens = 10**9
             self._consecutive_errors += 1
             self.last_error = repr(exc)[:100]
             return None
 
         if not data:
-            convo.tokens = 10**9
             return None
         choice = data["choices"][0]
         msg = choice.get("message") or {}

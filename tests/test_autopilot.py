@@ -3107,3 +3107,160 @@ def test_v66_kv_prefix_pending_code_keep_running_and_untried_probe(monkeypatch: 
         compute_visual_metrics(img, [], None, None)[0],
     )
     assert coach_calls and coach_calls[-1]["allow_code"] is True
+
+
+def test_v72_claude_audit_mouse_probe_oscillation_convo_and_scene_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify v72 Claude-audited fixes: scene_change tracker reset, transient error CoachConvo preservation, mouse/decline/dir probes, and 2-cycle/20s controller eject."""
+    import httpx
+    from gga_agent.autopilot import Controller
+    from gga_agent.vlm_client import CoachAdvice, VLMManager
+
+    # 1. CtlTracker clears me_ref and _me across scene_change so stale hero locks don't persist
+    tr = CtlTracker()
+    v1 = ctl_view_from_bytes(_scene_jpeg(player_xy=(80, 128), goal_xy=(200, 128)))
+    assert v1 is not None
+    tr.update(v1, 1.0, cmd="")
+    tr.me_ref = {"x": 80, "y": 128, "rgb": (255, 255, 255)}
+    tr._me = (1.0, tr.me_ref)
+    tr.update(v1, 2.0, cmd="", scene_change=True)
+    assert tr.me_ref is None and tr._me == (None, None)
+
+    # 2. Transient timeout / 503 preserves CoachConvo tokens & history; 413 forces trim
+    monkeypatch.setenv("GGA_VLM_URL", "http://127.0.0.1:9999/v1")
+    monkeypatch.setenv("GGA_COACH_STATEFUL", "1")
+    mgr = VLMManager()
+    mgr._coach_convo.messages = [
+        {"role": "user", "content": [{"type": "text", "text": "t1"}]},
+        {"role": "assistant", "content": "PLAN: p1"},
+    ]
+    mgr._coach_convo.tokens = 1234
+
+    class _TimeoutClient:
+        def post(self, *args: object, **kwargs: object) -> object:
+            raise httpx.ReadTimeout("slow")
+
+    mgr._client = _TimeoutClient()  # type: ignore[assignment]
+    assert mgr._chat_coach("sys", "brief", [{"type": "text", "text": "t2"}], "head", allow_think=False) is None
+    assert mgr._coach_convo.tokens == 1234
+
+    class _TooLargeClient:
+        def post(self, *args: object, **kwargs: object) -> object:
+            req = httpx.Request("POST", "http://127.0.0.1:9999/v1/chat/completions")
+            resp = httpx.Response(413, request=req)
+            raise httpx.HTTPStatusError("too large", request=req, response=resp)
+
+    mgr._client = _TooLargeClient()  # type: ignore[assignment]
+    assert mgr._chat_coach("sys", "brief", [{"type": "text", "text": "t3"}], "head", allow_think=False) is None
+    assert mgr._coach_convo.tokens == 10**9
+
+    # 3. Declining positive score triggers untried probe & alternates to directional key after 2 non-dir probes
+    ag = Agent()
+    ag.vlm._client = None  # offline unit test
+    info_k = {"width": 256, "height": 256, "description": "Flight", "controls": "Arrows, x, z, b"}
+    img = _scene_jpeg(player_xy=(120, 128), goal_xy=(200, 128))
+    ag.step(Observation(image=img, elapsed_s=0.2, info=info_k, frames=[]), [])
+    st = ag.lifecycle.state
+    assert st is not None
+    st.opening_escaped = True
+    st.candidate_keys = ["ArrowDown", "ArrowRight", "x", "z", "b"]
+    st.score_history = [(4.0, "100"), (11.0, "50")]
+    p1 = ag._maybe_probe_stalled_untried(st, Observation(image=img, elapsed_s=12.0, info=info_k, frames=[]), {}, confirmed_menu=False)
+    p2 = ag._maybe_probe_stalled_untried(st, Observation(image=img, elapsed_s=17.0, info=info_k, frames=[]), {}, confirmed_menu=False)
+    p3 = ag._maybe_probe_stalled_untried(st, Observation(image=img, elapsed_s=22.0, info=info_k, frames=[]), {}, confirmed_menu=False)
+    assert p1 is not None and p1.params["steps"][0]["keys"][0] in ("x", "z", "b")
+    assert p2 is not None and p2.params["steps"][0]["keys"][0] in ("x", "z", "b")
+    assert p3 is not None and p3.params["steps"][0]["keys"][0] in ("ArrowDown", "ArrowRight")
+
+    # 4. Pure-mouse game (candidate_keys=[]) probes viewport-scaled drag/hover/click patterns at noop_streak >= 20
+    info_m = {"width": 256, "height": 256, "description": "Scroller", "controls": "Move/click mouse."}
+    ag_m = Agent()
+    ag_m.step(Observation(image=img, elapsed_s=0.2, info=info_m, frames=[]), [])
+    mst = ag_m.lifecycle.state
+    assert mst is not None and not mst.candidate_keys
+    mst.opening_escaped = True
+    mst.noop_streak = 24
+    mst.score_history = [(4.0, "0"), (11.0, "0")]
+    mp = ag_m._maybe_probe_stalled_untried(mst, Observation(image=img, elapsed_s=12.0, info=info_m, frames=[]), {}, confirmed_menu=False)
+    assert mp is not None and (mp.meta or {}).get("mode") == "stalled_mouse_probe"
+    assert all(0 <= s.get("x", 0) < 256 and 0 <= s.get("y", 0) < 256 for s in mp.params["steps"])
+
+    # 5. Controller catches stagnant A->B->A->B oscillation & 20s no-progress jitter stall, sparing scoring oscillators
+    advice_q: list[CoachAdvice] = []
+
+    class _CtlVLM:
+        configured = True
+        enable_autopilot = True
+        coach_stateful = True
+        actor_busy = False
+        coach_busy = False
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, elapsed_s: float) -> CoachAdvice | None:
+            return advice_q.pop(0) if advice_q else None
+
+        def trigger_coach(self, **kwargs: object) -> bool:
+            return True
+
+        def trigger_actor(self, **kwargs: object) -> bool:
+            return True
+
+        def pop_actor_decision(self, game_index: int, max_age_s: float = 2.0) -> None:
+            return None
+
+    ag_c = Agent()
+    ag_c.vlm = _CtlVLM()  # type: ignore[assignment]
+    ag_c.ctl_min_elapsed_s = 0.0
+    ag_c.coach_min_gap_s = 999.0
+    ag_c.step(Observation(image=img, elapsed_s=0.2, info=info_k, frames=[]), [])
+    cst = ag_c.lifecycle.state
+    assert cst is not None
+    cst.opening_escaped = True
+    osc_src = "def control(s):\n    return 'tap ArrowRight' if s.n % 2 == 0 else 'tap ArrowLeft'\n"
+    advice_q.append(
+        CoachAdvice(
+            screen_state="playing",
+            score_text="0",
+            learned="osc",
+            plan="loop",
+            act_line="",
+            code_text=osc_src,
+            game_index=1,
+            elapsed_s=2.0,
+            scene_hash="ho",
+        )
+    )
+    img_jitter = _scene_jpeg(player_xy=(125, 128), goal_xy=(200, 128))
+    for k in range(18):
+        if ag_c._controller is not None and not ag_c._controller.on:
+            break
+        cst.noop_streak = 20
+        ag_c.step(
+            Observation(
+                image=img if k % 2 == 0 else img_jitter,
+                elapsed_s=2.0 + k * 0.2,
+                info=info_k,
+                frames=[],
+            ),
+            [],
+        )
+    assert ag_c._controller is not None and not ag_c._controller.on
+    assert "stuck_oscillating" in ag_c._controller.stopped
+
+    # Controller stuck with intermittent 1-pixel still frames over >20s ejects cleanly via stalled 20s
+    ctl = Controller(fn=lambda s: "", src="def control(s): return ''", t0=10.0)
+    assert ctl.last_progress == 10.0
+    ctl.n = 2
+    ctl.still = 2
+    ag_c._controller = ctl
+    ag_c._ctl_cur = v1
+    ag_c._ctl_prev = v1
+    res = ag_c._step_controller(cst, Observation(image=img, elapsed_s=31.0, info=info_k, frames=[]), compute_visual_metrics(img, [], None, None)[0], {})
+    assert res is None and ctl.on is False and "stalled 20s" in ctl.stopped

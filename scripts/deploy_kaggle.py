@@ -10,11 +10,31 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT / "src"
-DIST_DATASET = ROOT / "dist" / "kaggle_dataset"
 KAGGLE_DIR = ROOT / "kaggle"
-OUT_DIR = ROOT / "runs" / "kaggle_out"
-DATASET_ID = "cyberwinner/gga-agent-code"
-KERNEL_ID = "cyberwinner/gga-agent-runner"
+SLOTS: dict[str, dict[str, str | Path]] = {
+    "a": {
+        "dataset_id": "cyberwinner/gga-agent-code",
+        "dataset_title": "GGA Agent Code",
+        "kernel_id": "cyberwinner/gga-agent-runner",
+        "kernel_title": "GGA Agent Runner",
+        "dist_dataset": ROOT / "dist" / "kaggle_dataset",
+        "dist_kernel": KAGGLE_DIR,
+        "out_dir": ROOT / "runs" / "kaggle_out",
+    },
+    "b": {
+        "dataset_id": "cyberwinner/gga-agent-code-b",
+        "dataset_title": "GGA Agent Code B",
+        "kernel_id": "cyberwinner/gga-agent-runner-b",
+        "kernel_title": "GGA Agent Runner B",
+        "dist_dataset": ROOT / "dist" / "kaggle_dataset_b",
+        "dist_kernel": ROOT / "dist" / "kaggle_kernel_b",
+        "out_dir": ROOT / "runs" / "kaggle_out_b",
+    },
+}
+
+
+def _slot_cfg(slot: str) -> dict[str, str | Path]:
+    return SLOTS[slot]
 
 
 def _kaggle_bin() -> list[str]:
@@ -31,36 +51,39 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
 
 def sync_dataset(args: argparse.Namespace) -> int:
     """Package src/ (agent.py + gga_agent/) into a private Kaggle Dataset and push a new version."""
-    if DIST_DATASET.exists():
-        shutil.rmtree(DIST_DATASET)
-    DIST_DATASET.mkdir(parents=True)
-    shutil.copy2(SRC_DIR / "agent.py", DIST_DATASET / "agent.py")
+    cfg = _slot_cfg(args.slot)
+    dist_dataset = Path(cfg["dist_dataset"])
+    dataset_id = str(cfg["dataset_id"])
+    if dist_dataset.exists():
+        shutil.rmtree(dist_dataset)
+    dist_dataset.mkdir(parents=True)
+    shutil.copy2(SRC_DIR / "agent.py", dist_dataset / "agent.py")
     shutil.copytree(
         SRC_DIR / "gga_agent",
-        DIST_DATASET / "gga_agent",
+        dist_dataset / "gga_agent",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
     if (SRC_DIR / "sample_solvers").is_dir():
         shutil.copytree(
             SRC_DIR / "sample_solvers",
-            DIST_DATASET / "sample_solvers",
+            dist_dataset / "sample_solvers",
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
 
     meta = {
-        "title": "GGA Agent Code",
-        "id": DATASET_ID,
+        "title": str(cfg["dataset_title"]),
+        "id": dataset_id,
         "licenses": [{"name": "MIT"}],
         "isPrivate": True,
     }
-    (DIST_DATASET / "dataset-metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
+    (dist_dataset / "dataset-metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
 
     k = _kaggle_bin()
-    exists = _run(k + ["datasets", "status", DATASET_ID])
+    exists = _run(k + ["datasets", "status", dataset_id])
     if exists.returncode == 0:
-        res = _run(k + ["datasets", "version", "-p", str(DIST_DATASET), "-m", args.message, "--dir-mode", "zip"])
+        res = _run(k + ["datasets", "version", "-p", str(dist_dataset), "-m", args.message, "--dir-mode", "zip"])
     else:
-        res = _run(k + ["datasets", "create", "-p", str(DIST_DATASET), "--dir-mode", "zip"])
+        res = _run(k + ["datasets", "create", "-p", str(dist_dataset), "--dir-mode", "zip"])
     print(res.stdout)
     if res.stderr:
         print(res.stderr, file=sys.stderr)
@@ -68,9 +91,25 @@ def sync_dataset(args: argparse.Namespace) -> int:
 
 
 def push_kernel(args: argparse.Namespace) -> int:
-    """Push kaggle/submission_runner.py targeting NvidiaRtxPro6000."""
+    """Push runner script targeting NvidiaRtxPro6000 for the chosen deployment slot."""
+    cfg = _slot_cfg(args.slot)
+    kernel_dir = Path(cfg["dist_kernel"])
+    if args.slot != "a":
+        if kernel_dir.exists():
+            shutil.rmtree(kernel_dir)
+        kernel_dir.mkdir(parents=True)
+        shutil.copy2(KAGGLE_DIR / "submission_runner.py", kernel_dir / "submission_runner.py")
+        kmeta = json.loads((KAGGLE_DIR / "kernel-metadata.json").read_text())
+        kmeta["id"] = str(cfg["kernel_id"])
+        kmeta["title"] = str(cfg["kernel_title"])
+        kmeta["dataset_sources"] = [
+            str(cfg["dataset_id"]) if ds == str(SLOTS["a"]["dataset_id"]) else ds
+            for ds in kmeta.get("dataset_sources", [])
+        ]
+        (kernel_dir / "kernel-metadata.json").write_text(json.dumps(kmeta, indent=2) + "\n")
+
     k = _kaggle_bin()
-    cmd = k + ["kernels", "push", "-p", str(KAGGLE_DIR), "--accelerator", "NvidiaRtxPro6000"]
+    cmd = k + ["kernels", "push", "-p", str(kernel_dir), "--accelerator", "NvidiaRtxPro6000"]
     if args.no_run:
         cmd.append("--no-run")
     res = _run(cmd)
@@ -80,17 +119,19 @@ def push_kernel(args: argparse.Namespace) -> int:
     return res.returncode
 
 
-def status(_: argparse.Namespace) -> int:
-    res = _run(_kaggle_bin() + ["kernels", "status", KERNEL_ID])
+def status(args: argparse.Namespace) -> int:
+    res = _run(_kaggle_bin() + ["kernels", "status", str(_slot_cfg(args.slot)["kernel_id"])])
     print(res.stdout)
     if res.stderr:
         print(res.stderr, file=sys.stderr)
     return res.returncode
 
 
-def pull_output(_: argparse.Namespace) -> int:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    res = _run(_kaggle_bin() + ["kernels", "output", KERNEL_ID, "-p", str(OUT_DIR)])
+def pull_output(args: argparse.Namespace) -> int:
+    cfg = _slot_cfg(args.slot)
+    out_dir = Path(cfg["out_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    res = _run(_kaggle_bin() + ["kernels", "output", str(cfg["kernel_id"]), "-p", str(out_dir)])
     print(res.stdout)
     if res.stderr:
         print(res.stderr, file=sys.stderr)
@@ -99,6 +140,7 @@ def pull_output(_: argparse.Namespace) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--slot", choices=sorted(SLOTS), default="a", help="Concurrent Kaggle runner slot (default: a)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_sync = sub.add_parser("sync-code", help="Upload src/ to private Kaggle dataset")
