@@ -49,7 +49,7 @@ import base64, contextlib, io, json, os, re, signal, threading, time, urllib.req
 from PIL import Image
 
 
-COACH_THINK = 1400   # tokens of coach reasoning per call (fast 3-6s Coach replies, 0 length stalls)
+COACH_THINK = 1200   # tokens of coach reasoning per call (fast ~4s Coach replies, avoids 20s length fallbacks)
 COACH_STATS = {'calls': 0, 'fallbacks': 0, 'think_chars': 0, 'seconds': 0.0}
 
 
@@ -82,7 +82,7 @@ class FlashNextBackend:
     name = 'flashnext'
     # 6B active params + MTP drafting -> far faster replies than a dense 31B: no artificial actor sleep
     timing = dict(ACT_SECONDS=0.0, PLAN_SECONDS=2.5, PLAN_EVERY_S=15.0, PLAN_MIN_GAP_S=6.0,
-                  ACT_MAX_TOKENS=56, PLAN_MAX_TOKENS=850)
+                  ACT_MAX_TOKENS=56, PLAN_MAX_TOKENS=800)
 
     def __init__(self, url, model):
         self.url, self.model = url.rstrip('/'), model
@@ -1297,9 +1297,9 @@ LEARNED: the rules and facts established so far in this game (carry earlier ones
 PLAN: the best concrete tactic for the next 30 seconds (where to click, which keys, what to avoid)
 MODE: live or turns
 ACT: one line of commands to run now (turns: your move, played once as written)'''
-SYSTEM_PLAN = (SYSTEM_PLAN.replace('\nReply in exactly this format', CTL_COACH + '\nReply in exactly this format')
-               + '\nCODE: none, keep, or a controller in a ```python block (fast real-time games only)'
-               + '\nKeep internal thinking focused and brief (<350 words) before replying in the exact format above.')
+SYSTEM_PLAN = (SYSTEM_PLAN.replace('\nReply in exactly this format',
+                                   CTL_COACH + '\nKeep internal thinking brief (under 280 words) before answering.\nReply in exactly this format')
+               + '\nCODE: none, keep, or a controller in a ```python block (fast real-time games only)')
 _TB_TIP = '''
 TURN-BASED / GRID GAMES: read the HUD first (battery, energy, steps, health, floor, score) and plan a route to the goal, exit or next pickup before moving. Never walk into walls, and never repeat a move that changed nothing: try another direction or key instead. Prefer moves that make progress (new tiles, next floor, score up).'''
 SYSTEM_ACT = SYSTEM_ACT + _TB_TIP
