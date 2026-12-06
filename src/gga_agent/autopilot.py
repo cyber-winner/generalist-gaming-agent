@@ -900,19 +900,33 @@ def _run_limited(fn: Any, args: tuple[Any, ...], max_lines: int = CTL_MAX_LINES)
 def extract_controller_source(text: str) -> str:
     """Extract `def control(s):` Python snippet from Coach output."""
     t = text.strip()
-    if "```" in t:
+    in_fence = "```" in t
+    if in_fence:
         parts = t.split("```")
         if len(parts) >= 2:
-            t = parts[1]
-            if t.lower().startswith("python"):
-                t = t[6:]
+            t = re.sub(r"^\s*(?:python|py)\b", "", parts[1].lstrip(), count=1, flags=re.I)
     lines = [ln.rstrip() for ln in t.splitlines()]
-    start = next((i for i, ln in enumerate(lines) if ln.lstrip().startswith("def control")), None)
-    if start is None:
+    ctrl_idx = next((i for i, ln in enumerate(lines) if ln.lstrip().startswith("def control")), None)
+    if ctrl_idx is None:
         return ""
-    while start > 0 and re.match(r"^([A-Za-z_][A-Za-z0-9_]*\s*=|#)", lines[start - 1]):
-        start -= 1
-    end = next((i for i in range(start + 1, len(lines)) if _FIELD_RE.match(lines[i])), len(lines))
+    if in_fence:
+        start = next((i for i, ln in enumerate(lines[: ctrl_idx + 1]) if ln.strip()), ctrl_idx)
+    else:
+        start = ctrl_idx
+        while start > 0:
+            prev = lines[start - 1]
+            if re.match(r"^([A-Za-z_][A-Za-z0-9_]*\s*=|def\s+\w+|#)", prev) or prev.startswith((" ", "\t")):
+                start -= 1
+            elif not prev.strip() and start >= 2 and (
+                re.match(r"^([A-Za-z_][A-Za-z0-9_]*\s*=|def\s+\w+|#)", lines[start - 2])
+                or lines[start - 2].startswith((" ", "\t"))
+            ):
+                start -= 1
+            else:
+                break
+        while start < ctrl_idx and not lines[start].strip():
+            start += 1
+    end = next((i for i in range(ctrl_idx + 1, len(lines)) if _FIELD_RE.match(lines[i])), len(lines))
     body = lines[start:end]
     lead = min((len(ln) - len(ln.lstrip()) for ln in body if ln.strip()), default=0)
     body = [ln[lead:] for ln in body]

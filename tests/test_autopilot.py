@@ -3284,3 +3284,37 @@ def test_v72_claude_audit_mouse_probe_oscillation_convo_and_scene_reset(monkeypa
     ag_c._controller = ctl_win
     assert ag_c._step_controller(cst, Observation(image=img, elapsed_s=26.0, info=info_k, frames=[]), compute_visual_metrics(img, [], None, None)[0], {}) is None
     assert ctl_win.stopped == "stuck_repeat 8x" and ag_c._ctl_quick_deaths == 0
+
+
+def test_v75_helper_def_extraction_and_coach_knobs(monkeypatch) -> None:
+    from gga_agent.vlm_client import ACTOR_SYSTEM_PROMPT, AUTOPILOT_COACH_PROMPT, VLMManager
+
+    src = extract_controller_source(
+        """Here is your controller:
+```python
+STEP_TOL = 20
+
+def helper_pick(p, targets):
+    return min(targets, key=lambda b: abs(b.x - p.x))
+
+def control(s):
+    p = s.me()
+    ts = s.find((40, 230, 80))
+    if not p or not ts:
+        return ''
+    t = helper_pick(p, ts)
+    return 'hold ArrowRight' if t.x > p.x + STEP_TOL else 'hold ArrowLeft'
+```
+ACT: none"""
+    )
+    assert "def helper_pick" in src and "STEP_TOL = 20" in src and "def control(s):" in src
+    fn, err = compile_controller(src)
+    assert fn is not None and err == ""
+
+    assert "Turn-based/grid games:" in ACTOR_SYSTEM_PROMPT
+    assert "Turn-based/grid games:" in AUTOPILOT_COACH_PROMPT
+
+    monkeypatch.setenv("GGA_COACH_KEEP_PAIRS", "3")
+    monkeypatch.setenv("GGA_COACH_TRIM_TOKENS", "40000")
+    vm = VLMManager()
+    assert vm._coach_convo.keep_pairs == 3 and vm._coach_convo.trim_tokens == 40000

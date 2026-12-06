@@ -40,6 +40,11 @@ _DSL_GRAMMAR = (
     "Never prepend `move X Y` to `click`/`hold Mouse` at the same coords. Never write 'KEY', 'KEYS', or 'release'."
 )
 
+_TURN_GRID_TIP = (
+    "\nTurn-based/grid games: read the HUD first (energy, steps, health, floor, score), "
+    "route toward the goal, exit, or pickup, avoid walls, and never repeat moves that changed nothing."
+)
+
 ACTOR_SYSTEM_PROMPT = (
     "You are a real-time browser game agent (20 FPS, 200ms ticks).\n"
     f"{_DSL_GRAMMAR}\n"
@@ -49,6 +54,7 @@ ACTOR_SYSTEM_PROMPT = (
     "- Never idle with `wait` unless waiting out an active cutscene/cooldown; act decisively on targets, tiles, controls, or upgrades.\n"
     "- Match controls: use `move X Y 500` WITHOUT clicking when steering/aiming pointer (never follow with `click` at the same spot); use `drag X1 Y1 X2 Y2` when pointer must stay held while moving; in grid/puzzle/turn-based games one `tap KEY 1` is one move (holding moves only once).\n"
     "- Use 500-900ms holds/drags (or an open-ended final hold) in fast action games, 200-400ms for tight steering, exact 350-750ms `hold Mouse X Y MS` for hold-and-release timing/charge gauges, or `tap`/`click` on grids. Reply ONE concise DSL command line (max 2 clauses, NO prose)."
+    f"{_TURN_GRID_TIP}"
 )
 
 COACH_SYSTEM_PROMPT = (
@@ -100,13 +106,15 @@ AUTOPILOT_COACH_PROMPT = (
     "Tactics by genre (score tracks best value reached; restart fast on game over and carry learned rules forward):\n"
     "- Clicker / idle / strategy / tycoon / management: click main action fast (`clicks`), buy affordable upgrades/workers/units, explore panels/tabs; never wait idly or hit Prestige/Reset.\n"
     "- Tower defence: place towers beside path bends, upgrade strong ones, send next wave early.\n"
-    "- Sliding / merge / rotation puzzles (`2048`, `15-puzzle`, `sokoban`, element-drop): single `tap` steps (`tap ArrowUp 1`), track zero-effect moves; for 2048 lock one corner.\n"
+    "- Sliding / merge / rotation puzzles (`2048`, `15-puzzle`, `sokoban`, element-drop): single `tap` steps (`tap ArrowUp 1`), track zero-effect moves; for merge puzzles lock one corner by alternating two main directions (a controller cycling them plays fast).\n"
+    "- Card / tableau games: move aces and low cards to foundations first, uncover face-down stacks, build alternating colors, draw from stock.\n"
+    "- Sports / physics / golf: aim carefully and adjust angle/power from where the previous shot landed; rhythm: press lane keys as notes hit the line.\n"
+    "- Roguelike / exploration: explore, fight, grab pickups/upgrades, take exits/stairs to advance.\n"
     "- Platformer / runner / bridge-timing: move right/up, jump hazards; on hold-to-extend bridges estimate gap width vs screen (`400ms`~short, `700ms`~medium) and command `hold Mouse 500 500 MS`, adjusting MS from diff (`CODE: none`).\n"
     "- Racing / road-shaping: on `drag` road games draw gentle paths ahead of the vehicle (`CODE: none`); if Left/Right rotate car heading (rather than moving sideways), steer by heading-to-road angle and reverse briefly if stuck.\n"
     "- Shooter / arena / dodger / line-follower: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups; on flight games maintain airspeed and gentle nose-up pitch.\n"
     "- Tutorials / dialogs / menus / game-over: obey on-screen prompt or click Play/Start/Retry immediately.\n"
     "MODE: `live` (default for action/shooters/racers/platformers/clickers/2048-like rapid games) OR `turns` (ONLY when screen sits still waiting for deliberate mouse clicks/drags like turn-based puzzles, board/card games, strategy, or golf/aiming between shots: Actor pauses and ONLY your ACT plays once per reply).\n"
-    "Keep internal thinking brief (<350 words) so replies finish cleanly without truncating.\n"
     "Verify coordinates and COLOURS carefully, then output concisely in this exact format:\n"
     "SCREEN: <menu|playing|game_over|paused + key object>\n"
     "SCORE: <score/money/level or ?>\n"
@@ -115,6 +123,7 @@ AUTOPILOT_COACH_PROMPT = (
     "MODE: <live|turns>\n"
     "ACT: <one valid DSL command>"
     f"{AUTOPILOT_COACH_EXT}"
+    f"{_TURN_GRID_TIP}"
 )
 
 
@@ -345,10 +354,11 @@ class VLMManager:
         self.disable_thinking = os.environ.get("GGA_DISABLE_THINKING", "1").strip() in {"1", "true", "yes"}
         self.coach_think_tokens = int(os.environ.get("GGA_COACH_THINK_TOKENS", "0"))
         self.coach_trim_tokens = int(os.environ.get("GGA_COACH_TRIM_TOKENS", "8000"))
+        self.coach_keep_pairs = int(os.environ.get("GGA_COACH_KEEP_PAIRS", "2"))
         self.coach_keep_prefix_think = os.environ.get("GGA_COACH_KEEP_PREFIX_THINK", "0").strip() in {"1", "true", "yes"}
         self.coach_stateful = os.environ.get("GGA_COACH_STATEFUL", "0").strip() in {"1", "true", "yes"}
         self.enable_autopilot = os.environ.get("GGA_ENABLE_AUTOPILOT", "0").strip() in {"1", "true", "yes"}
-        self._coach_convo = CoachConvo(trim_tokens=self.coach_trim_tokens)
+        self._coach_convo = CoachConvo(trim_tokens=self.coach_trim_tokens, keep_pairs=self.coach_keep_pairs)
 
         self._lock = threading.Lock()
         self._actor_busy = False
@@ -473,11 +483,11 @@ class VLMManager:
             "model": self.coach_model,
             "messages": messages,
             "max_tokens": (self.coach_think_tokens if use_think else 0) + self.coach_max_tokens,
-            "temperature": 0.25 if use_think else 0.0,
+            "temperature": 0.6 if use_think else 0.0,
             "chat_template_kwargs": {"enable_thinking": use_think, "preserve_thinking": True},
         }
         if use_think:
-            payload["top_p"] = 0.90
+            payload["top_p"] = 0.95
             payload["top_k"] = 20
 
         timeout_s = max(self.coach_timeout_s, 90.0 if use_think else self.coach_timeout_s)
@@ -639,7 +649,7 @@ class VLMManager:
                 grid_jpg = annotate_grid_999_jpeg(
                     image_bytes,
                     max_side=800,
-                    quality=85,
+                    quality=90,
                     cursor_xy_999=cursor_xy_999,
                     crop_box=crop_box,
                 )
@@ -800,7 +810,7 @@ class VLMManager:
                 content: list[dict[str, Any]] = []
                 for idx, raw_jpg in enumerate(raw_imgs):
                     max_s = 1024 if idx == len(raw_imgs) - 1 else 640
-                    ann = annotate_grid_999_jpeg(raw_jpg, max_side=max_s, quality=85, crop_box=crop_box)
+                    ann = annotate_grid_999_jpeg(raw_jpg, max_side=max_s, quality=90, crop_box=crop_box)
                     content.append({"type": "image_url", "image_url": {"url": _b64_jpeg(ann)}})
                 diff_note = ""
                 if (self.enable_autopilot or self.coach_stateful) and len(images) >= 2:
@@ -809,7 +819,7 @@ class VLMManager:
                         images[-1],
                         crop_box=crop_box,
                         max_side=896,
-                        quality=85,
+                        quality=90,
                         draw_grid=True,
                     )
                     if diff_jpg is not None:

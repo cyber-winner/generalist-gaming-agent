@@ -93,12 +93,13 @@ Measured on the 14-game offline holdout suite (unless noted) and official Kaggle
 | `v70` | Restore Mamba-16 + `8k` Coach trim (`1100` think, `KEEP_PREFIX_THINK=0`), remove `CODE: keep` `ctl_note` nag, add `60s` `_ctl_quick_deaths` recovery cooldown for `600s` runs (`roads=1.0`, `bridge=1.0`, `pulse=1.0`, `backspace=1.0`, `cat_out=1.0`, `junojs=1.0`, `stay=1.0`, `boing=0.903`) | `0.4700` (24/24) / `0.4529` (14g) | — |
 | `v71` | Compound-sequence `_action_keys` pause guard (`super_section=0.446`), `fast_ctl_due` (`3.5s` gap at `t>=7s`, `radius=0.440`), `24s` Coach timeout (`0` drops), `10s` Coach interval (saturated Coach `+50%` thinking calls, hurting Actor games) | `0.4018` (24/24) / `0.3696` (14g) | — |
 | `v72` | External Claude Sonnet 5 audited fixes (`scene_change` `CtlTracker` reset, transient-error `CoachConvo` memory preservation, pure-mouse stall probes, declining-score probes, directional probe alternation, `20s` / `A <-> B` controller eject; `dive_and_pick=1.0`, `rainbow_dash=1.0`, `boing_kat=1.0`, `falling_down=0.480`, `reverse=0.684`, `lazer_car=0.432`, `terraform=0.181`) + Slot B multi-runner deployment | `0.4553` (24/24) / `0.4196` (14g) | — |
-| `v73` | Combine `v72` Claude-audited fixes + `v71` pause guard/`fast_ctl_due`/`24s` timeout with `v70`'s `15s` Coach interval (`GGA_COACH_INTERVAL_S=15.0`) to eliminate Coach queue contention | In progress (`Slot A`) | — |
+| `v73` | Combine `v72` Claude-audited fixes + `v71` pause guard/`fast_ctl_due`/`24s` timeout with `v70`'s `15s` Coach interval (`GGA_COACH_INTERVAL_S=15.0`); restored `pulse=1.0` & `out>=640` clips (`27 -> 18`), `21/24` non-zero (`menu_replay` stalled `rainbow_dash`/`bridge_the_gap`) | `0.4266` (24/24) / `0.4131` (14g) | — |
 | `v74` | Block learned `pause_keys` inside Python `Controller` execution (`_step_controller`) and avoid false `_ctl_quick_deaths` strikes on scoring `>6s` repeat loops (`Slot B`) | In progress (`Slot B`) | — |
+| `v75` | Pure `ozertuu/gga-agent-0-351` alignment A/B: raise live Actor wait to cover SGLang p90 (`0.10 -> 0.27s`, static `0.45s`), unlock `40k` / `keep_pairs=3` Coach KV prefix & `1800+950` thinking/output budget (`temp=0.6`, `top_p=0.95`, `KEEP_PREFIX_THINK=1`, `quality=90`), preserve helper `def`s in `extract_controller_source`, and add compact turn-based/grid HUD tactics (`Slot A`) | In progress (`Slot A`) | — |
 
 ## Version History Note
 
-Git tags `v4` through `v19` and `v21` through `v74` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v74`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
+Git tags `v4` through `v19` and `v21` through `v75` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v75`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
 
 ## Setup & Local Usage
 
