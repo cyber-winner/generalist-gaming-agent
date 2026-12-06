@@ -2870,7 +2870,7 @@ def test_v66_kv_prefix_pending_code_keep_running_and_untried_probe(monkeypatch: 
     )
     assert coach_calls and coach_calls[-1]["allow_think"] is False
 
-    # Valid non-intro CODE buffered at t=5.4s, auto-installed cleanly at t=7.1s
+    # Early t<7s CODE stays gated without deferred install; once t>=7s active controller keeps running on low-diff frames
     ctl_src = "def control(s):\n    return 'hold ArrowRight' if int(s.t * 10) % 2 == 0 else 'hold ArrowLeft'\n"
     advice_queue.append(
         CoachAdvice(
@@ -2890,6 +2890,22 @@ def test_v66_kv_prefix_pending_code_keep_running_and_untried_probe(monkeypatch: 
     assert "waiting for t>=7s" in gst.ctl_note
 
     ag.step(Observation(image=img, elapsed_s=7.1, info=info, frames=[]), [])
+    assert ag._controller is None
+
+    advice_queue.append(
+        CoachAdvice(
+            screen_state="playing",
+            score_text="10",
+            learned="moving",
+            plan="dodge",
+            act_line="",
+            code_text=ctl_src,
+            game_index=1,
+            elapsed_s=7.4,
+            scene_hash="h1",
+        )
+    )
+    ag.step(Observation(image=img, elapsed_s=7.4, info=info, frames=[]), [])
     assert ag._controller is not None and ag._controller.on is True
     assert gst.ctl_note == ""
 
@@ -2904,37 +2920,43 @@ def test_v66_kv_prefix_pending_code_keep_running_and_untried_probe(monkeypatch: 
             act_line="",
             code_text="keep",
             game_index=1,
-            elapsed_s=9.0,
+            elapsed_s=11.0,
             scene_hash="h2",
         )
     )
-    ag.step(Observation(image=img, elapsed_s=9.0, info=info, frames=[]), [])
+    ag.step(Observation(image=img, elapsed_s=11.0, info=info, frames=[]), [])
     assert ag._controller is not None and ag._controller.on is True
     assert gst.ctl_note == ""
 
-    # 3. Stalled zero/negative score untried key probe (prefers non-directional keys first)
-    ag._controller = None
+    # Duplicate identical score reports >=3s apart still append & trigger stalled probe right away
+    gst.score_history.clear()
     gst.probe_stats.clear()
     gst.pending_probe = None
     gst.active_probe = None
     gst.probe_stats["ArrowLeft"] = ProbeRecord(action_label="ArrowLeft", attempts=5, total_diff=12.0, max_diff=3.0)
-    gst.score_history = [(4.0, "0"), (9.5, "-400")]
-    stalled_act = ag.step(Observation(image=img, elapsed_s=10.5, info=info, frames=[]), [])
+    advice_queue.append(CoachAdvice(screen_state="playing", score_text="0, LIFE 3", learned="", plan="go", act_line="", code_text="none", game_index=1, elapsed_s=12.0, scene_hash="h3"))
+    ag.step(Observation(image=img, elapsed_s=12.0, info=info, frames=[]), [])
+    advice_queue.append(CoachAdvice(screen_state="playing", score_text="0, LIFE 3", learned="", plan="go", act_line="", code_text="none", game_index=1, elapsed_s=15.5, scene_hash="h4"))
+    stalled_act = ag.step(Observation(image=img, elapsed_s=15.5, info=info, frames=[]), [])
+    assert len(gst.score_history) == 2
+
+    # 3. Stalled zero/negative score untried key probe (prefers non-directional keys first)
     assert (stalled_act.meta or {}).get("mode") == "stalled_untried_probe"
     k1 = stalled_act.params["steps"][0]["keys"][0]
     assert k1 in ("x", "Space")
     gst.probe_stats[k1] = ProbeRecord(action_label=k1, attempts=1, total_diff=0.5, max_diff=0.5)
     gst.pending_probe = None
-    stalled_act2 = ag.step(Observation(image=img, elapsed_s=15.0, info=info, frames=[]), [])
+    gst.score_history = [(4.0, "0"), (15.5, "-400")]
+    stalled_act2 = ag.step(Observation(image=img, elapsed_s=21.0, info=info, frames=[]), [])
     assert (stalled_act2.meta or {}).get("mode") == "stalled_untried_probe"
     k2 = stalled_act2.params["steps"][0]["keys"][0]
     assert k2 in ("x", "Space") and k2 != k1
 
     # Positive score or unknown '?' never triggers stalled untried probe
     gst.score_history = [(4.0, "10"), (12.0, "20")]
-    assert ag._maybe_probe_stalled_untried(gst, Observation(image=img, elapsed_s=15.0, info=info, frames=[]), {}, confirmed_menu=False) is None
+    assert ag._maybe_probe_stalled_untried(gst, Observation(image=img, elapsed_s=21.5, info=info, frames=[]), {}, confirmed_menu=False) is None
     gst.score_history = [(4.0, "?"), (12.0, "?")]
-    assert ag._maybe_probe_stalled_untried(gst, Observation(image=img, elapsed_s=15.0, info=info, frames=[]), {}, confirmed_menu=False) is None
+    assert ag._maybe_probe_stalled_untried(gst, Observation(image=img, elapsed_s=21.5, info=info, frames=[]), {}, confirmed_menu=False) is None
 
     # 4. MenuMemory never replays known pause_keys or replays while _paused_overlay is active
     ag._menu_memory.reset()
@@ -2943,5 +2965,5 @@ def test_v66_kv_prefix_pending_code_keep_running_and_untried_probe(monkeypatch: 
     gst.pause_keys = ["Space"]
     gst.opening_escaped = True
     gst.coach_notes = "[playing] ok"
-    act_pause_skip = ag.step(Observation(image=img, elapsed_s=16.0, info=info, frames=[]), [])
+    act_pause_skip = ag.step(Observation(image=img, elapsed_s=22.0, info=info, frames=[]), [])
     assert (act_pause_skip.meta or {}).get("mode") != "menu_replay"

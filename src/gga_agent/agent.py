@@ -141,7 +141,6 @@ class Agent:
         self._last_moving_action: Action | None = None
         self._ctl_offered: bool = False
         self._ctl_quick_deaths: int = 0
-        self._pending_coach_code: str | None = None
         self._last_untried_probe_s: float = -999.0
         self._post_intro_coached: bool = False
         self._ctl_samples: collections.deque[tuple[float, np.ndarray]] = collections.deque(maxlen=3)
@@ -468,7 +467,11 @@ class Agent:
         state.coach_goal = adv.plan
         state.coach_notes = f"[{adv.screen_state} | score={adv.score_text}] LEARNED: {adv.learned} | PLAN: {adv.plan}"
         sc = (adv.score_text or "").strip()
-        if sc and sc != "?" and (not state.score_history or state.score_history[-1][1] != sc):
+        if sc and sc != "?" and (
+            not state.score_history
+            or state.score_history[-1][1] != sc
+            or (obs.elapsed_s - state.score_history[-1][0]) >= 3.0
+        ):
             state.score_history.append((obs.elapsed_s, sc[:24]))
             if len(state.score_history) > 6:
                 del state.score_history[:-6]
@@ -505,7 +508,6 @@ class Agent:
                 if obs.elapsed_s >= self.ctl_min_elapsed_s or self._ctl_tracker.me() is not None:
                     self._ctl_offered = True
                 self._controller = None
-                self._pending_coach_code = None
                 state.ctl_note = ""
             elif low in ("keep", "resume", "continue"):
                 if self._controller is not None:
@@ -536,23 +538,14 @@ class Agent:
                 min_ctl_s = self._ctl_unlock_s(state)
                 if self._ctl_quick_deaths >= 2:
                     self._controller = None
-                    self._pending_coach_code = None
                     state.ctl_note = "controller failed 2x in this game; disabled CODE in favor of Actor"
                 elif menu_screen:
                     state.ctl_note = "on menu screen — handle menu first and write CODE: none"
                 elif obs.elapsed_s < min_ctl_s and (state.intro_wait_s > 0 or self._ctl_tracker.me() is None):
-                    fn_pending, err_pending = compile_controller(code_raw)
-                    if fn_pending is not None:
-                        if adv.elapsed_s >= state.intro_wait_s:
-                            self._pending_coach_code = code_raw
-                        state.ctl_note = (
-                            f"waiting for t>={min_ctl_s:g}s or s.me() lock before installing CODE"
-                        )
-                    else:
-                        self._pending_coach_code = None
-                        state.ctl_note = f"previous CODE rejected: {err_pending}"
+                    state.ctl_note = (
+                        f"waiting for t>={min_ctl_s:g}s or s.me() lock before installing CODE"
+                    )
                 else:
-                    self._pending_coach_code = None
                     self._install_controller_source(state, obs, code_raw)
         compiled_act: Action | None = None
         act_clean = ""
@@ -678,31 +671,6 @@ class Agent:
         self._controller = Controller(fn=fn, src=code_raw, t0=obs.elapsed_s)
         state.ctl_note = ""
         return True
-
-    def _maybe_install_pending_controller(
-        self,
-        state: GameState,
-        obs: Observation,
-        *,
-        confirmed_menu: bool,
-        matched_menu: Any,
-    ) -> None:
-        """Promote a validated early Coach controller as soon as maturity gates unlock."""
-        if (
-            self._pending_coach_code is None
-            or self._controller is not None
-            or self._ctl_quick_deaths >= 2
-            or confirmed_menu
-            or matched_menu is not None
-        ):
-            return
-        min_ctl_s = self._ctl_unlock_s(state)
-        unlocked = obs.elapsed_s >= min_ctl_s or (state.intro_wait_s <= 0 and self._ctl_tracker.me() is not None)
-        if not unlocked or (state.require_click_start and not state.opening_escaped):
-            return
-        pending_src = self._pending_coach_code
-        self._pending_coach_code = None
-        self._install_controller_source(state, obs, pending_src)
 
     def _maybe_probe_stalled_untried(
         self,
@@ -1306,7 +1274,6 @@ class Agent:
                 self._ctl_cur = None
                 self._ctl_prev = None
                 self._ctl_samples.clear()
-                self._pending_coach_code = None
                 self._last_untried_probe_s = -999.0
                 self._last_ran_cmd = ""
                 self._last_ran_mode = ""
@@ -1504,9 +1471,6 @@ class Agent:
                 return self._dispatch(state, obs, vis, self._opener_or_unstuck_action(state, obs, meta), launch_coach=False)
 
             # 1b. Closed-loop 5Hz AutoPILOT pixel controller (runs before skip_running for real-time reaction)
-            self._maybe_install_pending_controller(
-                state, obs, confirmed_menu=confirmed_menu, matched_menu=matched_menu
-            )
             ctl_act = self._step_controller(state, obs, vis, meta)
             if ctl_act is not None:
                 self._turn_hold = False
