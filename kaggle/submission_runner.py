@@ -670,7 +670,7 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
     os.environ.setdefault("GGA_COACH_CTL_INTERVAL_S", "6.0")
     os.environ.setdefault("GGA_COACH_MIN_GAP_S", "6.0")
     os.environ.setdefault("GGA_ACTOR_TIMEOUT_S", "10.0")
-    os.environ.setdefault("GGA_COACH_TIMEOUT_S", "30.0")
+    os.environ.setdefault("GGA_COACH_TIMEOUT_S", "18.0")
     _log(f"Launched SGLang Pennyroyal PID={proc.pid} (draft={draft_view is not None}) -> {log_path}")
     return proc, log_path
 

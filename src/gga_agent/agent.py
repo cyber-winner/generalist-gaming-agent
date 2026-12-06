@@ -136,10 +136,35 @@ class Agent:
         self._trace_stderr: bool = os.environ.get("GGA_TRACE_STDERR") == "1"
         self._trace_last_mode: str = ""
         self._trace_was_escaped: bool = False
+        self._min_actor_frame_s: float = -1.0
 
     def _trace(self, msg: str) -> None:
         if self._trace_stderr:
             sys.stderr.write(msg + "\n")
+
+    def _pop_fresh_actor(self, state: GameState) -> Any:
+        dec = self.vlm.pop_actor_decision(state.game_index)
+        if dec is not None and float(getattr(dec, "elapsed_s", 1e9)) <= self._min_actor_frame_s:
+            return None
+        return dec
+
+    @staticmethod
+    def _score_dropping_alert(state: GameState) -> str:
+        """Flag negative or strictly dropping numeric Coach score trends."""
+        vals: list[float] = []
+        for _, raw_s in state.score_history[-4:]:
+            m = re.search(r"-?\d+(?:\.\d+)?", raw_s.replace(",", ""))
+            if m:
+                try:
+                    vals.append(float(m.group(0)))
+                except ValueError:
+                    pass
+        if not vals:
+            return ""
+        if vals[-1] < 0 or (len(vals) >= 2 and vals[-1] < vals[-2] and state.noop_streak >= 2):
+            trail = " -> ".join(f"{v:g}" for v in vals[-3:])
+            return f"SCORE DROPPING ({trail}): change strategy and test untried controls!"
+        return ""
 
     def _update_feedback(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
         last_action = obs.last_action or {}
@@ -269,12 +294,37 @@ class Agent:
         )
 
     def _reflex_explore_action(self, state: GameState, obs: Observation, meta: dict[str, Any]) -> Action:
-        responsive = state.responsive_keys()
+        responsive = [k for k in state.responsive_keys() if k not in ("click", "move", "drag", "scroll")]
         keys = responsive or state.candidate_keys
         idx = self._explore_idx
         self._explore_idx += 1
 
-        if state.uses_drag:
+        click_rec = state.probe_stats.get("click")
+        clicks_dead = bool(click_rec is not None and click_rec.attempts >= 4 and click_rec.max_diff < 1.0)
+        if state.uses_mouse and clicks_dead:
+            sub = idx % 4
+            cy = int(state.height * 0.52)
+            if sub in (0, 2):
+                tx = int(state.width * (0.22 if sub == 0 else 0.78))
+                state.record_action(f"reflex_move:{tx},{cy}")
+                return build_sequence(
+                    [{"x": tx, "y": cy, "duration_ms": 450}],
+                    state.width,
+                    state.height,
+                    meta={**meta, "mode": "reflex_move"},
+                )
+            if sub == 3:
+                fb_keys = keys or ["ArrowLeft", "ArrowRight", "Space", "Enter"]
+                k_fb = fb_keys[(idx // 4) % len(fb_keys)]
+                state.record_action(f"reflex:{k_fb}")
+                return build_sequence(
+                    [{"keys": [k_fb], "duration_ms": 450}, {"keys": [], "buttons": [], "duration_ms": 0}],
+                    state.width,
+                    state.height,
+                    meta={**meta, "mode": "reflex_key"},
+                )
+
+        if state.uses_drag or (state.uses_mouse and clicks_dead):
             cy = int(state.height * 0.55)
             dy = int(state.height * (0.14 if idx % 2 == 0 else -0.14))
             x0, x1 = int(state.width * 0.35), int(state.width * 0.65)
@@ -576,7 +626,7 @@ class Agent:
             else obs.elapsed_s >= 60.0
         )
         initial_orientation = (not state.coach_notes) and (self._last_coach_req_s < 0)
-        stuck_event = state.noop_streak >= 8 and since_last >= 24.0
+        stuck_event = state.noop_streak >= 8 and since_last >= 8.0
         if not (
             periodic_due
             or fallback_due
@@ -590,9 +640,7 @@ class Agent:
             return
         need_hist = (not state.coach_notes) or vis.is_scene_change
         imgs, prev_age_s = self._pick_coach_frames(obs, need_hist=need_hist)
-        probe_summary = ", ".join(
-            f"{k}:diff={r.mean_diff:.1f}" for k, r in list(state.probe_stats.items())[:8]
-        )
+        probe_summary = state.effect_summary()
         palette_report = (
             ctl_palette(self._ctl_cur, self._ctl_prev, tracker=self._ctl_tracker)
             if (enable_ap and self._ctl_cur is not None)
@@ -655,6 +703,8 @@ class Agent:
             genre=state.genre,
             score_history=list(state.score_history),
             remaining_s=float(rem_raw) if rem_raw is not None else None,
+            untried_keys=state.untried_keys() if obs.elapsed_s >= 3.0 else None,
+            score_alert=self._score_dropping_alert(state),
         )
         if launched:
             self._last_coach_req_s = obs.elapsed_s
@@ -905,6 +955,19 @@ class Agent:
             self._last_ran_cmd = ""
         if mode != "ctl_keep" and (act.tool != "skip" or mode != "skip_running"):
             self._last_ran_mode = mode
+        if mode in (
+            "menu_replay",
+            "opener_key",
+            "opener_center",
+            "opener_salient",
+            "opener_req_center",
+            "opener_req_salient",
+            "unstuck_key",
+            "unstuck_click",
+            "coach_act",
+            "turn_coach",
+        ):
+            self._min_actor_frame_s = max(self._min_actor_frame_s, float(obs.elapsed_s))
         if self._trace_stderr:
             esc_now = bool(state.opening_escaped)
             mode_changed = mode != self._trace_last_mode
@@ -977,6 +1040,15 @@ class Agent:
             actor_extra["title"] = state.title
         if state.genre:
             actor_extra["genre"] = state.genre
+        untried = state.untried_keys() if obs.elapsed_s >= 3.0 else []
+        if untried:
+            actor_extra["untried_keys"] = untried
+        dead_in = state.dead_inputs()
+        if dead_in:
+            actor_extra["dead_inputs"] = dead_in
+        score_alert = self._score_dropping_alert(state)
+        if score_alert:
+            actor_extra["score_alert"] = score_alert
         launched = self.vlm.trigger_actor(
             game_index=state.game_index,
             elapsed_s=obs.elapsed_s,
@@ -1060,6 +1132,7 @@ class Agent:
                 self._turn_live_frames = 0
                 self._trace_last_mode = ""
                 self._trace_was_escaped = False
+                self._min_actor_frame_s = -1.0
                 self._ctl_offered = False
                 self._ctl_quick_deaths = 0
                 self._post_intro_coached = False
@@ -1101,6 +1174,7 @@ class Agent:
                     state.opening_escaped = True
             if vis.is_scene_change:
                 state.scene_changes += 1
+                self._min_actor_frame_s = max(self._min_actor_frame_s, float(obs.elapsed_s) - 0.01)
                 self._ctl_samples.clear()
                 if self._prev_raw_jpeg is not None:
                     state.big_before = (self._prev_elapsed_s, self._prev_raw_jpeg, obs.elapsed_s)
@@ -1190,10 +1264,31 @@ class Agent:
                 need_click_start = state.require_click_start and state.click_start_attempts < 3 and state.turn <= 4
                 if need_click_start or (not state.opening_escaped and state.turn <= 8 and vis.opening_diff < 1.5) or state.static_steps >= 6:
                     return self._dispatch(state, obs, vis, self._opener_or_unstuck_action(state, obs, meta), launch_coach=False)
-            elif (not state.opening_escaped and state.static_steps >= 8 and rep_count >= 3 and state.turn % 2 == 0) or (
-                state.static_steps >= 16 and rep_count >= 5 and state.turn % 3 == 0
+            elif (
+                not self._turn_hold
+                and not state.opening_escaped
+                and (
+                    (state.static_steps >= 8 and rep_count >= 3)
+                    or (state.static_steps >= 14 and state.noop_streak >= 14)
+                )
+                and state.turn % 2 == 0
             ):
                 return self._dispatch(state, obs, vis, self._opener_or_unstuck_action(state, obs, meta), launch_coach=False)
+            elif (
+                not self._turn_hold
+                and state.opening_escaped
+                and (
+                    (state.static_steps >= 10 and state.noop_streak >= 10)
+                    or (state.static_steps >= 16 and rep_count >= 5)
+                )
+                and state.turn % 3 == 0
+            ):
+                unstuck = (
+                    self._reflex_explore_action(state, obs, meta)
+                    if state.uses_mouse
+                    else self._opener_or_unstuck_action(state, obs, meta)
+                )
+                return self._dispatch(state, obs, vis, unstuck, launch_coach=False)
 
             # 1b. Closed-loop 5Hz AutoPILOT pixel controller (runs before skip_running for real-time reaction)
             ctl_act = self._step_controller(state, obs, vis, meta)
@@ -1294,7 +1389,7 @@ class Agent:
                     return self._dispatch(state, obs, vis, p_act)
             truly_static = state.turn == 1 or not state.opening_escaped or (vis.is_static and state.static_steps >= 2)
             if vlm_ready and not stagnant_repeat:
-                dec = self.vlm.pop_actor_decision(state.game_index)
+                dec = self._pop_fresh_actor(state)
                 if dec is None:
                     if not self.vlm.actor_busy:
                         self._maybe_launch_actor(state, obs, vis.step_diff, vis.screen_key)
@@ -1309,12 +1404,12 @@ class Agent:
                     if wait_budget > 0:
                         deadline = t_start + wait_budget
                         while time.monotonic() < deadline:
-                            dec = self.vlm.pop_actor_decision(state.game_index)
+                            dec = self._pop_fresh_actor(state)
                             if dec is not None:
                                 break
                             time.sleep(0.01)
                     if dec is None:
-                        dec = self.vlm.pop_actor_decision(state.game_index)
+                        dec = self._pop_fresh_actor(state)
                 if dec is not None:
                     state.record_action(f"vlm:{dec.summary[:40]}", vis.screen_key)
                     self._bridge_count = 0

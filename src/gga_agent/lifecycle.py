@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 from typing import Any
 
 from .protocol_utils import (
@@ -11,7 +12,54 @@ from .protocol_utils import (
     controls_require_click_start,
     extract_candidate_keys,
     extract_trap_keys,
+    sanitize_keys,
 )
+
+
+def _extract_effect_tokens(label: str) -> list[str]:
+    """Extract normalized key/modality tokens from an action label for live effect tracking."""
+    if not label or label.startswith(("open:", "unstuck:", "probe:", "menu_replay", "ctl:")):
+        return []
+    body = label.split(":", 1)[-1].strip()
+    if not body or body in ("wait", "skip", "vlm_wait_skip", "release"):
+        return []
+    if label.startswith("reflex_mouse"):
+        return ["click"]
+    if label.startswith("reflex_move"):
+        return ["move"]
+    if label.startswith("reflex_drag"):
+        return ["drag"]
+    if label.startswith("reflex:"):
+        return sanitize_keys(re.split(r"[+\s]+", body))
+    first = body.split(";", 1)[0].strip()
+    parts = re.sub(r"[,()=]", " ", first).split()
+    if not parts:
+        return []
+    cmd = parts[0].lower()
+    args = parts[1:]
+    if cmd in ("click", "clicks", "lclick", "rclick", "rightclick", "dblclick", "doubleclick"):
+        return ["click"]
+    if cmd in ("move", "hover", "aim"):
+        return ["move"]
+    if cmd in ("drag", "swipe"):
+        return ["drag"]
+    if cmd in ("scroll", "wheel"):
+        return ["scroll"]
+    if cmd in ("wait", "skip", "release", "clear", "type"):
+        return []
+    if cmd in ("tap", "press", "key", "hold") and args:
+        if args[0].lower() in ("key", "keys") and len(args) >= 2:
+            args = args[1:]
+        toks: list[str] = []
+        for raw_k in args[0].split("+"):
+            rk = raw_k.strip()
+            if rk.lower() in ("mouse", "left", "lmb", "right", "rmb") and cmd == "hold":
+                if "click" not in toks:
+                    toks.append("click")
+            else:
+                toks.extend(sanitize_keys([rk]))
+        return toks
+    return sanitize_keys([parts[0]])
 
 
 @dataclass
@@ -140,6 +188,12 @@ class GameState:
                 x0, y0, x1, y1 = diff_bbox_999
                 loc = f"@({x0}..{x1},{y0}..{y1})"
             self.effect_log.append(f"{elapsed_s:.1f}s {self.active_action_label} -> diff={step_diff:.1f}{loc}")
+            if self.opening_escaped or elapsed_s >= 2.2:
+                for tok in _extract_effect_tokens(self.active_action_label):
+                    rec = self.probe_stats.setdefault(tok, ProbeRecord(action_label=tok))
+                    rec.attempts += 1
+                    rec.total_diff += step_diff
+                    rec.max_diff = max(rec.max_diff, step_diff)
             if step_diff < 0.8:
                 self.noop_streak += 1
                 self._note_noop_action(self.active_action_label, self.active_screen_key or screen_key)
@@ -188,6 +242,34 @@ class GameState:
         ]
         ranked.sort(reverse=True)
         return [k for _, k in ranked]
+
+    def dead_inputs(self, min_attempts: int = 4, max_diff: float = 1.0, limit: int = 5) -> list[str]:
+        """Return repeatedly tried inputs whose maximum observed visual diff stayed negligible."""
+        dead = [
+            (rec.attempts, rec.mean_diff, k)
+            for k, rec in self.probe_stats.items()
+            if rec.attempts >= min_attempts and rec.max_diff < max_diff
+        ]
+        dead.sort(key=lambda item: (-item[0], item[1]))
+        return [f"{k}({mean_d:.1f}%x{att})" for att, mean_d, k in dead[:limit]]
+
+    def untried_keys(self, limit: int = 6) -> list[str]:
+        """Candidate keys from controls/description not yet tested in live play."""
+        return [k for k in self.candidate_keys if k not in self.probe_stats][:limit]
+
+    def effect_summary(self, limit: int = 6) -> str:
+        """Compact empirical input responsiveness + dead-input summary for Coach."""
+        working = [
+            f"{k}:{self.probe_stats[k].mean_diff:.1f}%(x{self.probe_stats[k].attempts})"
+            for k in self.responsive_keys()[:limit]
+        ]
+        dead = self.dead_inputs(limit=4)
+        parts: list[str] = []
+        if working:
+            parts.append(", ".join(working))
+        if dead:
+            parts.append("dead=" + ", ".join(dead))
+        return " | ".join(parts)
 
 
 @dataclass

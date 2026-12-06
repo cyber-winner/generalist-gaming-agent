@@ -15,7 +15,7 @@ import httpx
 from gga.protocol import Action
 
 from .autopilot import extract_controller_source
-from .dsl import compile_dsl
+from .dsl import compile_dsl, has_opposing_dirs
 from .perception import annotate_grid_999_jpeg, make_diff_image_jpeg
 from .protocol_utils import validate_safe_action
 
@@ -182,6 +182,8 @@ def parse_actor_reply(
         cand = re.sub(r"\s+(?:--|//).*$", "", cand).strip().strip("`").strip()
         if not cand or cand.startswith("{"):
             continue
+        if has_opposing_dirs(cand) and ";" in cand:
+            cand = cand.split(";", 1)[0].strip()
         act = compile_dsl(cand, width, height, default_hold_ms=default_hold_ms, meta=meta, crop_box=crop_box)
         if act is not None:
             return act, cand[:100]
@@ -605,6 +607,9 @@ class VLMManager:
         menu_hint: str = "",
         title: str = "",
         genre: str = "",
+        untried_keys: list[str] | None = None,
+        dead_inputs: list[str] | None = None,
+        score_alert: str = "",
     ) -> bool:
         if not self.check_ready():
             return False
@@ -646,6 +651,12 @@ class VLMManager:
                     warns.append(f"NOTE: zero effect from {noops[-3:]}; prefer other targets/keys.")
                 if dead_here:
                     warns.append(f"AVOID dead inputs on this screen: {dead_here[-4:]}")
+                if dead_inputs:
+                    warns.append(f"DEAD controls overall (zero progress): {dead_inputs[:4]}")
+                if untried_keys and (noop_streak >= 3 or bool(score_alert) or elapsed_s >= 4.0):
+                    warns.append(f"UNTRIED control keys: {untried_keys[:6]}")
+                if score_alert:
+                    warns.append(score_alert)
                 discrete_rep = (
                     repeat_count >= 2
                     and last_dsl
@@ -753,6 +764,8 @@ class VLMManager:
         genre: str = "",
         score_history: list[tuple[float, str]] | None = None,
         remaining_s: float | None = None,
+        untried_keys: list[str] | None = None,
+        score_alert: str = "",
     ) -> bool:
         if not self.check_ready():
             return False
@@ -791,6 +804,10 @@ class VLMManager:
                 extra_blocks: list[str] = []
                 if score_history:
                     extra_blocks.append("Scores: " + ", ".join(f"{t:.0f}s={s}" for t, s in score_history[-6:]))
+                if untried_keys:
+                    extra_blocks.append(f"Untried control keys: {untried_keys}")
+                if score_alert:
+                    extra_blocks.append(score_alert)
                 if reflections:
                     extra_blocks.append("LESSONS (apply these changes on retry):\n- " + "\n- ".join(reflections))
                 if cycle_warning:

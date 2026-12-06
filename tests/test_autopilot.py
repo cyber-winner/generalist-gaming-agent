@@ -2212,3 +2212,118 @@ def test_v60_trace_stderr_env_gate(monkeypatch: pytest.MonkeyPatch, capsys: pyte
     ag_trace.step(Observation(image=img, elapsed_s=0.1, info=info, frames=[]), [])
     err_txt = capsys.readouterr().err
     assert "[TRACE init]" in err_txt and "[TRACE t=0.1s] STEP" in err_txt
+
+
+def test_v61_live_effects_unstuck_stale_actor_and_opposing_trim() -> None:
+    from gga_agent.agent import Agent
+    from gga_agent.lifecycle import GameState
+    from gga_agent.vlm_client import ActorDecision, parse_actor_reply
+
+    # 1. parse_actor_reply strips self-canceling opposing second clause in Actor output.
+    parsed = parse_actor_reply("hold d 600; hold a 600", 800, 600)
+    assert parsed is not None
+    act_clean, summary = parsed
+    assert "a" not in (act_clean.params["steps"][0].get("keys") or [])
+    assert summary == "hold d 600"
+
+    # 2. Live record_effect tracks working vs dead inputs + untried keys without wiping across moves.
+    st = GameState(
+        game_index=1,
+        description="Action",
+        controls="WASD move, E pickup, Q dash",
+        width=256,
+        height=256,
+        candidate_keys=["w", "a", "s", "d", "e", "q"],
+        uses_mouse=False,
+        opening_escaped=True,
+    )
+    for idx in range(4):
+        st.record_action("vlm:hold w 800", "sk")
+        st.record_effect(3.0 + idx * 0.4, 0.3, False, screen_key="sk")
+    st.record_effect(4.8, 0.3, False, screen_key="sk")
+    st.record_action("vlm:hold d 600", "sk")
+    st.record_effect(5.0, 0.3, False, screen_key="sk")
+    st.record_effect(5.2, 3.8, False, screen_key="sk")
+    assert "d" in st.responsive_keys()
+    assert any(d.startswith("w(") for d in st.dead_inputs())
+    assert "q" in st.untried_keys() and "w" not in st.untried_keys()
+    assert "dead=w(" in st.effect_summary()
+
+    # 3. Dead-click static screen triggers hover/drag exploration even with rep_count==1,
+    #    and stale pre-scene Actor replies are discarded cleanly.
+    img_a = _scene_jpeg(bg=(20, 25, 30), player_xy=(128, 128))
+    queued_decs: list[ActorDecision] = []
+
+    class _VLM:
+        configured = True
+        enable_autopilot = True
+        coach_stateful = True
+        actor_busy = False
+        coach_busy = False
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, elapsed_s: float):
+            return None
+
+        def pop_actor_decision(self, game_index: int, max_age_s: float = 2.0):
+            return queued_decs.pop(0) if queued_decs else None
+
+        def trigger_actor(self, **kw: object) -> bool:
+            return True
+
+        def trigger_coach(self, **kw: object) -> bool:
+            return True
+
+    ag = Agent()
+    ag.vlm = _VLM()  # type: ignore[assignment]
+    ag.actor_wait_s = 0.0
+    ag.actor_moving_wait_s = 0.0
+    ag.coach_min_gap_s = 999.0
+    mouse_info = {"width": 256, "height": 256, "description": "Dodge", "controls": "Click/move"}
+    ag.step(Observation(image=img_a, elapsed_s=0.2, info=mouse_info, frames=[]), [])
+    gst = ag.lifecycle.state
+    assert gst is not None
+    gst.opening_escaped = True
+    gst.score_history = [(2.0, "0"), (5.0, "-200")]
+    assert "SCORE DROPPING (0 -> -200)" in ag._score_dropping_alert(gst)
+
+    for k in range(5):
+        gst.record_action(f"vlm:click {400 + k * 20} 500", "sk2")
+        gst.record_effect(3.0 + k * 0.2, 0.2, False, screen_key="sk2")
+    gst.record_effect(4.2, 0.2, False, screen_key="sk2")
+    gst.static_steps = 11
+    gst.noop_streak = 11
+    gst.turn = 8  # next step makes turn=9 (turn % 3 == 0)
+    act_sweep = ag.step(Observation(image=img_a, elapsed_s=6.0, info=mouse_info, frames=[]), [])
+    assert (act_sweep.meta or {}).get("mode") in ("reflex_move", "reflex_drag", "reflex_key")
+
+    # Stale dec (elapsed_s <= _min_actor_frame_s after opener/scene change) is dropped cleanly.
+    ag._min_actor_frame_s = 7.0
+    stale_dec = ActorDecision(
+        action=Action("press_key", {"key": "Space"}, {}),
+        summary="tap Space 1",
+        game_index=1,
+        elapsed_s=6.8,
+        created_wall_t=time.monotonic(),
+        latency_s=0.2,
+    )
+    fresh_dec = ActorDecision(
+        action=Action("press_key", {"key": "ArrowRight"}, {}),
+        summary="tap ArrowRight 1",
+        game_index=1,
+        elapsed_s=7.2,
+        created_wall_t=time.monotonic(),
+        latency_s=0.2,
+    )
+    queued_decs.extend([stale_dec, fresh_dec])
+    assert ag._pop_fresh_actor(gst) is None
+    got_fresh = ag._pop_fresh_actor(gst)
+    assert got_fresh is not None and got_fresh.summary == "tap ArrowRight 1"
