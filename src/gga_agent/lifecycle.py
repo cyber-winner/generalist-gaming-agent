@@ -245,6 +245,8 @@ class GameState:
 
     def dead_inputs(self, min_attempts: int = 4, max_diff: float = 1.0, limit: int = 5) -> list[str]:
         """Return repeatedly tried inputs whose maximum observed visual diff stayed negligible."""
+        if not any(rec.max_diff >= 2.0 for rec in self.probe_stats.values()):
+            return []
         dead = [
             (rec.attempts, rec.mean_diff, k)
             for k, rec in self.probe_stats.items()

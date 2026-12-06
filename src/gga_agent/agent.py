@@ -300,7 +300,7 @@ class Agent:
         self._explore_idx += 1
 
         click_rec = state.probe_stats.get("click")
-        clicks_dead = bool(click_rec is not None and click_rec.attempts >= 4 and click_rec.max_diff < 1.0)
+        clicks_dead = bool(click_rec is not None and click_rec.attempts >= 5 and click_rec.max_diff < 0.8)
         if state.uses_mouse and clicks_dead:
             sub = idx % 4
             cy = int(state.height * 0.52)
@@ -382,15 +382,18 @@ class Agent:
             state.reflections.append(rf)
             if len(state.reflections) > 3:
                 del state.reflections[:-3]
-        if _MENU_SCREEN_RE.search(adv.screen_state or ""):
+        scr_txt = (adv.screen_state or "").strip()
+        menu_screen = bool(_MENU_SCREEN_RE.search(scr_txt))
+        if menu_screen:
             self._menu_memory.learn_menu(obs.image, obs.elapsed_s, state.static_steps)
+        elif re.match(r"(?i)^playing\b", scr_txt):
+            state.opening_escaped = True
         self._coach_journal.append(
             f"t={obs.elapsed_s:.0f}s [{adv.screen_state} score={adv.score_text}] {adv.learned[:95]} -> {adv.plan[:140]}"
         )
         state.coach_updated_elapsed_s = obs.elapsed_s
         state.coach_scene_hash = adv.scene_hash
         code_raw = (getattr(adv, "code_text", "") or "").strip()
-        menu_screen = bool(_MENU_SCREEN_RE.search(adv.screen_state or ""))
         if code_raw:
             low = code_raw.strip("`., ").lower()
             if low in ("none", "off", "stop"):
@@ -1266,29 +1269,12 @@ class Agent:
                     return self._dispatch(state, obs, vis, self._opener_or_unstuck_action(state, obs, meta), launch_coach=False)
             elif (
                 not self._turn_hold
-                and not state.opening_escaped
                 and (
-                    (state.static_steps >= 8 and rep_count >= 3)
-                    or (state.static_steps >= 14 and state.noop_streak >= 14)
+                    (not state.opening_escaped and state.static_steps >= 8 and rep_count >= 3 and state.turn % 2 == 0)
+                    or (state.opening_escaped and state.static_steps >= 16 and rep_count >= 5 and state.turn % 3 == 0)
                 )
-                and state.turn % 2 == 0
             ):
                 return self._dispatch(state, obs, vis, self._opener_or_unstuck_action(state, obs, meta), launch_coach=False)
-            elif (
-                not self._turn_hold
-                and state.opening_escaped
-                and (
-                    (state.static_steps >= 10 and state.noop_streak >= 10)
-                    or (state.static_steps >= 16 and rep_count >= 5)
-                )
-                and state.turn % 3 == 0
-            ):
-                unstuck = (
-                    self._reflex_explore_action(state, obs, meta)
-                    if state.uses_mouse
-                    else self._opener_or_unstuck_action(state, obs, meta)
-                )
-                return self._dispatch(state, obs, vis, unstuck, launch_coach=False)
 
             # 1b. Closed-loop 5Hz AutoPILOT pixel controller (runs before skip_running for real-time reaction)
             ctl_act = self._step_controller(state, obs, vis, meta)
@@ -1347,6 +1333,22 @@ class Agent:
                             Action("skip", {}, {**meta, "mode": "turn_wait"}),
                             launch_coach=False,
                         )
+
+            # 1d. Pure mouse hover/drag sweep only when repeated clicks failed with no controller/turns lock
+            if (
+                (self._controller is None or not self._controller.on)
+                and not self._turn_hold
+                and state.uses_mouse
+                and not state.candidate_keys
+                and not state.uses_drag
+                and state.static_steps >= 10
+                and state.noop_streak >= 10
+                and state.turn % 3 == 0
+                and (click_rec := state.probe_stats.get("click")) is not None
+                and click_rec.attempts >= 5
+                and click_rec.max_diff < 0.8
+            ):
+                return self._dispatch(state, obs, vis, self._reflex_explore_action(state, obs, meta), launch_coach=False)
 
             # 2. Active sequence running cleanly -> pre-fetch Actor and skip without interrupting
             prog_left = float(getattr(obs, "program_left_s", 0.0) or 0.0)

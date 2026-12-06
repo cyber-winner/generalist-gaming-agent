@@ -2241,6 +2241,7 @@ def test_v61_live_effects_unstuck_stale_actor_and_opposing_trim() -> None:
         st.record_action("vlm:hold w 800", "sk")
         st.record_effect(3.0 + idx * 0.4, 0.3, False, screen_key="sk")
     st.record_effect(4.8, 0.3, False, screen_key="sk")
+    assert st.dead_inputs() == []
     st.record_action("vlm:hold d 600", "sk")
     st.record_effect(5.0, 0.3, False, screen_key="sk")
     st.record_effect(5.2, 3.8, False, screen_key="sk")
@@ -2327,3 +2328,113 @@ def test_v61_live_effects_unstuck_stale_actor_and_opposing_trim() -> None:
     assert ag._pop_fresh_actor(gst) is None
     got_fresh = ag._pop_fresh_actor(gst)
     assert got_fresh is not None and got_fresh.summary == "tap ArrowRight 1"
+
+
+def test_v62_no_hijack_controller_keyed_and_playing_escape() -> None:
+    from gga_agent.agent import Agent
+    from gga_agent.autopilot import Controller
+    from gga_agent.lifecycle import GameState
+    from gga_agent.vlm_client import ActorDecision, CoachAdvice
+
+    # 1. Low-diff game with no >=2.0% working peer never marks active controls DEAD.
+    low_st = GameState(
+        game_index=1,
+        description="Dark minimalist shooter",
+        controls="Click to shoot",
+        width=256,
+        height=256,
+        candidate_keys=[],
+        uses_mouse=True,
+        opening_escaped=True,
+    )
+    for idx in range(5):
+        low_st.record_action(f"vlm:click {300 + idx * 10} 300", "sk")
+        low_st.record_effect(2.0 + idx * 0.3, 0.5, False, screen_key="sk")
+    low_st.record_effect(3.8, 0.5, False, screen_key="sk")
+    assert low_st.dead_inputs() == []
+
+    # 2. Coach screen_state="playing" unlocks opening_escaped, and keyed game is NOT hijacked at noop=11.
+    img_a = _scene_jpeg(bg=(20, 25, 30), player_xy=(128, 128))
+    advice_q: list[CoachAdvice] = []
+    actor_q: list[ActorDecision] = []
+
+    class _VLM:
+        configured = True
+        enable_autopilot = True
+        coach_stateful = True
+        actor_busy = False
+        coach_busy = False
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def pop_coach_advice(self, game_index: int, elapsed_s: float):
+            return advice_q.pop(0) if advice_q else None
+
+        def pop_actor_decision(self, game_index: int, max_age_s: float = 2.0):
+            return actor_q.pop(0) if actor_q else None
+
+        def trigger_actor(self, **kw: object) -> bool:
+            return True
+
+        def trigger_coach(self, **kw: object) -> bool:
+            return True
+
+    ag = Agent()
+    ag.vlm = _VLM()  # type: ignore[assignment]
+    ag.actor_wait_s = 0.0
+    ag.actor_moving_wait_s = 0.0
+    ag.coach_min_gap_s = 999.0
+    keyed_info = {"width": 256, "height": 256, "description": "Steer lane", "controls": "ArrowUp/ArrowDown steer"}
+    ag.step(Observation(image=img_a, elapsed_s=0.2, info=keyed_info, frames=[]), [])
+    gst = ag.lifecycle.state
+    assert gst is not None
+    assert gst.opening_escaped is False
+
+    advice_q.append(
+        CoachAdvice(
+            screen_state="playing",
+            score_text="1",
+            learned="moving",
+            plan="steer",
+            act_line="tap ArrowUp 1",
+            game_index=1,
+            elapsed_s=4.0,
+            scene_hash="h",
+            mode_line="live",
+        )
+    )
+    ag.step(Observation(image=img_a, elapsed_s=4.2, info=keyed_info, frames=[]), [])
+    assert gst.opening_escaped is True
+
+    gst.static_steps = 11
+    gst.noop_streak = 11
+    gst.turn = 8  # turn becomes 9 (% 3 == 0)
+    actor_q.append(
+        ActorDecision(
+            action=Action("press_key", {"key": "ArrowUp"}, {}),
+            summary="tap ArrowUp 1",
+            game_index=1,
+            elapsed_s=5.8,
+            created_wall_t=time.monotonic(),
+            latency_s=0.2,
+        )
+    )
+    act_keyed = ag.step(Observation(image=img_a, elapsed_s=6.0, info=keyed_info, frames=[]), [])
+    assert (act_keyed.meta or {}).get("mode") == "vlm_actor"
+
+    # 3. Running AutoPILOT controller is NEVER preempted by Section 1 opener/reflex unstuck.
+    gst.opening_escaped = False
+    gst.static_steps = 15
+    gst.noop_streak = 15
+    gst.turn = 13  # turn becomes 14 (% 2 == 0)
+    ag._controller = Controller(fn=lambda s: "hold ArrowRight", src="def control(s): return 'hold ArrowRight'", t0=6.0)
+    act_ctl = ag.step(Observation(image=img_a, elapsed_s=6.2, info=keyed_info, frames=[]), [])
+    assert not str((act_ctl.meta or {}).get("mode", "")).startswith(("opener", "reflex"))
+    assert "ArrowRight" in str(act_ctl.params)
