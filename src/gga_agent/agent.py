@@ -161,6 +161,7 @@ class Agent:
         self._trace_was_escaped: bool = False
         self._min_actor_frame_s: float = -1.0
         self._last_non_replay_key: tuple[float, str] | None = None
+        self._last_non_dir_key: tuple[float, str] | None = None
         self._last_menu_replay: tuple[float, str, int] | None = None
         self._paused_overlay: bool = False
         self._pause_unpause_t: float = -10.0
@@ -209,8 +210,10 @@ class Agent:
             and k not in state.avoid_keys
             and k not in ("click", "move", "drag", "scroll", "Backspace", "Escape")
         ]
-        if safe_keys:
-            rk = safe_keys[self._explore_idx % len(safe_keys)]
+        dir_keys = [k for k in safe_keys if k in (_ARROW_FOUR | _WASD_FOUR)]
+        pick_keys = dir_keys or safe_keys
+        if pick_keys:
+            rk = pick_keys[self._explore_idx % len(pick_keys)]
             self._explore_idx += 1
             rep = build_sequence(
                 [{"keys": [rk], "duration_ms": 500}, {"keys": [], "buttons": [], "duration_ms": 0}],
@@ -450,7 +453,7 @@ class Agent:
             meta={**meta, "mode": "reflex_key"},
         )
 
-    def _consume_coach(self, state: GameState, obs: Observation, meta: dict[str, Any]) -> None:
+    def _consume_coach(self, state: GameState, obs: Observation, meta: dict[str, Any], *, opening_diff: float = 0.0) -> None:
         adv = self.vlm.pop_coach_advice(state.game_index, obs.elapsed_s)
         if adv is None:
             return
@@ -474,12 +477,13 @@ class Agent:
             if (
                 state.opening_escaped
                 and self._paused_overlay
-                and self._last_non_replay_key is not None
-                and (obs.elapsed_s - self._last_non_replay_key[0]) <= 3.0
-                and self._last_non_replay_key[1] not in (_ARROW_FOUR | _WASD_FOUR)
+                and self._last_non_dir_key is not None
+                and (obs.elapsed_s - self._last_non_dir_key[0]) <= 5.0
             ):
-                self._note_pause_key(state, self._last_non_replay_key[1])
-        elif re.match(r"(?i)^playing\b", scr_txt) and re.search(r"[1-9]", adv.score_text or ""):
+                self._note_pause_key(state, self._last_non_dir_key[1])
+        elif re.match(r"(?i)^playing\b", scr_txt) and (
+            bool(re.search(r"[1-9]", adv.score_text or "")) or opening_diff >= 1.2 or state.static_steps < 4
+        ):
             state.opening_escaped = True
         self._coach_journal.append(
             f"t={obs.elapsed_s:.0f}s [{adv.screen_state} score={adv.score_text}] {adv.learned[:95]} -> {adv.plan[:140]}"
@@ -560,6 +564,10 @@ class Agent:
                 meta={**meta, "mode": "coach_act", "dsl": act_clean[:80]},
                 crop_box=adv.crop_box,
             )
+            if state.opening_escaped and self._paused_overlay and compiled_act is not None:
+                pk_unpause = _single_key_from_action(compiled_act)
+                if pk_unpause and pk_unpause not in (_ARROW_FOUR | _WASD_FOUR):
+                    self._note_pause_key(state, pk_unpause)
 
         mode_tok = re.sub(r"[^a-z]", " ", (getattr(adv, "mode_line", "") or "").lower()).split()
         ctl_active = self._controller is not None and self._controller.on
@@ -1047,6 +1055,8 @@ class Agent:
                 sk = _single_key_from_action(act)
                 if sk:
                     self._last_non_replay_key = (obs.elapsed_s, sk)
+                    if sk not in (_ARROW_FOUR | _WASD_FOUR):
+                        self._last_non_dir_key = (obs.elapsed_s, sk)
         else:
             self._prev_any_act = None
         if act.tool != "skip":
@@ -1234,6 +1244,7 @@ class Agent:
                 self._trace_was_escaped = False
                 self._min_actor_frame_s = -1.0
                 self._last_non_replay_key = None
+                self._last_non_dir_key = None
                 self._last_menu_replay = None
                 self._paused_overlay = False
                 self._pause_unpause_t = -10.0
@@ -1323,7 +1334,7 @@ class Agent:
                 if self.vlm.last_error:
                     meta["vlm_err"] = self.vlm.last_error[:48]
 
-            self._consume_coach(state, obs, meta)
+            self._consume_coach(state, obs, meta, opening_diff=vis.opening_diff)
             if self._paused_overlay and state.coach_updated_elapsed_s < obs.elapsed_s and vis.step_diff >= 2.5:
                 self._paused_overlay = False
                 if state.coach_notes.startswith("["):

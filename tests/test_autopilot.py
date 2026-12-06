@@ -2633,7 +2633,8 @@ def test_v64_pause_overlay_scrub_and_zero_score_playing_gate() -> None:
     gst = ag.lifecycle.state
     assert gst is not None
 
-    # 1. Zero-score "playing" does NOT prematurely mark a start menu as escaped.
+    # 1. Static zero-score "playing" backdrop (static_steps >= 4) does NOT mark a start menu as escaped.
+    gst.static_steps = 6
     advice_q.append(
         CoachAdvice(
             screen_state="playing — hero on backdrop",
@@ -2650,7 +2651,27 @@ def test_v64_pause_overlay_scrub_and_zero_score_playing_gate() -> None:
     ag.step(Observation(image=img_a, elapsed_s=5.2, info=info, frames=[]), [])
     assert gst.opening_escaped is False
 
-    # Positive score DOES unlock opening_escaped even on low-diff screens.
+    # Dynamic low-static playing (static_steps < 4) OR positive score unlocks opening_escaped.
+    advice_q.append(
+        CoachAdvice(
+            screen_state="playing",
+            score_text="0",
+            learned="moving",
+            plan="click",
+            act_line="click 500 500",
+            game_index=1,
+            elapsed_s=5.6,
+            scene_hash="h0b",
+            mode_line="live",
+        )
+    )
+    gst.static_steps = 2
+    ag.step(Observation(image=img_a, elapsed_s=5.8, info=info, frames=[]), [])
+    assert gst.opening_escaped is True
+    gst.opening_escaped = False
+
+    # Positive score also unlocks opening_escaped even on high static_steps.
+    gst.static_steps = 8
     advice_q.append(
         CoachAdvice(
             screen_state="playing",
@@ -2668,7 +2689,9 @@ def test_v64_pause_overlay_scrub_and_zero_score_playing_gate() -> None:
     assert gst.opening_escaped is True
 
     # 2. Paused overlay allows one unpause Space on static pause screen, then blocks repeats
-    #    and scrubs stale [paused] header once visual transition (>= 2.5) happens.
+    #    (even if a directional key ran after Space), scrubs [paused], and picks directional keys first.
+    info_x = {"width": 256, "height": 256, "description": "Tube", "controls": "Press Space to start, A/D turn, X shield."}
+    gst.candidate_keys = ["Space", "Backspace", "a", "d", "x"]
     actor_q.append(
         ActorDecision(
             action=Action("press_key", {"key": "Space"}, {}),
@@ -2679,7 +2702,18 @@ def test_v64_pause_overlay_scrub_and_zero_score_playing_gate() -> None:
             latency_s=0.1,
         )
     )
-    ag.step(Observation(image=img_a, elapsed_s=7.2, info=info, frames=[]), [])
+    ag.step(Observation(image=img_a, elapsed_s=7.1, info=info_x, frames=[]), [])
+    actor_q.append(
+        ActorDecision(
+            action=Action("press_key", {"key": "a"}, {}),
+            summary="hold a 300",
+            game_index=1,
+            elapsed_s=7.15,
+            created_wall_t=time.monotonic(),
+            latency_s=0.1,
+        )
+    )
+    ag.step(Observation(image=img_a, elapsed_s=7.2, info=info_x, frames=[]), [])
     gst.static_steps = 3
     advice_q.append(
         CoachAdvice(
@@ -2694,7 +2728,7 @@ def test_v64_pause_overlay_scrub_and_zero_score_playing_gate() -> None:
             mode_line="live",
         )
     )
-    ag.step(Observation(image=img_a, elapsed_s=7.4, info=info, frames=[]), [])
+    ag.step(Observation(image=img_a, elapsed_s=7.4, info=info_x, frames=[]), [])
     assert ag._paused_overlay is True and "Space" in gst.pause_keys
 
     # First Space on static pause screen is allowed once to unpause.
@@ -2708,24 +2742,26 @@ def test_v64_pause_overlay_scrub_and_zero_score_playing_gate() -> None:
             latency_s=0.1,
         )
     )
-    act1 = ag.step(Observation(image=img_a, elapsed_s=7.8, info=info, frames=[]), [])
+    act1 = ag.step(Observation(image=img_a, elapsed_s=7.8, info=info_x, frames=[]), [])
     assert (act1.meta or {}).get("mode") == "vlm_actor"
 
-    # Immediate repeat Space (<3s) is intercepted even if coach_notes still mentions paused!
-    actor_q.append(
-        ActorDecision(
-            action=Action("press_key", {"key": "Space"}, {}),
-            summary="tap Space 1",
-            game_index=1,
-            elapsed_s=8.0,
-            created_wall_t=time.monotonic(),
-            latency_s=0.1,
+    # Immediate repeat Space (<3s) is intercepted and rotates directional keys (a/d, never x).
+    for step_t in (8.0, 8.2, 8.3):
+        actor_q.append(
+            ActorDecision(
+                action=Action("press_key", {"key": "Space"}, {}),
+                summary="tap Space 1",
+                game_index=1,
+                elapsed_s=step_t - 0.05,
+                created_wall_t=time.monotonic(),
+                latency_s=0.1,
+            )
         )
-    )
-    act2 = ag.step(Observation(image=img_a, elapsed_s=8.2, info=info, frames=[]), [])
-    assert (act2.meta or {}).get("mode") == "pause_guard"
+        act2 = ag.step(Observation(image=img_a, elapsed_s=step_t, info=info_x, frames=[]), [])
+        assert (act2.meta or {}).get("mode") == "pause_guard"
+        assert act2.params["steps"][0]["keys"] in (["a"], ["d"])
 
     # Visual transition >= 2.5 clears _paused_overlay and scrubs stale [paused] header.
-    ag.step(Observation(image=img_b, elapsed_s=8.4, info=info, frames=[]), [])
+    ag.step(Observation(image=img_b, elapsed_s=8.4, info=info_x, frames=[]), [])
     assert ag._paused_overlay is False
     assert gst.coach_notes.startswith("[resumed]")
