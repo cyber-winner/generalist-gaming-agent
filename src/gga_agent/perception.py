@@ -276,11 +276,11 @@ def annotate_grid_999_jpeg(
         return buf.getvalue()
 
 
-_GRID_LAYER_CACHE: dict[tuple[int, int], Image.Image] = {}
+_GRID_LAYER_CACHE: dict[tuple[int, int], tuple[Image.Image, Image.Image]] = {}
 
 
-def _get_grid_layer(nw: int, nh: int) -> Image.Image:
-    """Build or fetch cached RGBA 0-999 magenta coordinate overlay for resolution (nw, nh)."""
+def _get_grid_layer(nw: int, nh: int) -> tuple[Image.Image, Image.Image]:
+    """Build or fetch cached (RGB, alpha-mask) 0-999 magenta coordinate overlay for resolution (nw, nh)."""
     key = (nw, nh)
     cached = _GRID_LAYER_CACHE.get(key)
     if cached is not None:
@@ -298,8 +298,9 @@ def _get_grid_layer(nw: int, nh: int) -> Image.Image:
         draw.text((gx + 2, 1), str(val), fill=(255, 220, 80, 245))
         draw.rectangle([(1, gy + 1), (24, gy + 12)], fill=(15, 15, 20, 220))
         draw.text((2, gy + 1), str(val), fill=(255, 220, 80, 245))
-    _GRID_LAYER_CACHE[key] = layer
-    return layer
+    pair = (layer.convert("RGB"), layer.getchannel("A"))
+    _GRID_LAYER_CACHE[key] = pair
+    return pair
 
 
 def _apply_grid_999(
@@ -308,7 +309,9 @@ def _apply_grid_999(
 ) -> Image.Image:
     """Composite cached 0-999 coordinate grid and optional cyan cursor reticle onto RGB image."""
     nw, nh = canvas.size
-    out = Image.alpha_composite(canvas.convert("RGBA"), _get_grid_layer(nw, nh)).convert("RGB")
+    out = canvas.copy() if canvas.mode == "RGB" else canvas.convert("RGB")
+    layer_rgb, layer_alpha = _get_grid_layer(nw, nh)
+    out.paste(layer_rgb, (0, 0), layer_alpha)
     if cursor_xy_999 is not None:
         draw = ImageDraw.Draw(out)
         cx = max(0, min(nw - 1, int(round(nw * max(0, min(999, cursor_xy_999[0])) / 999.0))))

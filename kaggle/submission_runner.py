@@ -660,14 +660,14 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
     os.environ["GGA_VLM_MODEL"] = model_name
     os.environ["GGA_COACH_MODEL"] = model_name
     os.environ["GGA_DISABLE_THINKING"] = "1"
-    os.environ.setdefault("GGA_ACTOR_WAIT_S", "0.45")
-    os.environ.setdefault("GGA_ACTOR_MOVING_WAIT_S", "0.27")
+    os.environ.setdefault("GGA_ACTOR_WAIT_S", "0.52")
+    os.environ.setdefault("GGA_ACTOR_MOVING_WAIT_S", "0.33")
     os.environ.setdefault("GGA_ACTOR_MAX_TOKENS", "56")
-    os.environ.setdefault("GGA_COACH_MAX_TOKENS", "950")
-    os.environ.setdefault("GGA_COACH_THINK_TOKENS", "1800")
-    os.environ.setdefault("GGA_COACH_TRIM_TOKENS", "40000")
-    os.environ.setdefault("GGA_COACH_KEEP_PAIRS", "3")
-    os.environ.setdefault("GGA_COACH_KEEP_PREFIX_THINK", "1")
+    os.environ.setdefault("GGA_COACH_MAX_TOKENS", "700")
+    os.environ.setdefault("GGA_COACH_THINK_TOKENS", "950")
+    os.environ.setdefault("GGA_COACH_TRIM_TOKENS", "14000")
+    os.environ.setdefault("GGA_COACH_KEEP_PAIRS", "2")
+    os.environ.setdefault("GGA_COACH_KEEP_PREFIX_THINK", "0")
     os.environ.setdefault("GGA_COACH_STATEFUL", "1")
     os.environ.setdefault("GGA_ENABLE_AUTOPILOT", "1")
     os.environ.setdefault("GGA_CTL_MIN_ELAPSED_S", "3.0")
@@ -675,7 +675,7 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
     os.environ.setdefault("GGA_COACH_CTL_INTERVAL_S", "6.0")
     os.environ.setdefault("GGA_COACH_MIN_GAP_S", "6.0")
     os.environ.setdefault("GGA_ACTOR_TIMEOUT_S", "10.0")
-    os.environ.setdefault("GGA_COACH_TIMEOUT_S", "30.0")
+    os.environ.setdefault("GGA_COACH_TIMEOUT_S", "24.0")
     _log(f"Launched SGLang Pennyroyal PID={proc.pid} (draft={draft_view is not None}) -> {log_path}")
     return proc, log_path
 
@@ -753,8 +753,10 @@ def _warmup_vlm(url: str, model: str) -> None:
 
     b64_16_10 = _b64_rect(1024, 640, (40, 44, 52))
     b64_16_9 = _b64_rect(1024, 576, (36, 42, 48))
-    # Pre-compile SGLang vision + prefill kernels at real Actor aspect ratios (16:10, 16:9).
-    for tag, imgs in (("16:10", [b64_16_10]), ("16:9", [b64_16_9])):
+    b64_act_10 = _b64_rect(800, 500, (40, 44, 52))
+    b64_act_9 = _b64_rect(800, 450, (36, 42, 48))
+    # Pre-compile SGLang vision + prefill kernels at real Actor (800px) and Coach (1024px) shapes.
+    for tag, imgs in (("act-16:10", [b64_act_10]), ("act-16:9", [b64_act_9]), ("16:10", [b64_16_10]), ("16:9", [b64_16_9])):
         content = [{"type": "image_url", "image_url": {"url": u}} for u in imgs]
         content.append({"type": "text", "text": "Reply: tap Space"})
         body = {

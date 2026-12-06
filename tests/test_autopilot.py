@@ -3447,3 +3447,146 @@ def test_v76_claude_worktree_and_deadlock_fixes(monkeypatch) -> None:
     mm.observe(play_img, 7.0, None, is_static=False)
     mm.observe(menu_img, 8.0, None, is_static=True, confirmed_menu=True)
     assert mm.force_coach is True and mm.menus[0].worked is None
+
+
+def test_v77_timer_scores_turns_wait_and_speed_fixes() -> None:
+    import time
+    from gga_agent.agent import Agent
+    from gga_agent.dsl import compile_dsl
+    from gga_agent.lifecycle import GameState
+    from gga_agent.perception import compute_visual_metrics
+    from gga_agent.vlm_client import ActorDecision, AUTOPILOT_COACH_PROMPT, CoachAdvice, VLMManager
+
+    # 1. Countdown timers do not fake falling scores, while '(best 167)' keeps the high-water score.
+    st_timer = GameState(game_index=1, width=256, height=256, description="Puzzle", controls="Click tiles", candidate_keys=[], uses_mouse=True)
+    st_timer.noop_streak = 3
+    st_timer.score_history = [(4.0, "27s left"), (12.0, "23s left"), (20.0, "8s left")]
+    assert Agent._parse_numeric_scores(st_timer) == []
+    assert Agent._score_dropping_alert(st_timer) == ""
+
+    st_best = GameState(game_index=1, width=256, height=256, description="Racer", controls="Space", candidate_keys=["Space"], uses_mouse=False)
+    st_best.score_history = [(10.0, "60"), (20.0, "18 (best 167)")]
+    assert Agent._parse_numeric_scores(st_best) == [60.0, 167.0]
+    assert Agent._score_dropping_alert(st_best) == ""
+
+    # 2. Single wait DSL is clamped <=2500ms so hallucinated waits cannot lock out long windows.
+    w_act = compile_dsl("wait 8000", 800, 600)
+    assert w_act is not None and w_act.params["steps"][0]["duration_ms"] == 2500
+
+    # 3. AUTOPILOT_COACH_PROMPT keeps concise thinking instruction & VLMManager exposes Event wait_for_actor.
+    assert "Keep internal thinking brief (<300 words)" in AUTOPILOT_COACH_PROMPT
+    vm = VLMManager()
+    assert vm.wait_for_actor(0.01) is True
+
+    # 4. Turn-1 Coach stays allow_think=False even when elapsed >= ctl_min_elapsed_s (3.0), while
+    #    Turn-2+ with coach_notes enables thinking, and MODE: turns accepts mouse clicks when Arrow/WASD never worked.
+    coach_calls: list[dict[str, object]] = []
+    advice_q: list[CoachAdvice] = []
+    actor_q: list[ActorDecision] = []
+
+    class _FakeVLM:
+        configured = True
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+        actor_busy = False
+        coach_busy = False
+        enable_autopilot = True
+        coach_stateful = True
+
+        def check_ready(self) -> bool:
+            return True
+
+        def reset_epoch(self) -> None:
+            pass
+
+        def wait_for_actor(self, timeout_s: float) -> bool:
+            return True
+
+        def pop_coach_advice(self, game_index: int, cur_elapsed_s: float) -> CoachAdvice | None:
+            return advice_q.pop(0) if advice_q else None
+
+        def trigger_coach(self, **kwargs: object) -> bool:
+            coach_calls.append(dict(kwargs))
+            return True
+
+        def trigger_actor(self, **kwargs: object) -> bool:
+            return True
+
+        def pop_actor_decision(self, game_index: int) -> ActorDecision | None:
+            return actor_q.pop(0) if actor_q else None
+
+    img_static = _scene_jpeg(bg=(20, 25, 30), player_xy=(120, 120), goal_xy=(190, 120))
+    img_jumped = _scene_jpeg(bg=(70, 90, 120), player_xy=(60, 180), goal_xy=(210, 60))
+    ag = Agent()
+    ag.vlm = _FakeVLM()  # type: ignore[assignment]
+    ag.actor_wait_s = 0.0
+    ag.actor_moving_wait_s = 0.0
+    ag.ctl_min_elapsed_s = 3.0
+    ag.coach_min_gap_s = 0.0
+    ag.coach_interval_s = 1.0
+    info_mixed = {
+        "width": 256,
+        "height": 256,
+        "description": "Sliding tiles",
+        "controls": "Click tiles or use w a s d ArrowUp ArrowDown ArrowLeft ArrowRight",
+    }
+    ag.step(Observation(image=img_static, elapsed_s=0.2, info=info_mixed, frames=[]), [])
+    ag.step(Observation(image=img_static, elapsed_s=3.4, info=info_mixed, frames=[]), [])
+    assert coach_calls and coach_calls[-1]["allow_think"] is False
+
+    # Turn-2 with coach_notes unlocks deep think, while 4-way grid controls keep live speed.
+    advice_q.append(
+        CoachAdvice(
+            screen_state="playing",
+            score_text="27s left",
+            learned="click slides tiles",
+            plan="click adjacent tile",
+            act_line="click 620 370",
+            game_index=1,
+            elapsed_s=3.4,
+            scene_hash="h",
+            mode_line="turns",
+        )
+    )
+    act_turn = ag.step(Observation(image=img_static, elapsed_s=5.0, info=info_mixed, frames=[]), [])
+    assert (act_turn.meta or {}).get("mode") != "turn_coach" and ag._turn_hold is False
+    ag.step(Observation(image=img_static, elapsed_s=6.0, info=info_mixed, frames=[]), [])
+    assert len(coach_calls) >= 2 and coach_calls[-1]["allow_think"] is True
+
+    # 5. Static-to-active transition (>=4.5% diff after static_steps>=1) invalidates stale pre-transition Actor click.
+    ag2 = Agent()
+    ag2.vlm = _FakeVLM()  # type: ignore[assignment]
+    ag2.actor_wait_s = 0.0
+    ag2.actor_moving_wait_s = 0.0
+    ag2.coach_min_gap_s = 999.0
+    info_mouse = {"width": 256, "height": 256, "description": "Bridge game", "controls": "Click or hold mouse"}
+    ag2.step(Observation(image=img_static, elapsed_s=0.2, info=info_mouse, frames=[]), [])
+    ag2.step(Observation(image=img_static, elapsed_s=0.6, info=info_mouse, frames=[]), [])
+    stale_pre_jump = ActorDecision(
+        action=Action("click", {"x": 128, "y": 128}, {}),
+        summary="click 500 500",
+        game_index=1,
+        elapsed_s=0.6,
+        created_wall_t=time.monotonic(),
+        latency_s=0.2,
+    )
+    actor_q.append(stale_pre_jump)
+    act_after = ag2.step(Observation(image=img_jumped, elapsed_s=1.0, info=info_mouse, frames=[]), [])
+    assert ag2._min_actor_frame_s >= 0.98
+    assert (act_after.meta or {}).get("dsl") != "click 500 500"
+
+    # 6. Mouse probe unlocks at turn>=18 & noop_streak>=20 even if opening_escaped stayed False.
+    st_mouse = ag2.lifecycle.state
+    assert st_mouse is not None
+    st_mouse.opening_escaped = False
+    st_mouse.turn = 20
+    st_mouse.noop_streak = 20
+    ag2._last_untried_probe_s = -999.0
+    probe_act = ag2._maybe_probe_stalled_untried(
+        st_mouse,
+        Observation(image=img_static, elapsed_s=8.0, info=info_mouse, frames=[]),
+        {},
+        confirmed_menu=False,
+    )
+    assert probe_act is not None and (probe_act.meta or {}).get("mode") == "stalled_mouse_probe"

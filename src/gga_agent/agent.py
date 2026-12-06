@@ -276,13 +276,26 @@ class Agent:
 
     @staticmethod
     def _parse_numeric_scores(state: GameState) -> list[float]:
-        """Extract numeric score values from recent Coach score observations."""
+        """Extract numeric score values from recent Coach observations, ignoring countdown timers."""
         vals: list[float] = []
         for _, raw_s in state.score_history[-4:]:
-            m = re.search(r"-?\d+(?:\.\d+)?", raw_s.replace(",", ""))
+            cleaned = raw_s.replace(",", "")
+            if (
+                re.search(
+                    r"(?:\b|\d\s*)(?:s(?:ec)?s?|min(?:ute)?s?)\b\s*(?:left|remain(?:ing)?)\b"
+                    r"|\b(?:time|timer|countdown)\s*[:=]|\b\d+:\d{2}\b",
+                    cleaned,
+                    re.I,
+                )
+                and not re.search(r"\bscore\s*[:=]?\s*-?\d", cleaned, re.I)
+            ):
+                continue
+            m = re.search(r"(?:best|high|max|record)\s*[:=]?\s*(-?\d+(?:\.\d+)?)", cleaned, re.I)
+            if m is None:
+                m = re.search(r"-?\d+(?:\.\d+)?", cleaned)
             if m:
                 try:
-                    vals.append(float(m.group(0)))
+                    vals.append(float(m.group(m.lastindex or 0)))
                 except ValueError:
                     pass
         return vals
@@ -831,13 +844,19 @@ class Agent:
         confirmed_menu: bool,
     ) -> Action | None:
         """Probe an untested key or mouse pattern when score declines or stalls <=0 past t>=10s."""
+        mouse_unlock = (
+            not state.candidate_keys
+            and state.uses_mouse
+            and state.turn >= 18
+            and state.noop_streak >= 20
+        )
         if (
-            not state.opening_escaped
+            (not state.opening_escaped and not mouse_unlock)
             or confirmed_menu
             or self._paused_overlay
             or self._controller is not None
             or self._turn_hold
-            or obs.elapsed_s < 10.0
+            or (obs.elapsed_s < 10.0 and not mouse_unlock)
             or (obs.elapsed_s - self._last_untried_probe_s) < 4.0
         ):
             return None
@@ -1011,7 +1030,11 @@ class Agent:
                 or bool(state.ctl_note)
                 or (bool(state.coach_notes) and state.noop_streak >= 6)
                 or self._turn_hold
-                or (not controller_active and obs.elapsed_s >= min_ctl_s)
+                or (
+                    not controller_active
+                    and obs.elapsed_s >= min_ctl_s
+                    and (bool(state.coach_notes) or obs.elapsed_s >= max(min_ctl_s, 6.5))
+                )
             ),
             turn_note=(
                 f"MODE=turns active ({self._turn_moves} moves played; Actor paused)."
@@ -1391,7 +1414,7 @@ class Agent:
         send_prev = (
             self._prev_raw_jpeg is not None
             and step_diff >= 1.2
-            and (state.turn <= 5 or state.noop_streak >= 1 or step_diff >= 5.0 or (next_launch % 3 == 0))
+            and (state.turn <= 2 or state.noop_streak >= 2 or step_diff >= 5.0 or (next_launch % 6 == 0))
         )
         cursor_xy_999 = (
             px_to_grid_999(
@@ -1558,12 +1581,15 @@ class Agent:
             self._update_feedback(state, obs, vis)
             self._screen_trail.observe(obs.elapsed_s, cur_vec, state.active_action_label)
 
+            prev_static_steps = state.static_steps
             if vis.is_static:
                 state.static_steps += 1
             else:
                 state.static_steps = 0
                 if vis.opening_diff >= 2.5:
                     state.opening_escaped = True
+            if (not vis.is_scene_change) and prev_static_steps >= 1 and vis.step_diff >= 4.5 and state.turn >= 2:
+                self._min_actor_frame_s = max(self._min_actor_frame_s, float(obs.elapsed_s) - 0.01)
             if vis.is_scene_change:
                 state.scene_changes += 1
                 self._min_actor_frame_s = max(self._min_actor_frame_s, float(obs.elapsed_s) - 0.01)
@@ -1822,12 +1848,23 @@ class Agent:
                     else:
                         wait_budget = min(self.actor_wait_s, 0.95)
                     if wait_budget > 0:
+                        wait_fn = getattr(self.vlm, "wait_for_actor", None)
                         deadline = t_start + wait_budget
-                        while time.monotonic() < deadline:
-                            dec = self._pop_fresh_actor(state)
-                            if dec is not None:
-                                break
-                            time.sleep(0.01)
+                        if callable(wait_fn):
+                            while time.monotonic() < deadline:
+                                rem_wait = deadline - time.monotonic()
+                                if rem_wait <= 0:
+                                    break
+                                wait_fn(rem_wait)
+                                dec = self._pop_fresh_actor(state)
+                                if dec is not None or not self.vlm.actor_busy:
+                                    break
+                        else:
+                            while time.monotonic() < deadline:
+                                dec = self._pop_fresh_actor(state)
+                                if dec is not None:
+                                    break
+                                time.sleep(0.01)
                     if dec is None:
                         dec = self._pop_fresh_actor(state)
                 if dec is not None:

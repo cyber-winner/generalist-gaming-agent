@@ -115,6 +115,7 @@ AUTOPILOT_COACH_PROMPT = (
     "- Shooter / arena / dodger / line-follower: keep moving away from walls, dodge projectiles, aim at nearest threat, grab power-ups; on flight games maintain airspeed and gentle nose-up pitch.\n"
     "- Tutorials / dialogs / menus / game-over: obey on-screen prompt or click Play/Start/Retry immediately.\n"
     "MODE: `live` (default for action/shooters/racers/platformers/clickers/2048-like rapid games) OR `turns` (ONLY when screen sits still waiting for deliberate mouse clicks/drags like turn-based puzzles, board/card games, strategy, or golf/aiming between shots: Actor pauses and ONLY your ACT plays once per reply).\n"
+    "Keep internal thinking brief (<300 words) so replies finish quickly without truncating.\n"
     "Verify coordinates and COLOURS carefully, then output concisely in this exact format:\n"
     "SCREEN: <menu|playing|game_over|paused + key object>\n"
     "SCORE: <score/money/level or ?>\n"
@@ -362,6 +363,8 @@ class VLMManager:
 
         self._lock = threading.Lock()
         self._actor_busy = False
+        self._actor_done = threading.Event()
+        self._actor_done.set()
         self._coach_busy = False
         self._latest_actor: ActorDecision | None = None
         self._latest_coach: CoachAdvice | None = None
@@ -570,6 +573,13 @@ class VLMManager:
             self._latest_actor = None
             self._latest_coach = None
             self._coach_convo = CoachConvo(trim_tokens=self.coach_trim_tokens, keep_pairs=self.coach_keep_pairs)
+            self._actor_done.set()
+
+    def wait_for_actor(self, timeout_s: float) -> bool:
+        """Wait up to timeout_s for the active Actor HTTP worker to publish a decision or finish."""
+        if not self.actor_busy:
+            return True
+        return self._actor_done.wait(timeout=max(0.0, float(timeout_s)))
 
     def pop_actor_decision(self, game_index: int, max_age_s: float = 2.0) -> ActorDecision | None:
         with self._lock:
@@ -642,6 +652,7 @@ class VLMManager:
             if self._actor_busy:
                 return False
             self._actor_busy = True
+            self._actor_done.clear()
 
         def _worker() -> None:
             t0 = time.monotonic()
@@ -756,6 +767,7 @@ class VLMManager:
             finally:
                 with self._lock:
                     self._actor_busy = False
+                    self._actor_done.set()
 
         threading.Thread(target=_worker, daemon=True).start()
         return True

@@ -238,7 +238,7 @@ def compile_dsl(
 
         elif cmd == "wait":
             ms = int(float(args[0])) if args and _is_num(args[0]) else 400
-            steps.append({"keys": [], "buttons": [], "duration_ms": max(50, min(MAX_HOLD_MS, ms))})
+            steps.append({"keys": [], "buttons": [], "duration_ms": max(50, min(MAX_HOLD_MS, 2500, ms))})
             end_release_needed = False
 
         elif cmd == "scroll" and len(args) >= 2 and _is_num(args[0]) and _is_num(args[1]):
