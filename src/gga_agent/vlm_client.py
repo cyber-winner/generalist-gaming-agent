@@ -569,7 +569,7 @@ class VLMManager:
             self._min_valid_wall_t = time.monotonic()
             self._latest_actor = None
             self._latest_coach = None
-            self._coach_convo = CoachConvo(trim_tokens=self.coach_trim_tokens)
+            self._coach_convo = CoachConvo(trim_tokens=self.coach_trim_tokens, keep_pairs=self.coach_keep_pairs)
 
     def pop_actor_decision(self, game_index: int, max_age_s: float = 2.0) -> ActorDecision | None:
         with self._lock:
@@ -582,7 +582,7 @@ class VLMManager:
             return None
         return dec
 
-    def pop_coach_advice(self, game_index: int, cur_elapsed_s: float, max_game_lag_s: float = 45.0) -> CoachAdvice | None:
+    def pop_coach_advice(self, game_index: int, cur_elapsed_s: float, max_game_lag_s: float = 120.0) -> CoachAdvice | None:
         with self._lock:
             adv = self._latest_coach
             if adv is None:

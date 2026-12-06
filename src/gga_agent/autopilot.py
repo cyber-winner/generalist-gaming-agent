@@ -535,10 +535,16 @@ class CtlTracker:
         order = np.argsort(-counts, kind="stable")
         out: list[Blob] = []
         static = self.static_mask()
-        for c in order[:24]:
+        cand_codes = list(order[:32])
+        if self.prior is not None:
+            pr_rgb = self.prior[0]
+            tc = ((int(pr_rgb[0]) >> 5) << 6) | ((int(pr_rgb[1]) >> 5) << 3) | (int(pr_rgb[2]) >> 5)
+            if 0 <= tc < len(counts) and counts[tc] >= 3 and tc not in cand_codes:
+                cand_codes.append(tc)
+        for c in cand_codes:
             nc = int(counts[c])
             if nc < 3:
-                break
+                continue
             if nc > 0.2 * total:
                 continue
             out.extend(
@@ -595,16 +601,20 @@ class CtlTracker:
                     shared = int((far & same).sum()) >= 2
                 tr["hist"].append((u[0], u[1], rx, ry, self.u_prev[0], self.u_prev[1], shared))
             dt = t - tr["seen"]
-            last_sv = tr.pop("sv", None)
-            tr.pop("vel", None)
-            if not amb and 0.08 <= dt <= 0.85:
-                vx, vy = (b.x - tr["x"]) / dt, (b.y - tr["y"]) / dt
-                tr["sv"] = (vx, vy)
-                if last_sv is not None:
-                    dv = math.hypot(vx - last_sv[0], vy - last_sv[1])
-                    sp = math.hypot(vx, vy)
-                    if dv <= max(24.0, 0.55 * sp):
-                        tr["vel"] = ((2.0 * vx + last_sv[0]) / 3.0, (2.0 * vy + last_sv[1]) / 3.0)
+            if dt > 0.85:
+                tr.pop("sv", None)
+                tr.pop("vel", None)
+            if not amb:
+                last_sv = tr.pop("sv", None)
+                tr.pop("vel", None)
+                if 0.08 <= dt <= 0.85:
+                    vx, vy = (b.x - tr["x"]) / dt, (b.y - tr["y"]) / dt
+                    tr["sv"] = (vx, vy)
+                    if last_sv is not None:
+                        dv = math.hypot(vx - last_sv[0], vy - last_sv[1])
+                        sp = math.hypot(vx, vy)
+                        if dv <= max(24.0, 0.55 * sp):
+                            tr["vel"] = ((2.0 * vx + last_sv[0]) / 3.0, (2.0 * vy + last_sv[1]) / 3.0)
             tr.update(x=b.x, y=b.y, n=b.n, rgb=b.rgb, blob=b, seen=t)
 
         pr = self.prior

@@ -670,7 +670,7 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
     os.environ.setdefault("GGA_COACH_KEEP_PREFIX_THINK", "1")
     os.environ.setdefault("GGA_COACH_STATEFUL", "1")
     os.environ.setdefault("GGA_ENABLE_AUTOPILOT", "1")
-    os.environ.setdefault("GGA_CTL_MIN_ELAPSED_S", "7.0")
+    os.environ.setdefault("GGA_CTL_MIN_ELAPSED_S", "3.0")
     os.environ.setdefault("GGA_COACH_INTERVAL_S", "15.0")
     os.environ.setdefault("GGA_COACH_CTL_INTERVAL_S", "6.0")
     os.environ.setdefault("GGA_COACH_MIN_GAP_S", "6.0")

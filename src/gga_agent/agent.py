@@ -189,6 +189,7 @@ class Agent:
         self._last_menu_replay: tuple[float, str, int] | None = None
         self._paused_overlay: bool = False
         self._pause_unpause_t: float = -10.0
+        self._pause_guard_streak: int = 0
         self._pending_coach_code: str | None = None
 
     @staticmethod
@@ -212,20 +213,35 @@ class Agent:
         confirmed_menu: bool,
     ) -> tuple[Action, str, str]:
         """Swap out a learned pause-toggle key when already in active play (or right after unpausing)."""
+        if float(getattr(vis, "step_diff", 0.0)) >= 2.5 and not self._paused_overlay:
+            self._pause_guard_streak = 0
         if not (state.opening_escaped and state.pause_keys):
             return act, mode, summary
         keys = _action_keys(act)
         if not any(k in state.pause_keys for k in keys):
             return act, mode, summary
+        since_unpause = obs.elapsed_s - self._pause_unpause_t
+        if mode == "coach_act" and self._paused_overlay and since_unpause >= 3.0:
+            self._pause_unpause_t = obs.elapsed_s
+            self._pause_guard_streak = 0
+            return act, mode, summary
+        # Allow periodic unpause even if substitute keys or `[resumed]` header scramble `confirmed_menu`.
         allow_one_unpause = (
             confirmed_menu
+            and since_unpause >= 3.0
+            and ((vis.is_static and state.static_steps >= 2) or self._pause_guard_streak >= 4)
+        ) or (
+            self._pause_guard_streak >= 4
             and vis.is_static
-            and state.static_steps >= 2
-            and (obs.elapsed_s - self._pause_unpause_t) >= 3.0
+            and state.static_steps >= 6
+            and state.noop_streak >= 6
+            and since_unpause >= 4.0
         )
         if allow_one_unpause:
             self._pause_unpause_t = obs.elapsed_s
+            self._pause_guard_streak = 0
             return act, mode, summary
+        self._pause_guard_streak += 1
         safe_keys = [
             k
             for k in (state.responsive_keys() + state.candidate_keys)
@@ -621,10 +637,6 @@ class Agent:
                 meta={**meta, "mode": "coach_act", "dsl": act_clean[:80]},
                 crop_box=adv.crop_box,
             )
-            if state.opening_escaped and self._paused_overlay and compiled_act is not None:
-                pk_unpause = _single_key_from_action(compiled_act)
-                if pk_unpause and pk_unpause not in (_ARROW_FOUR | _WASD_FOUR):
-                    self._note_pause_key(state, pk_unpause)
 
         mode_tok = re.sub(r"[^a-z]", " ", (getattr(adv, "mode_line", "") or "").lower()).split()
         ctl_active = self._controller is not None and self._controller.on
@@ -716,10 +728,15 @@ class Agent:
         if fn is None:
             state.ctl_note = f"previous CODE rejected: {err}"
             return False
+        samples = list(self._ctl_samples)
+        if not samples:
+            fallback_view = ctl_view_from_bytes(obs.image, crop_box=state.crop_box)
+            if fallback_view is not None:
+                samples = [(obs.elapsed_s, fallback_view)]
         trial_err = trial_controller(
             fn,
             code_raw,
-            list(self._ctl_samples),
+            samples,
             self._ctl_tracker,
             state.width,
             state.height,
@@ -1503,6 +1520,7 @@ class Agent:
                 self._last_menu_replay = None
                 self._paused_overlay = False
                 self._pause_unpause_t = -10.0
+                self._pause_guard_streak = 0
                 self._pending_coach_code = None
                 self._ctl_offered = False
                 self._ctl_quick_deaths = 0
@@ -1633,6 +1651,7 @@ class Agent:
                     self._controller.on = False
                     self._controller.stopped = "on_menu"
                 if state.turn >= 2 and not self._paused_overlay:
+                    menu_starved = self._menu_memory.force_coach or self._menu_memory.replays_here >= 2
                     rep = self._menu_memory.next_replay(state.turn)
                     if rep is not None:
                         rep_act, rep_lbl = rep
@@ -1657,7 +1676,10 @@ class Agent:
                                 {**meta, "mode": "menu_replay", "dsl": rep_lbl[:40]},
                             )
                             state.record_action("menu_replay", vis.screen_key)
-                            return self._dispatch(state, obs, vis, act, launch_coach=False)
+                            self._menu_memory.force_coach = False
+                            return self._dispatch(state, obs, vis, act, launch_coach=menu_starved)
+                    else:
+                        self._menu_memory.force_coach = False
 
             # 1. Opening screen (offline VLM) or prolonged repeated stalemate
             vlm_ready = self.vlm.check_ready()
@@ -1744,7 +1766,7 @@ class Agent:
                 )
                 if prog_left <= 1.0 and vlm_ready and not self.vlm.actor_busy:
                     self._maybe_launch_actor(state, obs, vis.step_diff, vis.screen_key)
-                elif prog_left >= (0.35 if allow_concurrent else 1.8):
+                if allow_concurrent or prog_left >= 1.8:
                     self._maybe_launch_coach(state, obs, vis, allow_periodic=True)
                 state.record_skip()
                 return self._dispatch(
@@ -1768,7 +1790,9 @@ class Agent:
                 or (state.opening_escaped and vis.is_static and state.noop_streak >= 10 and osc_count >= 6)
             )
             refused_prev = bool(obs.last_action and obs.last_action.get("ok") is False)
-            if not refused_prev and (state.noop_streak >= 3 or (rep_count >= 5 and vis.is_static) or stagnant_repeat):
+            if not refused_prev and (
+                self._paused_overlay or state.noop_streak >= 3 or (rep_count >= 5 and vis.is_static) or stagnant_repeat
+            ):
                 p_act = self._take_verified_coach_act(state, obs, vis, cur_vec)
                 if p_act is not None:
                     p_act, _, p_rec = self._guard_pause_action(state, obs, vis, p_act, "coach_act", "coach_act", meta, confirmed_menu)

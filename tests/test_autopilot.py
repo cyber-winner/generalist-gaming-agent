@@ -3318,3 +3318,132 @@ ACT: none"""
     monkeypatch.setenv("GGA_COACH_TRIM_TOKENS", "40000")
     vm = VLMManager()
     assert vm._coach_convo.keep_pairs == 3 and vm._coach_convo.trim_tokens == 40000
+
+
+def test_v76_claude_worktree_and_deadlock_fixes(monkeypatch) -> None:
+    import time
+    from gga_agent.agent import Agent
+    from gga_agent.perception import MenuMemory
+    from gga_agent.vlm_client import CoachAdvice, VLMManager
+
+    # 1. reset_epoch preserves keep_pairs=3, and pop_coach_advice default lag accepts >45s think replies
+    monkeypatch.setenv("GGA_COACH_KEEP_PAIRS", "3")
+    vm = VLMManager()
+    vm.reset_epoch()
+    assert vm._coach_convo.keep_pairs == 3
+    vm._latest_coach = CoachAdvice(
+        screen_state="playing",
+        score_text="10",
+        learned="l",
+        plan="p",
+        act_line="tap d 1",
+        game_index=1,
+        elapsed_s=10.0,
+        scene_hash="h",
+    )
+    assert vm.pop_coach_advice(1, cur_elapsed_s=70.0) is not None
+
+    # 2. Coach suggesting tap Space 1 on an initially paused overlay must NOT mislearn Space into pause_keys/avoid_keys,
+    #    and pause_guard_streak >= 4 on a static frozen screen breaks [resumed] header-wipe deadlocks.
+    img = _scene_jpeg(bg=(20, 25, 30), player_xy=(128, 128))
+    advice_q: list[CoachAdvice] = []
+
+    class _VLM2:
+        configured = True
+        enable_autopilot = True
+        coach_stateful = True
+        actor_busy = False
+        coach_busy = False
+        total_ok = 1
+        total_calls = 1
+        last_error = ""
+        def check_ready(self) -> bool: return True
+        def reset_epoch(self) -> None: pass
+        def trigger_coach(self, *a, **k) -> bool: return False
+        def trigger_actor(self, *a, **k) -> bool: return False
+        def pop_actor_decision(self, gi: int): return None
+        def pop_coach_advice(self, gi: int, el: float): return advice_q.pop(0) if advice_q else None
+
+    ag = Agent()
+    ag.vlm = _VLM2()  # type: ignore[assignment]
+    ag.actor_wait_s = 0.0
+    ag.actor_moving_wait_s = 0.0
+    ag.coach_min_gap_s = 999.0
+    info = {"width": 256, "height": 256, "description": "Shooter", "controls": "Arrow keys and Space"}
+    ag.step(Observation(image=img, elapsed_s=0.2, info=info, frames=[]), [])
+    gst = ag.lifecycle.state
+    assert gst is not None
+    gst.opening_escaped = True
+    advice_q.append(
+        CoachAdvice(
+            screen_state="paused",
+            score_text="0",
+            learned="paused",
+            plan="unpause",
+            act_line="tap Space 1",
+            game_index=1,
+            elapsed_s=5.0,
+            scene_hash="h",
+            mode_line="live",
+        )
+    )
+    act_unp = ag.step(Observation(image=img, elapsed_s=5.2, info=info, frames=[]), [])
+    assert "Space" not in gst.pause_keys and "Space" not in gst.avoid_keys
+    assert "Space" in str(act_unp.params)
+
+    # Even if Space IS in pause_keys and [resumed] scrubbed confirmed_menu, streak>=4 static freeze lets Space through.
+    gst.pause_keys = ["Space"]
+    gst.coach_notes = "[resumed | score=0]"
+    gst.static_steps = 8
+    gst.noop_streak = 8
+    ag._paused_overlay = False
+    ag._pause_unpause_t = 10.0
+    ag._pause_guard_streak = 4
+    _, vec0 = compute_visual_metrics(img, [], None, None)
+    vis_s, _ = compute_visual_metrics(img, [], vec0, vec0)
+    unp2, mode2, _ = ag._guard_pause_action(
+        gst,
+        Observation(image=img, elapsed_s=15.0, info=info, frames=[]),
+        vis_s,
+        Action("press_key", {"key": "Space"}, {}),
+        "vlm_actor",
+        "tap Space 1",
+        {},
+        False,
+    )
+    assert mode2 == "vlm_actor" and "Space" in str(unp2.params)
+
+    # 3. _install_controller_source dry-runs on fallback current view even when _ctl_samples is empty
+    ag._ctl_samples.clear()
+    ok = ag._install_controller_source(
+        gst,
+        Observation(image=img, elapsed_s=16.0, info=info, frames=[]),
+        "def control(s):\n    return undefined_var_xyz",
+    )
+    assert ok is False and "failed trial" in gst.ctl_note
+
+    # 4. CtlTracker._match preserves vel across single ambiguous frames
+    from gga_agent.autopilot import Blob
+    tr = CtlTracker()
+    tr.tracks = [{"id": 1, "x": 100.0, "y": 100.0, "n": 40, "rgb": (250, 250, 250), "blob": Blob(100, 100, 10, 10, 40, 95, 95, 105, 105, 250, 250, 250, False), "seen": 1.0, "sv": (50.0, 0.0), "vel": (50.0, 0.0), "hist": []}]
+    tr.t = 1.2
+    tr.shift = (0.0, 0.0, 0.0)
+    b1 = Blob(110, 100, 10, 10, 40, 105, 95, 115, 105, 250, 250, 250, False)
+    b2 = Blob(114, 100, 10, 10, 40, 109, 95, 119, 105, 250, 250, 250, False)
+    tr._match([b1, b2], (0.0, 0.0))
+    assert "vel" in tr.tracks[0]
+
+    # 5. MenuMemory boomerang breaks after 2 quick revisits (<=8s)
+    mm = MenuMemory()
+    menu_img = _scene_jpeg(bg=(10, 10, 20), player_xy=(60, 60), goal_xy=(60, 180), hud_bar=True)
+    play_img = _scene_jpeg(bg=(120, 40, 40), player_xy=(200, 200), goal_xy=(220, 40), hud_bar=False)
+    mm.learn_menu(menu_img, 4.0, static_steps=4)
+    mm.observe(menu_img, 4.2, None, is_static=True, confirmed_menu=True)
+    mm.menus[0].worked = (Action("click", {"x": 10, "y": 10}, {}), "click 10 10")
+    assert mm.next_replay(5) is not None
+    mm.observe(play_img, 5.0, None, is_static=False)
+    mm.observe(menu_img, 6.0, None, is_static=True, confirmed_menu=True)
+    assert mm.next_replay(8) is not None
+    mm.observe(play_img, 7.0, None, is_static=False)
+    mm.observe(menu_img, 8.0, None, is_static=True, confirmed_menu=True)
+    assert mm.force_coach is True and mm.menus[0].worked is None

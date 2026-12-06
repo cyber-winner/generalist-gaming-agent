@@ -424,6 +424,8 @@ class MenuSignature:
     first_seen_s: float = 0.0
     was_left: bool = False
     worked: tuple[Any, str] | None = None
+    revisit_fails: int = 0
+    last_replay_s: float = -1.0
 
 
 class MenuMemory:
@@ -444,6 +446,8 @@ class MenuMemory:
         self.replays_here: int = 0
         self.last_replay_turn: int = -99
         self.visit_confirmed: bool = False
+        self.force_coach: bool = False
+        self._cur_elapsed_s: float = 0.0
 
     def reset(self) -> None:
         self.menus.clear()
@@ -453,6 +457,8 @@ class MenuMemory:
         self.replays_here = 0
         self.last_replay_turn = -99
         self.visit_confirmed = False
+        self.force_coach = False
+        self._cur_elapsed_s = 0.0
 
     @classmethod
     def _extract_sig(cls, image_bytes: bytes) -> tuple[np.ndarray, np.ndarray] | None:
@@ -490,6 +496,7 @@ class MenuMemory:
         sig = self._extract_sig(image_bytes)
         if sig is None:
             return None
+        self._cur_elapsed_s = elapsed_s
         buckets, ink_idx = sig
         if not self.opening_captured and confirmed_menu and elapsed_s <= 3.0 and len(ink_idx) >= self.MIN_INK * len(buckets):
             self.opening_captured = True
@@ -509,6 +516,13 @@ class MenuMemory:
             self.replays_here = 0
             self.last_replay_turn = -99
             self.visit_confirmed = is_static and ((not matched.is_opening) or is_scene_change or confirmed_menu)
+            if matched.last_replay_s >= 0 and (elapsed_s - matched.last_replay_s) <= 8.0:
+                matched.revisit_fails += 1
+                if matched.revisit_fails >= 2:
+                    matched.worked = None
+                    self.force_coach = True
+            else:
+                matched.revisit_fails = 0
         elif matched is not None and is_static and ((not matched.is_opening) or is_scene_change or confirmed_menu):
             self.visit_confirmed = True
 
@@ -554,6 +568,7 @@ class MenuMemory:
         if self.replays_here < 2 and (turn - self.last_replay_turn) >= 2:
             self.replays_here += 1
             self.last_replay_turn = turn
+            m.last_replay_s = self._cur_elapsed_s
             return m.worked
         if self.replays_here >= 2 and (turn - self.last_replay_turn) >= 3:
             m.worked = None
