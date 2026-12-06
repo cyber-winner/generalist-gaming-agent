@@ -3264,3 +3264,23 @@ def test_v72_claude_audit_mouse_probe_oscillation_convo_and_scene_reset(monkeypa
     ag_c._ctl_prev = v1
     res = ag_c._step_controller(cst, Observation(image=img, elapsed_s=31.0, info=info_k, frames=[]), compute_visual_metrics(img, [], None, None)[0], {})
     assert res is None and ctl.on is False and "stalled 20s" in ctl.stopped
+
+    # Controller emitting a learned pause key is blocked without pausing gameplay; scoring >6s repeat adds 0 quick_deaths
+    cst.pause_keys = ["Space"]
+    cst.opening_escaped = True
+    ctl_pause = Controller(fn=lambda s: "tap Space 1", src="def control(s): return 'tap Space 1'", t0=10.0)
+    ag_c._controller = ctl_pause
+    ag_c._ctl_cur = v1
+    ag_c._ctl_prev = None
+    assert ag_c._step_controller(cst, Observation(image=img, elapsed_s=11.0, info=info_k, frames=[]), compute_visual_metrics(img, [], None, None)[0], {}) is None
+    assert "pause key blocked" in ctl_pause.err and "learned pause key" in cst.ctl_note
+
+    ag_c._ctl_quick_deaths = 0
+    cst.pause_keys = []
+    cst.score_history = [(10.0, "50"), (25.0, "180")]
+    ctl_win = Controller(fn=lambda s: "tap ArrowRight", src="def control(s): return 'tap ArrowRight'", t0=10.0)
+    ctl_win.same_n = 7
+    ctl_win.last = "tap ArrowRight"
+    ag_c._controller = ctl_win
+    assert ag_c._step_controller(cst, Observation(image=img, elapsed_s=26.0, info=info_k, frames=[]), compute_visual_metrics(img, [], None, None)[0], {}) is None
+    assert ctl_win.stopped == "stuck_repeat 8x" and ag_c._ctl_quick_deaths == 0

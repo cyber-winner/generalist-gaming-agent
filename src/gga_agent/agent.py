@@ -1233,6 +1233,16 @@ class Agent:
                 ctl.stopped = "bad DSL"
                 state.ctl_note = ctl.err
             return None
+        if state.opening_escaped and state.pause_keys and any(k in state.pause_keys for k in _action_keys(compiled)):
+            ctl.dsl_errors += 1
+            ctl.err = f"pause key blocked: {line[:50]}"
+            state.ctl_note = (
+                f"controller emitted learned pause key {state.pause_keys}; remove it from CODE or write CODE: none"
+            )
+            if ctl.dsl_errors >= CTL_MAX_ERR:
+                ctl.on = False
+                ctl.stopped = "pause_key"
+            return None
 
         ctl.cycle.append(line)
         is_osc = (
@@ -1252,7 +1262,8 @@ class Agent:
         )
         osc_stuck = ctl.cycle_n >= repeat_cap and state.noop_streak >= 16 and score_stagnant
         if (ctl.still == 0 and ctl.same_n >= repeat_cap) or osc_stuck:
-            self._record_ctl_quick_death(obs.elapsed_s, 1)
+            if (obs.elapsed_s - ctl.t0) <= 6.0 or score_stagnant:
+                self._record_ctl_quick_death(obs.elapsed_s, 1)
             ctl.on = False
             why_rep = "oscillating" if osc_stuck and ctl.same_n < repeat_cap else "repeat"
             ctl.stopped = f"stuck_{why_rep} {max(ctl.same_n, ctl.cycle_n)}x"
