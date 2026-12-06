@@ -141,6 +141,7 @@ class Agent:
         self._last_moving_action: Action | None = None
         self._ctl_offered: bool = False
         self._ctl_quick_deaths: int = 0
+        self._ctl_disabled_s: float = -999.0
         self._last_untried_probe_s: float = -999.0
         self._post_intro_coached: bool = False
         self._ctl_samples: collections.deque[tuple[float, np.ndarray]] = collections.deque(maxlen=3)
@@ -258,6 +259,27 @@ class Agent:
             trail = " -> ".join(f"{v:g}" for v in vals[-3:])
             return f"SCORE DROPPING ({trail}): change strategy and test untried controls!"
         return ""
+
+    def _record_ctl_quick_death(self, elapsed_s: float, bump: int) -> None:
+        """Increment quick-death strikes and record when CODE lockout began."""
+        self._ctl_quick_deaths += bump
+        if self._ctl_quick_deaths >= 2 and self._ctl_disabled_s < 0.0:
+            self._ctl_disabled_s = elapsed_s
+
+    def _maybe_refresh_ctl_cooldown(self, state: GameState, elapsed_s: float) -> bool:
+        """Unlock CODE after a 60s Actor cooldown so long (600s) episodes can recover."""
+        if self._ctl_quick_deaths < 2:
+            self._ctl_disabled_s = -999.0
+            return False
+        if self._ctl_disabled_s < 0.0:
+            self._ctl_disabled_s = elapsed_s
+            return False
+        if (elapsed_s - self._ctl_disabled_s) >= 60.0:
+            self._ctl_quick_deaths = 0
+            self._ctl_disabled_s = -999.0
+            state.ctl_note = "controller cooldown expired — write CODE only if a clear visual rule fits"
+            return True
+        return False
 
     def _update_feedback(self, state: GameState, obs: Observation, vis: VisualMetrics) -> None:
         last_action = obs.last_action or {}
@@ -534,13 +556,6 @@ class Agent:
                         state.ctl_note = (
                             f"cannot resume previous controller ({why_no}); write fixed CODE or CODE: none"
                         )
-                elif (
-                    self._pending_coach_code is None
-                    and not menu_screen
-                    and self._ctl_quick_deaths < 2
-                    and (obs.elapsed_s >= self._ctl_unlock_s(state) or self._ctl_tracker.me() is not None)
-                ):
-                    state.ctl_note = "no controller active — write python CODE or CODE: none"
             else:
                 min_ctl_s = self._ctl_unlock_s(state)
                 if self._ctl_quick_deaths >= 2:
@@ -1046,7 +1061,7 @@ class Agent:
                 ctl.stopped = f"still {CTL_STILL}x"
                 life_s = obs.elapsed_s - ctl.t0
                 if life_s <= 6.0 and ctl.n >= 3:
-                    self._ctl_quick_deaths += 1
+                    self._record_ctl_quick_death(obs.elapsed_s, 1)
                 state.ctl_note = f"{ctl.stopped} after {life_s:.1f}s; inspect obstacle/game_over or write CODE: none"
                 return None
         if (obs.elapsed_s - ctl.renewed) > CTL_MAX_S:
@@ -1361,6 +1376,7 @@ class Agent:
                 self._pending_coach_code = None
                 self._ctl_offered = False
                 self._ctl_quick_deaths = 0
+                self._ctl_disabled_s = -999.0
                 self._post_intro_coached = False
                 self._ctl_tracker.reset()
                 if is_new_game:
@@ -1407,7 +1423,10 @@ class Agent:
                 if self._controller is not None and self._controller.on:
                     life_s = obs.elapsed_s - self._controller.t0
                     if life_s <= 6.0 and self._controller.n >= 3:
-                        self._ctl_quick_deaths += 2 if self._ctl_tracker.me() is None else 1
+                        self._record_ctl_quick_death(
+                            obs.elapsed_s,
+                            2 if self._ctl_tracker.me() is None else 1,
+                        )
                         recent_cmds = [c or "(keep)" for c, _ in list(self._controller.trace)[-4:]]
                         state.ctl_note = (
                             f"controller died quickly ({life_s:.1f}s) after cmds={recent_cmds}; "
@@ -1422,6 +1441,7 @@ class Agent:
                         self._controller.on = False
                         self._controller.stopped = "scene_change"
 
+            self._maybe_refresh_ctl_cooldown(state, obs.elapsed_s)
             if getattr(self.vlm, "enable_autopilot", False) and self._ctl_quick_deaths < 2 and obs.elapsed_s >= state.intro_wait_s:
                 ctl_view = ctl_view_from_bytes(obs.image, crop_box=state.crop_box)
                 if ctl_view is not None:

@@ -562,7 +562,7 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
         "--mamba-ssm-dtype",
         "bfloat16",
         "--max-mamba-cache-size",
-        "64",
+        "16",
         "--mamba-radix-cache-strategy",
         "extra_buffer",
         "--mamba-track-interval",
@@ -663,7 +663,7 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
     os.environ.setdefault("GGA_ACTOR_MAX_TOKENS", "56")
     os.environ.setdefault("GGA_COACH_MAX_TOKENS", "650")
     os.environ.setdefault("GGA_COACH_THINK_TOKENS", "1100")
-    os.environ.setdefault("GGA_COACH_TRIM_TOKENS", "24000")
+    os.environ.setdefault("GGA_COACH_TRIM_TOKENS", "8000")
     os.environ.setdefault("GGA_COACH_KEEP_PREFIX_THINK", "0")
     os.environ.setdefault("GGA_COACH_STATEFUL", "1")
     os.environ.setdefault("GGA_ENABLE_AUTOPILOT", "1")

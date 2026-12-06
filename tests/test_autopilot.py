@@ -3018,9 +3018,10 @@ def test_v66_kv_prefix_pending_code_keep_running_and_untried_probe(monkeypatch: 
     ag_m.step(Observation(image=img, elapsed_s=7.2, info=mouse_info, frames=[]), [])
     assert ag_m._controller is not None and ag_m._controller.on is True
 
-    # 7. CODE: keep when no controller is active nudges Coach to emit CODE or CODE: none
+    # 7. CODE: keep when no controller is active respects Coach's choice (no nagging ctl_note)
     ag_m._controller = None
     ag_m._pending_coach_code = None
+    mgst.ctl_note = ""
     advice_queue.append(
         CoachAdvice(
             screen_state="playing",
@@ -3035,4 +3036,13 @@ def test_v66_kv_prefix_pending_code_keep_running_and_untried_probe(monkeypatch: 
         )
     )
     ag_m.step(Observation(image=img, elapsed_s=10.2, info=mouse_info, frames=[]), [])
-    assert "no controller active" in mgst.ctl_note
+    assert mgst.ctl_note == ""
+
+    # 8. Quick-death CODE lockout persists under 60s and cleanly unlocks after 60s cooldown on long episodes
+    ag_m._record_ctl_quick_death(20.0, 2)
+    assert ag_m._ctl_quick_deaths == 2 and ag_m._ctl_disabled_s == 20.0
+    assert ag_m._maybe_refresh_ctl_cooldown(mgst, 79.9) is False
+    assert ag_m._ctl_quick_deaths == 2
+    assert ag_m._maybe_refresh_ctl_cooldown(mgst, 80.0) is True
+    assert ag_m._ctl_quick_deaths == 0 and ag_m._ctl_disabled_s == -999.0
+    assert "cooldown expired" in mgst.ctl_note
