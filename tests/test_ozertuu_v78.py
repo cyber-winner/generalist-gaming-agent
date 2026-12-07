@@ -183,6 +183,15 @@ def test_v78_start_step_yields_when_coach_reads_playing_and_reengages_on_gameove
     if ag.steps % 2 == 0:
         assert ag.gemma.steps == before_gemma_steps
 
+    # Dark < MIN_INK static loading screen without captured opening still triggers candidate probes
+    ag_load = oc.StartStepAgent()
+    dark_loading = _solid_jpeg((0, 0, 0), (10, 10, 14, 14, (240, 240, 240)))
+    for i in range(6):
+        ag_load.step(_obs(0.2 * (i + 1), dark_loading, controls="Press Space or x to start"), _tools())
+    assert ag_load.menus == []
+    assert ag_load.gemma.steps == 4
+    assert ag_load.previous in ("tap Space", "tap x", "tap a")
+
 
 def test_v80_controller_protected_on_menu_overlap(monkeypatch):
     from gga_agent import ozertuu_core as oc
@@ -290,10 +299,18 @@ def test_v78_ctl_compile_indented_import_and_timings():
     assert fn2 is not None and err2 == ""
 
     assert oc.FlashNextBackend.timing["ACT_SECONDS"] == 0.0
-    assert oc.COACH_THINK == 1600
-    assert oc.FlashNextBackend.timing["PLAN_MAX_TOKENS"] == 900
+    assert oc.COACH_THINK == 2000
+    assert oc.FlashNextBackend.timing["PLAN_MAX_TOKENS"] == 1000
     assert oc.CONVO_TRIM_AT == 44000
     assert oc.CONVO_KEEP_PAIRS == 3
+
+    # Single-digit key parsing (e.g., lane hotkeys 'tap 2' / 'hold 2 400')
+    d_tap = oc.parse_program("tap 2")
+    assert len(d_tap) == 1 and d_tap[0]["op"] == "tap" and d_tap[0]["key"] == "2" and d_tap[0]["n"] == 1
+    d_tap_n = oc.parse_program("tap 2 3")
+    assert len(d_tap_n) == 1 and d_tap_n[0]["op"] == "tap" and d_tap_n[0]["key"] == "2" and d_tap_n[0]["n"] == 3
+    d_hold = oc.parse_program("hold 2 400")
+    assert len(d_hold) == 1 and d_hold[0]["op"] == "hold" and d_hold[0]["keys"] == ["2"] and d_hold[0]["ms"] == 400
 
     import numpy as np
     st = oc.CtlState(np.zeros((8, 8, 3), dtype=np.uint8), None, {}, 0.0, 0, None)

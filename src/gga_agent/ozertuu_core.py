@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v89."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v90."""
 import os
 import sys
 import time
@@ -49,7 +49,7 @@ import base64, contextlib, io, json, os, re, signal, threading, time, urllib.req
 from PIL import Image
 
 
-COACH_THINK = 1600   # tokens of coach reasoning per call (clears 2250 length-fallback trap while trimming 25s tails)
+COACH_THINK = 2000   # tokens of coach reasoning per call (0: thinking off; full headroom prevents length fallback double-calls)
 COACH_STATS = {'calls': 0, 'fallbacks': 0, 'think_chars': 0, 'seconds': 0.0}
 
 
@@ -82,7 +82,7 @@ class FlashNextBackend:
     name = 'flashnext'
     # 6B active params + MTP drafting -> far faster replies than a dense 31B: no artificial actor sleep
     timing = dict(ACT_SECONDS=0.0, PLAN_SECONDS=2.5, PLAN_EVERY_S=15.0, PLAN_MIN_GAP_S=6.0,
-                  ACT_MAX_TOKENS=56, PLAN_MAX_TOKENS=900)
+                  ACT_MAX_TOKENS=56, PLAN_MAX_TOKENS=1000)
 
     def __init__(self, url, model):
         self.url, self.model = url.rstrip('/'), model
@@ -1385,8 +1385,12 @@ def parse_program(text):
             continue
         verb = toks[0].lower().rstrip(':')
         args = toks[1:]
-        nums = [float(a) for a in args if _NUM.match(a)]
-        words = [a for a in args if not _NUM.match(a)]
+        if verb in ('tap', 'press', 'key', 'hold', 'keys') and args and re.fullmatch(r'\d', args[0]):
+            words = [args[0]]
+            nums = [float(a) for a in args[1:] if _NUM.match(a)]
+        else:
+            nums = [float(a) for a in args if _NUM.match(a)]
+            words = [a for a in args if not _NUM.match(a)]
         xy = lambda i=0: (_clamp(int(nums[i]), 0, 999), _clamp(int(nums[i + 1]), 0, 999))
         try:
             if verb in ('click', 'lclick') and len(nums) >= 2:
@@ -2542,7 +2546,14 @@ class Agent(TwoTierAgent):
         else:
             wants_menu = coach_menu
 
-        if (self.on_menu and wants_menu and not getattr(self.gemma, 'turn_hold', False)):
+        on_start_gate = self.on_menu or (
+            not self.menus
+            and obs.elapsed_s <= PROBE_OPEN_S
+            and (self.static_steps >= 4 or coach_menu)
+            and bool(self.candidates)
+            and ((not coach_known) or coach_menu)
+        )
+        if (on_start_gate and wants_menu and not getattr(self.gemma, 'turn_hold', False)):
             option = self._start_candidate(obs)
             if option is not None:
                 self.previous = option.label
