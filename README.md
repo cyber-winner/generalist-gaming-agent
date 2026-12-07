@@ -113,11 +113,11 @@ Measured on the 14-game offline holdout suite (unless noted) and official Kaggle
 | `v86` | Combine `v82`'s unthrottled `2000+1000` Coach prompt with `v85`'s `PROBE_OPEN_S=10.0` & flexible `CtlState.dist(*args)` (`ACT_SECONDS=0.0`, `Slot B Kernel v11`; removing `<350w` dropped Coach calls `34 -> 20`, `CTL_START=6`, `first_coach=24.2s`; `super_section` idled on blank `[LOADING ...]` screen) | `0.3422` (24/24) / `0.3267` (14g) | — |
 | `v87` | `v86` + `turn_hold` / `sopwith_back` fixes: skip `turn_hold` when `SCREEN:` reads menu/mode cards, and lower post-`TURN_QUIET_S` live-motion exit threshold to `TURN_LIVE_EPS=0.008` (`Slot A Kernel v76`; eliminated `sopwith_back` `14.2s` `turn-wait` freeze; `cat_out=1.0`, `dive_and_pick=1.0`, `stay=1.0`, `junojs=0.861`, `reverse=0.263`, `radius=0.480`, `lazer=0.324`, `COACH=18`) | `0.4334` (24/24) / `0.4463` (14g) | — |
 | `v88` | Combine `v85` (`0.4616`, `<350w` bottom cue, `PROBE_OPEN_S=10.0`, `dist(*args)`, `2000+1000`, `ACT_SECONDS=0.0`) + `v87`'s verified `turn_hold` menu & `TURN_LIVE_EPS` fixes (`Slot B Kernel v12`) | Queued / Running | — |
-| `v89` | `v88` + `COACH_THINK=1600`, `PLAN_MAX_TOKENS=900` (`2500` cap: avoids `v78`/`v80` `2250` truncation while trimming 25s outlier delays so Coach #1 lands faster inside `30s` holdouts; `Slot A Kernel v77`) | Pending local build | — |
+| `v89` | `v88` + `COACH_THINK=1600`, `PLAN_MAX_TOKENS=900` (`2500` cap: avoids `v78`/`v80` `2250` truncation while trimming 25s outlier delays so Coach #1 lands faster inside `30s` holdouts; `Slot A Kernel v77`) | Queued / Running | — |
 
 ## Version History Note
 
-Git tags `v4` through `v19` and `v21` through `v88` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v88`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
+Git tags `v4` through `v19` and `v21` through `v89` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v89`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
 
 ## Setup & Local Usage
 
