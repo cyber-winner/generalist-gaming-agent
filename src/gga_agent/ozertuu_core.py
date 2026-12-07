@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v85."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v86."""
 import os
 import sys
 import time
@@ -1309,8 +1309,7 @@ PLAN: the best concrete tactic for the next 30 seconds (where to click, which ke
 MODE: live or turns
 ACT: one line of commands to run now (turns: your move, played once as written)'''
 SYSTEM_PLAN = (SYSTEM_PLAN.replace('\nReply in exactly this format', CTL_COACH + '\nReply in exactly this format')
-               + '\nCODE: none, keep, or a controller in a ```python block (fast real-time games only)'
-               + '\nKeep internal thinking focused and brief (<350 words) before replying in the exact format above.')
+               + '\nCODE: none, keep, or a controller in a ```python block (fast real-time games only)')
 _TB_TIP = '''
 TURN-BASED / GRID GAMES: read the HUD first (battery, energy, steps, health, floor, score) and plan a route to the goal, exit or next pickup before moving. Never walk into walls, and never repeat a move that changed nothing: try another direction or key instead. Prefer moves that make progress (new tiles, next floor, score up).'''
 SYSTEM_ACT = SYSTEM_ACT + _TB_TIP

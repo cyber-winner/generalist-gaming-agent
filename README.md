@@ -23,6 +23,8 @@ The runtime uses a three-layer asynchronous design operating strictly on raw bro
 │       ├── dsl.py                # 0-999 normalized action DSL parser & compiler
 │       ├── gemma_server.py       # Local VLM server wrapper / health helpers
 │       ├── lifecycle.py          # Episode lifecycle, end/start/menu transitions
+│       ├── ozertuu_core.py       # StartStepAgent / QwenAgent / CtlTracker two-tier engine (default v78+)
+│       ├── o1/                   # Menu detection, start candidates, and visual telemetry helpers
 │       ├── perception.py         # VisualMetrics, ScreenTrail, MenuMemory, overlays
 │       ├── protocol_utils.py     # Control/protocol parsing (e.g. controls_mention_mouse)
 │       └── vlm_client.py         # Actor & Coach prompt construction and VLM client
@@ -37,7 +39,8 @@ The runtime uses a three-layer asynchronous design operating strictly on raw bro
 │   ├── test_agent_unit.py
 │   ├── test_autopilot.py
 │   ├── test_dsl.py
-│   └── test_gemma_server.py
+│   ├── test_gemma_server.py
+│   └── test_ozertuu_v78.py
 ├── pyproject.toml
 ├── .gitignore
 └── LICENSE
@@ -96,12 +99,21 @@ Measured on the 14-game offline holdout suite (unless noted) and official Kaggle
 | `v73` | Combine `v72` Claude-audited fixes + `v71` pause guard/`fast_ctl_due`/`24s` timeout with `v70`'s `15s` Coach interval (`GGA_COACH_INTERVAL_S=15.0`); restored `pulse=1.0` & `out>=640` clips (`27 -> 18`), `21/24` non-zero (`menu_replay` stalled `rainbow_dash`/`bridge_the_gap`) | `0.4266` (24/24) / `0.4131` (14g) | — |
 | `v74` | Block learned `pause_keys` inside Python `Controller` execution (`_step_controller`) and avoid false `_ctl_quick_deaths` strikes on scoring `>6s` repeat loops (`boing_kat=0.903`, `rainbow_dash=0.857`, `pulse=0.938`, `bridge=0.667`; `pause_guard` still deadlocked `super_section` after `[resumed]` header scrub) | `0.4271` (24/24) / `0.4033` (14g) | — |
 | `v75` | Pure `ozertuu/gga-agent-0-351` alignment A/B: raise live Actor wait (`0.10 -> 0.27s`, static `0.45s`), unlock `40k` / `keep_pairs=3` Coach KV prefix & `1800+950` thinking/output budget (`temp=0.6`, `top_p=0.95`, `KEEP_PREFIX_THINK=1`, `quality=90`), preserve helper `def`s in `extract_controller_source`, and add compact turn-based/grid HUD tactics (`Slot A`) | Cancelled in queue | — |
-| `v76` | Merge `v75` + Claude-audited `worktree-v75-fix` & `v74` trace repairs (`0` deadlocks across all 24 games; `pulse=1.0`, `boing_kat=1.0`, `rainbow_dash=1.0`, `junojs=1.0`, `captain_katamov=0.344`, `lazer_car=0.327`, `radius_raid=0.200`, `reverse=0.579`; `1800+950` think budget & `KEEP_PREFIX_THINK=1` slowed Coach `p50=9.52s / p90=25.79s`, dropping `falling_down`/`super_section`/`stay_off_the_line`) | `0.4290` (24/24) / `0.3961` (14g) | — |
-| `v77` | Restore fast Coach (`950+700`, `KEEP_PREFIX_THINK=0`, `14k/2` trim, `allow_think=False` `<6.5s`, `<300 words`), Event `0.33s` Actor wait (`wait_vlm_skip` dropped `17.1% -> 2.8%`, `<=150ms` `20 -> 52`, Coach `103` calls `3.73s p50`), `1`-img moving priority, `800px` warmup, `wait<=2500ms`, timer filter, pre-jump invalidation (`bridge=1.0`, `stay=0.672`, `starship=0.262`, `radius=0.240`; `950` think + `20s` stalled-CODE burn clipped `pulse`/`reverse`/`falling`) | `0.4220` (24/24) / `0.3829` (14g) | — |
+| `v76` | Merge `v75` + Claude-audited `worktree-v75-fix` & `v74` trace repairs (`0` deadlocks across all 24 games; `pulse=1.0`, `boing_kat=1.0`, `rainbow_dash=1.0`, `junojs=1.0`, `captain_katamov=0.344`, `lazer_car=0.327`, `radius_raid=0.200`, `reverse=0.579`; `1800+950` think budget & `KEEP_PREFIX_THINK=1` slowed Coach `p50=9.52s / p90=25.79s`, dropping `falling_down`/`super_section`/`stay_off_the_line`) | `0.4290` (24/24) / `0.3961` (14g) | `0.337` (`#59452786`) |
+| `v77` | Restore fast Coach (`950+700`, `KEEP_PREFIX_THINK=0`, `14k/2` trim, `allow_think=False` `<6.5s`, `<300 words`), Event `0.33s` Actor wait (`wait_vlm_skip` dropped `17.1% -> 2.8%`, `<=150ms` `20 -> 52`, Coach `103` calls `3.73s p50`), `1`-img moving priority, `800px` warmup, `wait<=2500ms`, timer filter, pre-jump invalidation (`bridge=1.0`, `stay=0.672`, `starship=0.262`, `radius=0.240`; `950` think + `20s` stalled-CODE burn clipped `pulse`/`reverse`/`falling`) | `0.4220` (24/24) / `0.3829` (14g) | **`0.351`** (`#59456771`) |
+| `ozertuu_ref` | Verbatim `ozertuu/gga-agent-0-351` (`scriptVersionId=378721190`) `StartStepAgent` / `QwenAgent` / `CtlTracker` baseline on Slot A (`Kernel v73`; `ACT_SECONDS=0.25`, `COACH_THINK=2000`, `PLAN_MAX_TOKENS=1000`, `44k` stateful `CoachConvo`, `21/24` non-zero) | `0.4561` (24/24) / `0.4561` (14g) | `PENDING` (`#59476532`) |
+| `v78` | Port `ozertuu_core.py` + `o1/` into `src/gga_agent/` + 5 fixes: hold-mouse start guard (`bridge_the_gap` `0 -> 1.0`), menu flicker hysteresis & `worked` distance gate, `BIG_CHANGE=0.28` + `min(delta, inv_delta)` polarity-flip protection, live-motion `turn_hold` auto-exit, indented import handling in `ctl_compile`, `ACT_SECONDS=0.0`, `COACH_THINK=1400`, `PLAN_MAX_TOKENS=850`, `<350w` cue (`captain=1.0`, `cat_out=1.0`, `backspace=0.75`, `glitched=0.50`, `radius=0.40`, `21/24` nz) | `0.4598` (24/24) / **`0.4929`** (14g) | `PENDING` (`#59476370`) |
+| `v79` | Experiment: early `t=1s` background Coach during start probes, `ctl_running` menu guard, `1100+800` + `<250w` budget (`coach_reads_menu` poisoned early on `boing`/`rainbow`/`stay`) | `0.3165` (24/24) / `0.3156` (14g) | — |
+| `v80` | Exact `v78` base + `ctl_running` menu protection + `notes_asked_t < menu_since` gate (fixed `falling_down=1.0`, `stay=0.96`, `lovely_drive=0.902`, `dive=0.667`; `2250` cap still stalled Coach fallbacks on `pulse`/`rainbow_dash`/`bridge`) | `0.4154` (24/24) / `0.4744` (14g) | — |
+| `v81` | Experiment: `v80` + `1200+800` Coach budget & `<280w` above `Reply in...` (`rainbow=1.0`, `roads=1.0`; over-throttled `captain`/`pulse`/`stay`/`lovely_drive`) | `0.3749` (24/24) / `0.3574` (14g) | — |
+| `v82` | `v80` base + restore unthrottled `COACH_THINK=2000`, `PLAN_MAX_TOKENS=1000`, remove word limit, `75s`/`35s` HTTP timeouts, `ACT_SECONDS=0.0` (**new all-time 24g JSON best** `0.4701`, `0.5017` 10g; `dive=1.0`, `rainbow=1.0`, `stay=1.0`, `pulse=0.625`, `junojs=0.704`, `radius=0.520`; `terraform` threw `CtlState.dist` TypeError) | **`0.4701`** (24/24) / `0.4475` (14g) | — |
+| `v83` | A/B vs `v82`: toggle `ACT_SECONDS=0.25` (fewer Coach turns `13 vs 18`; hurt `bridge_the_gap`/`dive_and_pick`/`backspace`/`radius_raid`, helped `junojs=0.990`/`pulse=1.0`) | `0.3999` (24/24) / `0.3538` (14g) | — |
+| `v84` | `v82` + flexible `CtlState.dist(*args)` fix + `v78` bottom `<350w` focus cue (`COACH=33`, fixed `terraform`/`lovely_drive=0.843`, `<350w` regressed `rainbow_dash`/`backspace`/`radius_raid`/`dive_and_pick`) | `0.3756` (24/24) / `0.4110` (14g) | — |
+| `v85` | A/B vs `v84`: lower `PROBE_OPEN_S=10.0` for 5s earlier Coach+Actor handoff (`+0.0860` over `v84`; all-time best `analyze_run.py` reader `0.4616`, `21/24` nz, `0` `CTL_REJECT`s; `backspace=1.0`, `pulse=1.0`, `rainbow=1.0`, `reverse=0.211`, `lazer=0.324`) | `0.4616` (24/24) / `0.4494` (14g) | — |
 
 ## Version History Note
 
-Git tags `v4` through `v19` and `v21` through `v77` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v77`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
+Git tags `v4` through `v19` and `v21` through `v86` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v86`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
 
 ## Setup & Local Usage
 
