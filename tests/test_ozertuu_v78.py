@@ -298,12 +298,14 @@ def test_v78_ctl_compile_indented_import_and_timings():
     fn2, err2 = oc.ctl_compile("def control(s):\n    if s.t < 1:\n        import math\n    return 'wait 100'\n")
     assert fn2 is not None and err2 == ""
 
-    assert oc.FlashNextBackend.timing["ACT_SECONDS"] == 0.0
+    assert oc.FlashNextBackend.timing["ACT_SECONDS"] == 0.25
     assert oc.FlashNextBackend.timing["PLAN_EVERY_S"] == 15.0
-    assert oc.PROBE_OPEN_S == 10.0
+    assert oc.PROBE_OPEN_S == 15.0
+    assert oc.BIG_CHANGE == 0.22
     assert oc.TURN_SETTLE_S == 1.2
     assert oc.TURN_SETTLE_MAX_S == 4.0
-    assert oc._TB_TIP not in oc.SYSTEM_ACT and oc._TB_TIP in oc.SYSTEM_PLAN
+    assert oc._TB_TIP not in oc.SYSTEM_ACT and oc._TB_TIP not in oc.SYSTEM_PLAN
+    assert "<350 words" not in oc.SYSTEM_PLAN
     assert oc.COACH_THINK == 2000
     assert oc.FlashNextBackend.timing["PLAN_MAX_TOKENS"] == 1000
     assert oc.CONVO_TRIM_AT == 44000
@@ -343,13 +345,18 @@ def test_v92_menu_blocks_ctl_and_empty_keep_survives_5s(monkeypatch):
     f1 = _solid_jpeg((15, 15, 25), (100, 100, 220, 140, (50, 200, 250)))
     ag.step(_obs(1.0, f0), tools)
 
-    # SCREEN: Title screen must block installing CODE controller so ACT click can play
+    # SCREEN: Title screen must block installing CODE controller so ACT click can play immediately
     ag._read_advice(
         "SCREEN: Title screen of Sopwith homage\nSCORE: ?\nMODE: live\nACT: click 146 530\n"
         "CODE:\n```python\ndef control(s):\n    return ''\n```",
         1.0,
     )
     assert ag.ctl is None
+    assert ag.coach_menu_ops is not None and ag.coach_menu_ops[0]["op"] == "click"
+    act_menu = ag.step(_obs(1.2, f0), tools)
+    assert ag.mode == "coach-menu" and ag.coach_menu_ops is None and act_menu.tool == "click"
+    ag.step(_obs(1.4, f1), tools)
+    assert ag.mode == "act"
 
     # Active play installs controller; returning '' > 5s keeps it alive
     ag._read_advice(

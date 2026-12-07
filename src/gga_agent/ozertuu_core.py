@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v92."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v93."""
 import os
 import sys
 import time
@@ -80,8 +80,8 @@ class CoachConvo:
 class FlashNextBackend:
     """Qwen3.8-Flash-Next (125B MoE, 6B active) behind SGLang's OpenAI-compatible API; thinking off, greedy."""
     name = 'flashnext'
-    # 6B active params + MTP drafting -> far faster replies than a dense 31B: no artificial actor sleep
-    timing = dict(ACT_SECONDS=0.0, PLAN_SECONDS=2.5, PLAN_EVERY_S=15.0, PLAN_MIN_GAP_S=6.0,
+    # 6B active params + MTP drafting -> paced 0.25s actor loop matching kindasomethin 0.415 so Coach shares GPU cleanly
+    timing = dict(ACT_SECONDS=0.25, PLAN_SECONDS=2.5, PLAN_EVERY_S=15.0, PLAN_MIN_GAP_S=6.0,
                   ACT_MAX_TOKENS=56, PLAN_MAX_TOKENS=1000)
 
     def __init__(self, url, model):
@@ -1213,7 +1213,7 @@ class Controller:
 
 
 CTL_PLAN_EVERY_S = 6.0   # coach period while a controller plays
-PROBE_OPEN_S = 10.0     # start-step candidates play freely this long into a game before Coach+Actor take over
+PROBE_OPEN_S = 15.0     # start-step candidates play freely this long into a game before Coach+Actor take over
 MENU_SCREEN_RE = re.compile(r'title|main menu|start menu|pause menu|game menu|menu screen|on the menu|'
                             r'start screen|splash|press (any key|a key|space|enter|start)|'
                             r'click (to |on )?(start|play|begin|continue)|tap to (start|play)|'
@@ -1240,7 +1240,7 @@ TRAIL_HOLD_MS = 1600     # a final open-ended hold lasts this long (covers the n
 MAX_PROGRAM_MS = 5000
 IMG_SIDE = 1024          # screenshot long side handed to the processor
 FROZEN_EPS = 0.004       # mean |diff| (0..1) under which the screen counts as unchanged
-BIG_CHANGE = 0.28        # scene change (level / game over / menu) -> re-plan
+BIG_CHANGE = 0.22        # scene change (level / game over / menu) -> re-plan
 UNSTICK_AFTER = 6        # frozen replies before scripted probes are interleaved
 GRID_OVERLAY = True      # faint 0-999 axis grid drawn on the screenshot (axis-grid grounding scaffold)
 
@@ -1309,11 +1309,9 @@ PLAN: the best concrete tactic for the next 30 seconds (where to click, which ke
 MODE: live or turns
 ACT: one line of commands to run now (turns: your move, played once as written)'''
 SYSTEM_PLAN = (SYSTEM_PLAN.replace('\nReply in exactly this format', CTL_COACH + '\nReply in exactly this format')
-               + '\nCODE: none, keep, or a controller in a ```python block (fast real-time games only)'
-               + '\nKeep internal thinking focused and brief (<350 words) before replying in the exact format above.')
+               + '\nCODE: none, keep, or a controller in a ```python block (fast real-time games only)')
 _TB_TIP = '''
 TURN-BASED / GRID GAMES: read the HUD first (battery, energy, steps, health, floor, score) and plan a route to the goal, exit or next pickup before moving. Never walk into walls, and never repeat a move that changed nothing: try another direction or key instead. Prefer moves that make progress (new tiles, next floor, score up).'''
-SYSTEM_PLAN = SYSTEM_PLAN + _TB_TIP
 
 # ---- key normalisation -------------------------------------------------------------------------------
 _ALIAS = {
@@ -1866,6 +1864,7 @@ class QwenAgent:
         self.convo = CoachConvo()
         self.journal = []
         self.turn_hold, self.turn_ops, self.turn_until, self.turn_t = False, None, None, 0.0
+        self.coach_menu_ops = None
         self.turn_live, self.turn_live_prev, self.turn_moves, self.turn_still = 0.0, 0.0, 0, 0
         self.turn_live_streak = 0
         self.notes_asked_t = -1.0
@@ -2050,6 +2049,12 @@ class QwenAgent:
                         self.turn_live = max(self.turn_live, active)
                     self.mode = 'turn-wait'
                     return Action('skip'), 0.0
+
+        # One-shot menu recovery: when the coach sees a title/menu/game-over screen, play its ACT once.
+        if self.coach_menu_ops:
+            ops, self.coach_menu_ops = self.coach_menu_ops, None
+            self.mode = 'coach-menu'
+            return self._send(ops, W, H, el, skey), 0.0
 
         # Let the timed part of the running program finish: a reply now would cut it (the model plans
         # "move, then jump"; without this only the first ~0.4 s of every program ever ran).
@@ -2334,6 +2339,11 @@ class QwenAgent:
         if allow_actions:
             self._ctl_advice(out, fields=fields)
             self._turn_advice(fields)
+            if (coach_reads_menu(self.notes) and fields.get('ACT')
+                    and not (self.ctl is not None and self.ctl.on) and not self.turn_hold):
+                self.coach_menu_ops = parse_program('ACT: ' + fields['ACT']) or None
+            else:
+                self.coach_menu_ops = None
         _tlog(f"t={self.last_elapsed:.1f}s COACH scr={fields.get('SCREEN', '?')[:45]!r} "
               f"score={fields.get('SCORE', '?')[:16]!r} mode={fields.get('MODE', '')[:12]!r} "
               f"act={fields.get('ACT', '')[:45]!r} ctl={'on' if (self.ctl and self.ctl.on) else 'none'}")
