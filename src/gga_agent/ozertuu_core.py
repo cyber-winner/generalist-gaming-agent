@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v91."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v92."""
 import os
 import sys
 import time
@@ -1213,7 +1213,7 @@ class Controller:
 
 
 CTL_PLAN_EVERY_S = 6.0   # coach period while a controller plays
-PROBE_OPEN_S = 6.0      # start-step candidates play freely this long into a game before Coach+Actor take over
+PROBE_OPEN_S = 10.0     # start-step candidates play freely this long into a game before Coach+Actor take over
 MENU_SCREEN_RE = re.compile(r'title|main menu|start menu|pause menu|game menu|menu screen|on the menu|'
                             r'start screen|splash|press (any key|a key|space|enter|start)|'
                             r'click (to |on )?(start|play|begin|continue)|tap to (start|play)|'
@@ -1313,7 +1313,6 @@ SYSTEM_PLAN = (SYSTEM_PLAN.replace('\nReply in exactly this format', CTL_COACH +
                + '\nKeep internal thinking focused and brief (<350 words) before replying in the exact format above.')
 _TB_TIP = '''
 TURN-BASED / GRID GAMES: read the HUD first (battery, energy, steps, health, floor, score) and plan a route to the goal, exit or next pickup before moving. Never walk into walls, and never repeat a move that changed nothing: try another direction or key instead. Prefer moves that make progress (new tiles, next floor, score up).'''
-SYSTEM_ACT = SYSTEM_ACT + _TB_TIP
 SYSTEM_PLAN = SYSTEM_PLAN + _TB_TIP
 
 # ---- key normalisation -------------------------------------------------------------------------------
@@ -1830,8 +1829,8 @@ def content_box(frame):
     return (cols[0] * sx, rows[0] * sy, (cols[-1] + 1) * sx, (rows[-1] + 1) * sy)
 
 
-TURN_SETTLE_S = 0.8       # turns mode: after the coach's move has played, wait this long, then for a still
-TURN_SETTLE_MAX_S = 3.0   # screen (3 grid points) or this much longer, before asking the coach again
+TURN_SETTLE_S = 1.2       # turns mode: after the coach's move has played, wait this long, then for a still
+TURN_SETTLE_MAX_S = 4.0   # screen (3 grid points) or this much longer, before asking the coach again
 TURN_QUIET_S = 3.0        # motion later than this after a move, with no input, means the game is live
 TURN_LIVE_EPS = 0.008     # ... when the screen changes by more than this (mean |diff|, 0..1)
 
@@ -1975,10 +1974,8 @@ class QwenAgent:
             self.seq_refusals = 0
 
         self._update_crop(frame, W, H)
-        if scene_delta > BIG_CHANGE:
-            self.coach_reply_can_act = False
-            if self.frames and self.steps > 2:
-                self.big_before = (self.frames[-1][0], self.frames[-1][1], el)   # the screen just before a scene change
+        if scene_delta > BIG_CHANGE and self.frames and self.steps > 2:
+            self.big_before = (self.frames[-1][0], self.frames[-1][1], el)   # the screen just before a scene change
         self.frames.append((el, obs.image))
         try:
             held = ran['cmd'] if ran is not None and el - ran['t'] < 2.0 else None
@@ -2335,7 +2332,7 @@ class QwenAgent:
             if asked_t is not None:
                 self.notes_asked_t = float(asked_t)
         if allow_actions:
-            self._ctl_advice(out)
+            self._ctl_advice(out, fields=fields)
             self._turn_advice(fields)
         _tlog(f"t={self.last_elapsed:.1f}s COACH scr={fields.get('SCREEN', '?')[:45]!r} "
               f"score={fields.get('SCORE', '?')[:16]!r} mode={fields.get('MODE', '')[:12]!r} "
@@ -2368,8 +2365,6 @@ class QwenAgent:
                 why = 'error: ' + fail
             elif text.upper().startswith('DONE'):
                 why = 'it returned DONE'
-            elif not text and el - max(c.t0, c.last_t) > 5.0:
-                why = 'no command for five seconds'
             elif not text or (text == c.last and el - c.last_t < CTL_RESEND_S
                               and text.lower().startswith(('hold ', 'keys ', 'move '))
                               and len(parse_program(text)) == 1
@@ -2406,30 +2401,37 @@ class QwenAgent:
             self.ctl_note = f'your last controller was dropped: {why}'
             self.ctl = None
 
-    def _ctl_advice(self, out):
-        """The coach's CODE field: none / keep / a new controller."""
+    def _ctl_advice(self, out, fields=None):
+        """The coach's CODE field: none / keep / a new controller (blocked when SCREEN names a menu)."""
         m = re.search(r'(?im)^[ \t*#]*CODE[ \t*]*:', out)
         if not m:
             return
         rest = out[m.end():]
         head = rest.strip().lower()
         el = self.last_elapsed
+        scr = (fields or {}).get('SCREEN', '')
+        if not scr:
+            m_scr = re.search(r'(?im)^[ \t*]*SCREEN\s*:\s*(.*)', out)
+            scr = m_scr.group(1) if m_scr else ''
+        scr_menu = bool(MENU_SCREEN_RE.search(scr))
         if 'def control' not in rest:
-            if head.startswith('keep') and self.ctl is not None:
+            if head.startswith(('none', 'no', 'stop', 'n/a', '-')) and self.ctl is not None:
+                self._ctl_stop('the coach said none', el)
+                self.ctl = None
+            elif head.startswith('keep') and self.ctl is not None:
+                if scr_menu and not self.ctl.on:
+                    return
                 if not self.ctl.on:
                     self.ctl_events.append(f'resume {el:.1f}s')
                     self.ctl.still = 0
                 self.ctl.on, self.ctl.renewed, self.ctl.errors = True, el, 0
-            elif head.startswith(('none', 'no', 'stop', 'n/a', '-')) and self.ctl is not None:
-                self._ctl_stop('the coach said none', el)
-                self.ctl = None
+            return
+        if scr_menu:
+            if self.ctl is not None and self.ctl.on:
+                self._ctl_stop('menu screen', el)
             return
         code = ctl_source(rest)
         fn, err = ctl_compile(code)
-        if fn is not None and (self.ctl is None or self.ctl.src != code):
-            t_err = ctl_trial(fn, code, list(self.ctl_samples), self.ctl_track)
-            if t_err:
-                fn, err = None, t_err
         if fn is None:
             self.ctl_note = f'your last controller was rejected: {err}'
             self.ctl_events.append(f'reject {el:.1f}s: {err}\n{code[:1500]}')

@@ -300,7 +300,10 @@ def test_v78_ctl_compile_indented_import_and_timings():
 
     assert oc.FlashNextBackend.timing["ACT_SECONDS"] == 0.0
     assert oc.FlashNextBackend.timing["PLAN_EVERY_S"] == 15.0
-    assert oc.PROBE_OPEN_S == 6.0
+    assert oc.PROBE_OPEN_S == 10.0
+    assert oc.TURN_SETTLE_S == 1.2
+    assert oc.TURN_SETTLE_MAX_S == 4.0
+    assert oc._TB_TIP not in oc.SYSTEM_ACT and oc._TB_TIP in oc.SYSTEM_PLAN
     assert oc.COACH_THINK == 2000
     assert oc.FlashNextBackend.timing["PLAN_MAX_TOKENS"] == 1000
     assert oc.CONVO_TRIM_AT == 44000
@@ -325,6 +328,49 @@ def test_v78_ctl_compile_indented_import_and_timings():
 
     ops = oc.parse_program("hold left_button 500 500 600")
     assert len(ops) == 1 and ops[0]["buttons"] == ["left"] and ops[0]["ms"] == 600
+
+
+def test_v92_menu_blocks_ctl_and_empty_keep_survives_5s(monkeypatch):
+    from gga_agent import ozertuu_core as oc
+
+    monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
+    monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
+    monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "click 146 530")
+
+    ag = oc.QwenAgent()
+    tools = _tools()
+    f0 = _solid_jpeg((15, 15, 25), (100, 100, 220, 140, (250, 200, 50)))
+    f1 = _solid_jpeg((15, 15, 25), (100, 100, 220, 140, (50, 200, 250)))
+    ag.step(_obs(1.0, f0), tools)
+
+    # SCREEN: Title screen must block installing CODE controller so ACT click can play
+    ag._read_advice(
+        "SCREEN: Title screen of Sopwith homage\nSCORE: ?\nMODE: live\nACT: click 146 530\n"
+        "CODE:\n```python\ndef control(s):\n    return ''\n```",
+        1.0,
+    )
+    assert ag.ctl is None
+
+    # Active play installs controller; returning '' > 5s keeps it alive
+    ag._read_advice(
+        "SCREEN: Game running on neon track\nSCORE: 100\nMODE: live\nACT: tap Space\n"
+        "CODE:\n```python\ndef control(s):\n    return ''\n```",
+        2.0,
+    )
+    assert ag.ctl is not None and ag.ctl.on
+    for i in range(6):
+        t = 3.0 + i * 1.5
+        img = f0 if i % 2 == 0 else f1
+        ag.step(_obs(t, img), tools)
+    assert ag.ctl is not None and ag.ctl.on
+
+    # GAME OVER SCREEN stops active controller instead of installing a replacement over retry button
+    ag._read_advice(
+        "SCREEN: GAME OVER banner, score 100\nSCORE: 100\nMODE: live\nACT: click 324 935\n"
+        "CODE:\n```python\ndef control(s):\n    return 'hold ArrowRight'\n```",
+        11.0,
+    )
+    assert ag.ctl.on is False
 
 
 def test_v78_entrypoint_agent_sample_and_unseen_routing(monkeypatch):
