@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v90."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v91."""
 import os
 import sys
 import time
@@ -1213,7 +1213,7 @@ class Controller:
 
 
 CTL_PLAN_EVERY_S = 6.0   # coach period while a controller plays
-PROBE_OPEN_S = 10.0     # start-step candidates play freely this long into a game before Coach+Actor take over
+PROBE_OPEN_S = 6.0      # start-step candidates play freely this long into a game before Coach+Actor take over
 MENU_SCREEN_RE = re.compile(r'title|main menu|start menu|pause menu|game menu|menu screen|on the menu|'
                             r'start screen|splash|press (any key|a key|space|enter|start)|'
                             r'click (to |on )?(start|play|begin|continue)|tap to (start|play)|'

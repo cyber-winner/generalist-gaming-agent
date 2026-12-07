@@ -115,11 +115,11 @@ Measured on the 14-game offline holdout suite (unless noted) and official Kaggle
 | `v88` | Combine `v85` (`0.4616`, `<350w` bottom cue, `PROBE_OPEN_S=10.0`, `dist(*args)`, `2000+1000`, `ACT_SECONDS=0.0`) + `v87`'s verified `turn_hold` menu & `TURN_LIVE_EPS` fixes (`Slot B Kernel v12`; `junojs=1.0`, `rainbow=1.0`, `stay=1.0`, `pulse=0.938`, `lazer=0.324`, `COACH=27`; `super_section=0.0` missed `on_menu` on dark `[LOADING ...]` frame `< MIN_INK`, `captain=0.031`) | `0.4286` (24/24) / `0.3885` (14g) | — |
 | `v89` | `v88` + `COACH_THINK=1600`, `PLAN_MAX_TOKENS=900` (`Slot A Kernel v77`; `lovely=0.882`, `rainbow=1.0`, `pulse=0.750`, `captain=0.406`, `radius=0.400`, `COACH=28`; tightening `<2000+1000` still weakened `dive`/`lazer`/`stay`) | `0.3955` (24/24) / `0.3909` (14g) | — |
 | `v90` | Restore `v88` (`2000+1000`, `<350w` bottom cue, `PROBE_OPEN_S=10.0`, `dist(*args)`, `turn_hold` fixes) + single-digit key parse fix (`tap 2` / `hold 2` for `CTL_REJECT`) + dark `< MIN_INK` loading-frame `StartStepAgent` probe fallback (`Slot B Kernel v13`) | Queued / Running | — |
-| `v91` | `v90` + `PROBE_OPEN_S=6.0` vs `10.0` (trace follow-up to `v84 15s -> v85 10s`: all `16` menu-clearing holdout games exit by `<=5.0s` while `7` stalled/live games burned `10.0s` and starved Coach #1; keeps `PLAN_EVERY_S=15.0` per `v71` lesson) (`Slot A Kernel v78`) | Pending local build | — |
+| `v91` | `v90` + `PROBE_OPEN_S=6.0` vs `10.0` (trace follow-up to `v84 15s -> v85 10s`: all `16` menu-clearing holdout games exit by `<=5.0s` while `7` stalled/live games burned `10.0s` and starved Coach #1; keeps `PLAN_EVERY_S=15.0` per `v71` lesson) (`Slot A Kernel v78`) | Queued / Running | — |
 
 ## Version History Note
 
-Git tags `v4` through `v19` and `v21` through `v90` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v90`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
+Git tags `v4` through `v19` and `v21` through `v91` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v91`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
 
 ## Setup & Local Usage
 

@@ -299,6 +299,8 @@ def test_v78_ctl_compile_indented_import_and_timings():
     assert fn2 is not None and err2 == ""
 
     assert oc.FlashNextBackend.timing["ACT_SECONDS"] == 0.0
+    assert oc.FlashNextBackend.timing["PLAN_EVERY_S"] == 15.0
+    assert oc.PROBE_OPEN_S == 6.0
     assert oc.COACH_THINK == 2000
     assert oc.FlashNextBackend.timing["PLAN_MAX_TOKENS"] == 1000
     assert oc.CONVO_TRIM_AT == 44000
