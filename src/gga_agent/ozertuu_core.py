@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v86."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v87."""
 import os
 import sys
 import time
@@ -2038,7 +2038,8 @@ class QwenAgent:
                 return act, 0.0
             else:
                 if self.turn_until is not None and el >= self.turn_until:
-                    self.turn_live_streak = self.turn_live_streak + 1 if active >= 0.025 else 0
+                    live_eps = 0.025 if el < self.turn_until + TURN_QUIET_S else TURN_LIVE_EPS
+                    self.turn_live_streak = self.turn_live_streak + 1 if active >= live_eps else 0
                     if scene_delta > BIG_CHANGE or self.turn_live_streak >= 4:
                         _tlog(f't={el:.1f}s TURN_EXIT live_streak={self.turn_live_streak} sc_d={scene_delta:.2f}')
                         self.turn_hold, self.turn_ops, self.turn_live_streak = False, None, 0
@@ -2254,7 +2255,8 @@ class QwenAgent:
         # the actor's harm in turn games came from blind clicks and drags, so turns needs a mouse move
         mouse = any(o.get('op') in ('click', 'clicks', 'drag') or (o.get('op') == 'hold' and o.get('buttons'))
                     for o in ops)
-        if mode and mode[0].startswith('turn') and ops and mouse and not busy:
+        scr_menu = bool(MENU_SCREEN_RE.search(fields.get('SCREEN', '')))
+        if mode and mode[0].startswith('turn') and ops and mouse and not busy and not scr_menu:
             self.turn_hold, self.turn_ops, self.turn_until = True, ops, None
             self.turn_t = self.last_elapsed
         else:

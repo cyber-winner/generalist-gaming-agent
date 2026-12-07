@@ -264,6 +264,21 @@ def test_v78_turn_hold_exits_on_sustained_live_motion(monkeypatch):
         ag.step(_obs(t, img), tools)
     assert ag.turn_hold is False
 
+    # Menu/mode-card SCREEN in turns mode must NOT lock Actor into turn_hold
+    ag._turn_advice({"SCREEN": "Title screen with mode cards", "MODE": "turns", "ACT": "click 143 530"})
+    assert ag.turn_hold is False
+
+    # Subtle (>TURN_LIVE_EPS=0.008) sustained live motion after TURN_QUIET_S also exits turn_hold
+    ag._turn_advice({"SCREEN": "Playing level", "MODE": "turns", "ACT": "click 500 500"})
+    assert ag.turn_hold is True
+    ag.step(_obs(20.0, f0), tools)
+    subtle_a = _solid_jpeg((15, 25, 40), (100, 100, 200, 200, (240, 240, 240)))
+    subtle_b = _solid_jpeg((15, 25, 40), (108, 108, 208, 208, (240, 240, 240)))
+    for idx, img in enumerate((subtle_a, subtle_b, subtle_a, subtle_b)):
+        t = ag.turn_until + oc.TURN_QUIET_S + 0.2 * (idx + 1)
+        ag.step(_obs(t, img), tools)
+    assert ag.turn_hold is False
+
 
 def test_v78_ctl_compile_indented_import_and_timings():
     from gga_agent import ozertuu_core as oc

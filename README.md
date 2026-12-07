@@ -110,10 +110,12 @@ Measured on the 14-game offline holdout suite (unless noted) and official Kaggle
 | `v83` | A/B vs `v82`: toggle `ACT_SECONDS=0.25` (fewer Coach turns `13 vs 18`; hurt `bridge_the_gap`/`dive_and_pick`/`backspace`/`radius_raid`, helped `junojs=0.990`/`pulse=1.0`) | `0.3999` (24/24) / `0.3538` (14g) | — |
 | `v84` | `v82` + flexible `CtlState.dist(*args)` fix + `v78` bottom `<350w` focus cue (`COACH=33`, fixed `terraform`/`lovely_drive=0.843`, `<350w` regressed `rainbow_dash`/`backspace`/`radius_raid`/`dive_and_pick`) | `0.3756` (24/24) / `0.4110` (14g) | — |
 | `v85` | A/B vs `v84`: lower `PROBE_OPEN_S=10.0` for 5s earlier Coach+Actor handoff (`+0.0860` over `v84`; all-time best `analyze_run.py` reader `0.4616`, `21/24` nz, `0` `CTL_REJECT`s; `backspace=1.0`, `pulse=1.0`, `rainbow=1.0`, `reverse=0.211`, `lazer=0.324`) | `0.4616` (24/24) / `0.4494` (14g) | — |
+| `v86` | Combine `v82`'s unthrottled `2000+1000` Coach prompt with `v85`'s `PROBE_OPEN_S=10.0` & flexible `CtlState.dist(*args)` (`ACT_SECONDS=0.0`, `Slot B Kernel v11`) | Queued / Running | — |
+| `v87` | `v86` + `turn_hold` / `sopwith_back` fixes: skip `turn_hold` when `SCREEN:` reads menu/mode cards, and lower post-`TURN_QUIET_S` live-motion exit threshold to `TURN_LIVE_EPS=0.008` (`Slot A Kernel v76`) | Queued / Pending | — |
 
 ## Version History Note
 
-Git tags `v4` through `v19` and `v21` through `v86` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v86`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
+Git tags `v4` through `v19` and `v21` through `v87` reconstruct the chronological evolution directly from archived Kaggle run snapshots (`v4`–`v38`) and active workspace releases (`v39`–`v87`). Early bootstrap versions `v1`–`v3` (prior to local run archival) and unarchived intermediate run `v20` are not included in the tag history.
 
 ## Setup & Local Usage
 
