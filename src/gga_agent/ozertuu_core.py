@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v78."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v82."""
 import os
 import sys
 import time
@@ -49,7 +49,7 @@ import base64, contextlib, io, json, os, re, signal, threading, time, urllib.req
 from PIL import Image
 
 
-COACH_THINK = 1200   # tokens of coach reasoning per call (fast ~4s Coach replies, avoids 20s length fallbacks)
+COACH_THINK = 2000   # tokens of coach reasoning per call (0: thinking off; full headroom prevents length fallback double-calls)
 COACH_STATS = {'calls': 0, 'fallbacks': 0, 'think_chars': 0, 'seconds': 0.0}
 
 
@@ -82,7 +82,7 @@ class FlashNextBackend:
     name = 'flashnext'
     # 6B active params + MTP drafting -> far faster replies than a dense 31B: no artificial actor sleep
     timing = dict(ACT_SECONDS=0.0, PLAN_SECONDS=2.5, PLAN_EVERY_S=15.0, PLAN_MIN_GAP_S=6.0,
-                  ACT_MAX_TOKENS=56, PLAN_MAX_TOKENS=800)
+                  ACT_MAX_TOKENS=56, PLAN_MAX_TOKENS=1000)
 
     def __init__(self, url, model):
         self.url, self.model = url.rstrip('/'), model
@@ -129,7 +129,7 @@ class FlashNextBackend:
         t0 = time.time()
         tb = dict(body, temperature=0.6, top_p=0.95, top_k=20, max_tokens=COACH_THINK + int(max_new),
                   chat_template_kwargs={'enable_thinking': True})
-        ch = self._post(tb, 45)
+        ch = self._post(tb, 75)
         msg = ch.get('message') or {}
         out = re.sub(r'(?s)<think>.*?</think>', '', (msg.get('content') or '')).strip()
         thought = (msg.get('reasoning_content') or '').strip()
@@ -141,7 +141,7 @@ class FlashNextBackend:
             last = fb['messages'][1]['content'][-1]
             last['text'] = (last['text'] + '\n\nYOUR ANALYSIS SO FAR (unfinished):\n' + thought[-3000:]
                             + '\n\nNow reply in exactly the required format.')
-            out = ((self._post(fb, 25).get('message') or {}).get('content') or '').strip()
+            out = ((self._post(fb, 35).get('message') or {}).get('content') or '').strip()
         COACH_STATS['seconds'] += time.time() - t0
         if prefill and not out.lstrip().upper().startswith(prefill.rstrip(':').upper()):
             out = prefill + ' ' + out
@@ -165,7 +165,7 @@ class FlashNextBackend:
                 'chat_template_kwargs': {'enable_thinking': True, 'preserve_thinking': True}}
         global CONVO_THINK_IN_CONTENT
         try:
-            ch, usage = self._post_full(body, 45)
+            ch, usage = self._post_full(body, 75)
         except urllib.error.HTTPError as e:
             COACH_STATS['errors'] += 1
             if e.code in (400, 422) and not CONVO_THINK_IN_CONTENT and any('reasoning_content' in m for m in convo.messages):
@@ -177,7 +177,7 @@ class FlashNextBackend:
                     if r:
                         m['content'] = '<think>\n' + r + '\n</think>\n\n' + m['content']
                 body['messages'] = [{'role': 'system', 'content': system}] + convo.messages + [user]
-                ch, usage = self._post_full(body, 45)
+                ch, usage = self._post_full(body, 75)
             else:
                 convo.tokens = 10 ** 9  # a too-long conversation must not fail every call: trim before the next
                 raise
@@ -201,7 +201,7 @@ class FlashNextBackend:
             last = fb['messages'][-1]['content'][-1]
             last['text'] = (last['text'] + '\n\nYOUR ANALYSIS SO FAR (unfinished):\n' + thought[-3000:]
                             + '\n\nNow reply in exactly the required format.')
-            ch2, usage2 = self._post_full(fb, 25)
+            ch2, usage2 = self._post_full(fb, 35)
             out = ((ch2.get('message') or {}).get('content') or '').strip()
             size = max(size, int(usage2.get('prompt_tokens') or 0) + int(usage2.get('completion_tokens') or 0))
         COACH_STATS['seconds'] += time.time() - t0
@@ -1297,8 +1297,7 @@ LEARNED: the rules and facts established so far in this game (carry earlier ones
 PLAN: the best concrete tactic for the next 30 seconds (where to click, which keys, what to avoid)
 MODE: live or turns
 ACT: one line of commands to run now (turns: your move, played once as written)'''
-SYSTEM_PLAN = (SYSTEM_PLAN.replace('\nReply in exactly this format',
-                                   CTL_COACH + '\nKeep internal thinking brief (under 280 words) before answering.\nReply in exactly this format')
+SYSTEM_PLAN = (SYSTEM_PLAN.replace('\nReply in exactly this format', CTL_COACH + '\nReply in exactly this format')
                + '\nCODE: none, keep, or a controller in a ```python block (fast real-time games only)')
 _TB_TIP = '''
 TURN-BASED / GRID GAMES: read the HUD first (battery, energy, steps, health, floor, score) and plan a route to the goal, exit or next pickup before moving. Never walk into walls, and never repeat a move that changed nothing: try another direction or key instead. Prefer moves that make progress (new tiles, next floor, score up).'''
