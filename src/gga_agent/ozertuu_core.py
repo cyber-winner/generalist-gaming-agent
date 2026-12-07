@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v83."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v84."""
 import os
 import sys
 import time
@@ -80,8 +80,8 @@ class CoachConvo:
 class FlashNextBackend:
     """Qwen3.8-Flash-Next (125B MoE, 6B active) behind SGLang's OpenAI-compatible API; thinking off, greedy."""
     name = 'flashnext'
-    # 6B active params + MTP drafting; 0.25s actor pacing gives physics & Coach SGLang decode breathing room
-    timing = dict(ACT_SECONDS=0.25, PLAN_SECONDS=2.5, PLAN_EVERY_S=15.0, PLAN_MIN_GAP_S=6.0,
+    # 6B active params + MTP drafting -> far faster replies than a dense 31B: no artificial actor sleep
+    timing = dict(ACT_SECONDS=0.0, PLAN_SECONDS=2.5, PLAN_EVERY_S=15.0, PLAN_MIN_GAP_S=6.0,
                   ACT_MAX_TOKENS=56, PLAN_MAX_TOKENS=1000)
 
     def __init__(self, url, model):
@@ -964,9 +964,20 @@ class CtlState:
     def _xy(a):
         return (a.x, a.y) if isinstance(a, Blob) else (float(a[0]), float(a[1]))
 
-    def dist(self, a, b):
-        (ax, ay), (bx, by) = self._xy(a), self._xy(b)
-        return _math.hypot(ax - bx, ay - by)
+    def dist(self, *args):
+        """Euclidean distance accepting Blobs, (x, y) pairs, or flat scalar coordinates."""
+        if len(args) == 2:
+            p1, p2 = self._xy(args[0]), self._xy(args[1])
+        elif len(args) == 3:
+            if isinstance(args[0], (Blob, tuple, list)):
+                p1, p2 = self._xy(args[0]), (float(args[1]), float(args[2]))
+            else:
+                p1, p2 = (float(args[0]), float(args[1])), self._xy(args[2])
+        elif len(args) == 4:
+            p1, p2 = (float(args[0]), float(args[1])), (float(args[2]), float(args[3]))
+        else:
+            raise TypeError(f'dist() takes 2 to 4 coordinate arguments but {len(args)} were given')
+        return _math.hypot(p1[0] - p2[0], p1[1] - p2[1])
 
     def nearest(self, blobs, x, y=None):
         p = self._xy(x) if y is None else (float(x), float(y))
@@ -1298,7 +1309,8 @@ PLAN: the best concrete tactic for the next 30 seconds (where to click, which ke
 MODE: live or turns
 ACT: one line of commands to run now (turns: your move, played once as written)'''
 SYSTEM_PLAN = (SYSTEM_PLAN.replace('\nReply in exactly this format', CTL_COACH + '\nReply in exactly this format')
-               + '\nCODE: none, keep, or a controller in a ```python block (fast real-time games only)')
+               + '\nCODE: none, keep, or a controller in a ```python block (fast real-time games only)'
+               + '\nKeep internal thinking focused and brief (<350 words) before replying in the exact format above.')
 _TB_TIP = '''
 TURN-BASED / GRID GAMES: read the HUD first (battery, energy, steps, health, floor, score) and plan a route to the goal, exit or next pickup before moving. Never walk into walls, and never repeat a move that changed nothing: try another direction or key instead. Prefer moves that make progress (new tiles, next floor, score up).'''
 SYSTEM_ACT = SYSTEM_ACT + _TB_TIP

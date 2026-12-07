@@ -274,11 +274,20 @@ def test_v78_ctl_compile_indented_import_and_timings():
     fn2, err2 = oc.ctl_compile("def control(s):\n    if s.t < 1:\n        import math\n    return 'wait 100'\n")
     assert fn2 is not None and err2 == ""
 
-    assert oc.FlashNextBackend.timing["ACT_SECONDS"] == 0.25
+    assert oc.FlashNextBackend.timing["ACT_SECONDS"] == 0.0
     assert oc.COACH_THINK == 2000
     assert oc.FlashNextBackend.timing["PLAN_MAX_TOKENS"] == 1000
     assert oc.CONVO_TRIM_AT == 44000
     assert oc.CONVO_KEEP_PAIRS == 3
+
+    import numpy as np
+    st = oc.CtlState(np.zeros((8, 8, 3), dtype=np.uint8), None, {}, 0.0, 0, None)
+    b1 = oc._make_point(100, 200)
+    b2 = oc._make_point(400, 600)
+    assert abs(st.dist(b1, b2) - 500.0) < 1e-6
+    assert abs(st.dist(b1, 400, 600) - 500.0) < 1e-6
+    assert abs(st.dist(100, 200, b2) - 500.0) < 1e-6
+    assert abs(st.dist(100, 200, 400, 600) - 500.0) < 1e-6
 
     ops = oc.parse_program("hold left_button 500 500 600")
     assert len(ops) == 1 and ops[0]["buttons"] == ["left"] and ops[0]["ms"] == 600
