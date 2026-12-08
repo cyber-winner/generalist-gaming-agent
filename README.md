@@ -19,7 +19,8 @@ For full architectural details and tunable parameters, see [docs/ARCHITECTURE.md
 
 ```text
 .
-├── CONTRIBUTING.md                  # Purity rules, pre-push checklist, team conventions
+├── AGENTS.md                        # AI coding assistant instructions & purity rules
+├── CONTRIBUTING.md                  # Teammate rules, pre-push checklist, commit workflow
 ├── README.md
 ├── pyproject.toml                   # Python 3.12 dependencies
 ├── docs/
@@ -104,6 +105,7 @@ Full `v4`–`v94` benchmark log & tag history live in [docs/BENCHMARKS.md](docs/
 
 ## Documentation
 
+- [AGENTS.md](AGENTS.md) — AI coding assistant instructions, architecture map, and safety rules.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Golden competition rules, purity scan, and commit workflow.
 - [docs/TEAM_GUIDE.md](docs/TEAM_GUIDE.md) — First-time setup, quota coordination, trace debugging, and `v95+` targets.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Engine internals, module roles, and key `core_engine.py` parameters.
