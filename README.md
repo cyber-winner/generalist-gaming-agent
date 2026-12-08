@@ -102,6 +102,7 @@ Run the full local verification suite (**0 GPU cost**) before committing or push
 | `v94` | `v82` backbone + 5 surgical bugfixes (`20/24` nz, `0` rejects) | `0.4375` (`0.4575` JSON) / **`0.5097`** (`10g`) | `0.372` (`#59525603`) |
 | `v95` | `v94` + `ACT_SECONDS=0.25`, `BIG_CHANGE=0.22`, `150/60s` timeouts, `COACH_THINK_FAST=1300` (`Slot B Kernel v16`; `0.25` hurt `10g` & `s.lead()` tuple error) | `0.3700` (`0.3847` JSON) / `0.3407` (`10g`) | Not submitted |
 | `v96` | Restore `ACT_SECONDS=0.0`/`BIG_CHANGE=0.28`/`COACH_THINK=2000`, `s.lead()->Blob`, `protocol.py` `drag`/`scroll`, `V34_COACH_CACHE_FB`, `plan_stale_scene`, `on_reload`, md `_read_advice`, bare `def control` (`Slot B v17`; `0` rejects, `COACH=20`, `CTL=10`) | `0.4060` / **`0.4896`** / `0.2890` | `Pending` (`#59550354`) |
+| `v97` | Background `warmup_bg()` from `t=0.2s`, candidate-scaled `opening_limit` (`2.8s` on 1-key openings) + `opening_dropped` guard, whole-frame `Controller.scene_still` freeze exit | Pending push | — |
 
 Full `v4`–`v94` benchmark log & tag history live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 

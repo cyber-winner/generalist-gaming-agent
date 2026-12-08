@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v96."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v97."""
 import os
 import sys
 import time
@@ -260,6 +260,8 @@ class BackendManager:
         self.flash = FlashNextBackend(FLASH_URL, SERVED_MODEL_NAME)
         self.backend, self.state, self.errors, self.relaunches = None, 'starting', 0, 0
         self._last_poll = 0.0
+        self._warmup_lock = threading.Lock()
+        self._warmup_thread = None
         self.timing = FlashNextBackend.timing
 
     def _relaunch(self, why):
@@ -276,24 +278,44 @@ class BackendManager:
         launch_flash()
         self.backend, self.state = None, 'starting'
 
+    def _run_warmup(self):
+        with self._warmup_lock:
+            if self.state == 'ready':
+                return True
+            now = time.time()
+            if now - self._last_poll < 3.0:
+                return False
+            self._last_poll = now
+            if _flash_healthy(1.5):
+                try:
+                    self.flash.warmup()
+                    self.backend, self.state, self.errors = self.flash, 'ready', 0
+                    print(f'Flash-Next ready at notebook {now - NOTEBOOK_START_TIME:.0f}s')
+                    return True
+                except Exception as e:
+                    print('Flash-Next warm-up failed:', repr(e)[:200])
+            if FLASH_PROC is not None and FLASH_PROC.poll() is not None:
+                self._relaunch(f'server exited with code {FLASH_PROC.returncode}')
+            return False
+
+    def warmup_bg(self):
+        """Warm up SGLang kernels asynchronously during opening probes so gameplay does not stall."""
+        if self.state == 'ready':
+            return
+        th = self._warmup_thread
+        if th is None or not th.is_alive():
+            th = threading.Thread(target=self._run_warmup, daemon=True)
+            self._warmup_thread = th
+            th.start()
+
     def ready(self):
         if self.state == 'ready':
             return True
-        now = time.time()
-        if now - self._last_poll < 3.0:
-            return False
-        self._last_poll = now
-        if _flash_healthy(1.5):
-            try:
-                self.flash.warmup()
-                self.backend, self.state, self.errors = self.flash, 'ready', 0
-                print(f'Flash-Next ready at notebook {now - NOTEBOOK_START_TIME:.0f}s')
-                return True
-            except Exception as e:
-                print('Flash-Next warm-up failed:', repr(e)[:200])
-        if FLASH_PROC is not None and FLASH_PROC.poll() is not None:
-            self._relaunch(f'server exited with code {FLASH_PROC.returncode}')
-        return False
+        th = self._warmup_thread
+        if th is not None and th.is_alive():
+            th.join(timeout=0.15)
+            return self.state == 'ready'
+        return self._run_warmup()
 
     def wait_until(self, deadline_s, poll=2.0):
         while time.time() - NOTEBOOK_START_TIME < deadline_s:
@@ -1188,7 +1210,7 @@ class Controller:
     def __init__(self, fn, src, el):
         self.fn, self.src = fn, src
         self.t0 = self.renewed = el
-        self.mem, self.n, self.errors, self.still = {}, 0, 0, 0
+        self.mem, self.n, self.errors, self.still, self.scene_still = {}, 0, 0, 0, 0
         self.last, self.last_t, self.err, self.on, self.stopped = '', -1e9, '', True, ''
         self.trace = _collections.deque(maxlen=CTL_TRACE)   # (command or '(error)', {query: blobs found})
         self.last_seen = {}
@@ -2455,8 +2477,9 @@ class QwenAgent:
             self.ctl_prev, self.ctl_cur = self.ctl_cur, (self.ctl_vnow if self.ctl_vnow is not None
                                                         else ctl_view(frame, self.fbox))
             c.still = c.still + 1 if ctl_still(self.ctl_cur, self.ctl_prev) else 0
+            c.scene_still = getattr(c, 'scene_still', 0) + 1 if (self.win_active < FROZEN_EPS and delta < FROZEN_EPS) else 0
             self.frozen, self.win_active = c.still, 0.0
-            if c.still >= CTL_STILL:
+            if c.still >= CTL_STILL or c.scene_still >= CTL_STILL + 4:
                 why = 'frozen screen'
         if not why:
             text, fail = c.call(self.ctl_cur, self.ctl_prev, el, self.ctl_track)
@@ -2530,7 +2553,7 @@ class QwenAgent:
                     return
                 if not self.ctl.on:
                     self.ctl_events.append(f'resume {el:.1f}s')
-                    self.ctl.still = 0
+                    self.ctl.still = self.ctl.scene_still = 0
                 self.ctl.on, self.ctl.renewed, self.ctl.errors = True, el, 0
             return
         if scr_menu:
@@ -2551,7 +2574,7 @@ class QwenAgent:
         if self.ctl is not None and self.ctl.src == code:
             if not self.ctl.on:
                 self.ctl_events.append(f'resume {el:.1f}s (same code)')
-                self.ctl.still = 0
+                self.ctl.still = self.ctl.scene_still = 0
             self.ctl.on, self.ctl.renewed, self.ctl.errors = True, el, 0
             return
         self.ctl = Controller(fn, code, el)
@@ -2646,6 +2669,7 @@ class Agent(TwoTierAgent):
             self.learned = 0
             self.menu_now = None
             self.opening = None
+            self.opening_dropped = False
             self.on_menu = False
             self.off_menu_streak = 0
             self.menu_cand_used = False
@@ -2657,6 +2681,8 @@ class Agent(TwoTierAgent):
                 self.gemma.on_reload(obs.elapsed_s)
         self.last_elapsed = obs.elapsed_s
         self.steps += 1
+        if getattr(MANAGER, 'state', None) == 'starting' and getattr(MANAGER.ready, '__func__', None) is BackendManager.ready:
+            MANAGER.warmup_bg()
         scene = Scene(obs.image)
         self.static_steps = self.static_steps + 1 if (self.last_scene is not None and
                                                       scene.distance(self.last_scene) < STATIC_DISTANCE) else 0
@@ -2681,7 +2707,7 @@ class Agent(TwoTierAgent):
         on_start_gate = self.on_menu or (
             not self.menus
             and obs.elapsed_s <= PROBE_OPEN_S
-            and (self.static_steps >= 4 or coach_menu)
+            and (coach_menu or (not getattr(self, 'opening_dropped', False) and self.static_steps >= 4))
             and bool(self.candidates)
             and ((not coach_known) or coach_menu)
         )
