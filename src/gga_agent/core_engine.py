@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v94."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v95."""
 import os
 import sys
 import time
@@ -50,6 +50,7 @@ from PIL import Image
 
 
 COACH_THINK = 2000   # tokens of coach reasoning per call (0: thinking off; full headroom prevents length fallback double-calls)
+COACH_THINK_FAST = 1300  # steady-state follow-up turns in turn-based games keep latency lower without hurting Turn-1 analysis
 COACH_STATS = {'calls': 0, 'fallbacks': 0, 'think_chars': 0, 'seconds': 0.0}
 
 
@@ -80,8 +81,8 @@ class CoachConvo:
 class FlashNextBackend:
     """Qwen3.8-Flash-Next (125B MoE, 6B active) behind SGLang's OpenAI-compatible API; thinking off, greedy."""
     name = 'flashnext'
-    # 6B active params + MTP drafting -> far faster replies than a dense 31B: no artificial actor sleep (v82 0.400 LB)
-    timing = dict(ACT_SECONDS=0.0, PLAN_SECONDS=2.5, PLAN_EVERY_S=15.0, PLAN_MIN_GAP_S=6.0,
+    # 6B active params + MTP drafting -> 0.25s actor pacing gives Coach GPU bandwidth (+47% Coach replies in v93)
+    timing = dict(ACT_SECONDS=0.25, PLAN_SECONDS=2.5, PLAN_EVERY_S=15.0, PLAN_MIN_GAP_S=6.0,
                   ACT_MAX_TOKENS=56, PLAN_MAX_TOKENS=1000)
 
     def __init__(self, url, model):
@@ -95,7 +96,7 @@ class FlashNextBackend:
 
     def generate(self, system, images, text, prefill, max_new, mode, budget=None, convo=None):
         if mode == 'plan' and convo is not None:
-            return self._converse(convo, system, images, text, prefill, max_new)
+            return self._converse(convo, system, images, text, prefill, max_new, budget=budget)
         content = [{'type': 'image_url', 'image_url': {'url': self._data_url(im)}} for im in images]
         content.append({'type': 'text', 'text': text})
         body = {
@@ -108,7 +109,7 @@ class FlashNextBackend:
         if mode == 'line':
             body['stop'] = ['\n']
         if mode == 'plan' and COACH_THINK > 0:
-            return self._think_plan(body, prefill, max_new)
+            return self._think_plan(body, prefill, max_new, budget=budget)
         req = urllib.request.Request(f'{self.url}/v1/chat/completions', data=json.dumps(body).encode(),
                                      headers={'Content-Type': 'application/json'})
         with urllib.request.urlopen(req, timeout=15 if mode == 'line' else 60) as r:   # a hung actor call must not freeze a game for a minute
@@ -125,11 +126,12 @@ class FlashNextBackend:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read())['choices'][0]
 
-    def _think_plan(self, body, prefill, max_new):
+    def _think_plan(self, body, prefill, max_new, budget=None):
         t0 = time.time()
-        tb = dict(body, temperature=0.6, top_p=0.95, top_k=20, max_tokens=COACH_THINK + int(max_new),
+        think_toks = COACH_THINK if budget is None else int(budget)
+        tb = dict(body, temperature=0.6, top_p=0.95, top_k=20, max_tokens=think_toks + int(max_new),
                   chat_template_kwargs={'enable_thinking': True})
-        ch = self._post(tb, 75)
+        ch = self._post(tb, 150)
         msg = ch.get('message') or {}
         out = re.sub(r'(?s)<think>.*?</think>', '', (msg.get('content') or '')).strip()
         thought = (msg.get('reasoning_content') or '').strip()
@@ -141,7 +143,7 @@ class FlashNextBackend:
             last = fb['messages'][1]['content'][-1]
             last['text'] = (last['text'] + '\n\nYOUR ANALYSIS SO FAR (unfinished):\n' + thought[-3000:]
                             + '\n\nNow reply in exactly the required format.')
-            out = ((self._post(fb, 35).get('message') or {}).get('content') or '').strip()
+            out = ((self._post(fb, 60).get('message') or {}).get('content') or '').strip()
         COACH_STATS['seconds'] += time.time() - t0
         if prefill and not out.lstrip().upper().startswith(prefill.rstrip(':').upper()):
             out = prefill + ' ' + out
@@ -154,18 +156,19 @@ class FlashNextBackend:
             d = json.loads(r.read())
         return d['choices'][0], d.get('usage') or {}
 
-    def _converse(self, convo, system, images, text, prefill, max_new):
+    def _converse(self, convo, system, images, text, prefill, max_new, budget=None):
         """A coach call inside the game's conversation (STATEFUL); the turn and reply are appended to it."""
         t0 = time.time()
+        think_toks = COACH_THINK if budget is None else int(budget)
         user = {'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': self._data_url(im)}}
                                             for im in images] + [{'type': 'text', 'text': text}]}
         body = {'model': self.model, 'messages': [{'role': 'system', 'content': system}] + convo.messages + [user],
-                'temperature': 0.6, 'top_p': 0.95, 'top_k': 20, 'max_tokens': COACH_THINK + int(max_new),
+                'temperature': 0.6, 'top_p': 0.95, 'top_k': 20, 'max_tokens': think_toks + int(max_new),
                 'skip_special_tokens': True,
                 'chat_template_kwargs': {'enable_thinking': True, 'preserve_thinking': True}}
         global CONVO_THINK_IN_CONTENT
         try:
-            ch, usage = self._post_full(body, 75)
+            ch, usage = self._post_full(body, 150)
         except urllib.error.HTTPError as e:
             COACH_STATS['errors'] += 1
             if e.code in (400, 422) and not CONVO_THINK_IN_CONTENT and any('reasoning_content' in m for m in convo.messages):
@@ -177,7 +180,7 @@ class FlashNextBackend:
                     if r:
                         m['content'] = '<think>\n' + r + '\n</think>\n\n' + m['content']
                 body['messages'] = [{'role': 'system', 'content': system}] + convo.messages + [user]
-                ch, usage = self._post_full(body, 75)
+                ch, usage = self._post_full(body, 150)
             else:
                 convo.tokens = 10 ** 9  # a too-long conversation must not fail every call: trim before the next
                 raise
@@ -201,7 +204,7 @@ class FlashNextBackend:
             last = fb['messages'][-1]['content'][-1]
             last['text'] = (last['text'] + '\n\nYOUR ANALYSIS SO FAR (unfinished):\n' + thought[-3000:]
                             + '\n\nNow reply in exactly the required format.')
-            ch2, usage2 = self._post_full(fb, 35)
+            ch2, usage2 = self._post_full(fb, 60)
             out = ((ch2.get('message') or {}).get('content') or '').strip()
             size = max(size, int(usage2.get('prompt_tokens') or 0) + int(usage2.get('completion_tokens') or 0))
         COACH_STATS['seconds'] += time.time() - t0
@@ -1240,7 +1243,7 @@ TRAIL_HOLD_MS = 1600     # a final open-ended hold lasts this long (covers the n
 MAX_PROGRAM_MS = 5000
 IMG_SIDE = 1024          # screenshot long side handed to the processor
 FROZEN_EPS = 0.004       # mean |diff| (0..1) under which the screen counts as unchanged
-BIG_CHANGE = 0.28        # scene change (level / game over / menu) -> re-plan
+BIG_CHANGE = 0.22        # scene change (level / game over / menu) -> re-plan
 UNSTICK_AFTER = 6        # frozen replies before scripted probes are interleaved
 GRID_OVERLAY = True      # faint 0-999 axis grid drawn on the screenshot (axis-grid grounding scaffold)
 
@@ -2233,7 +2236,11 @@ class QwenAgent:
             text.append(t)
         text.append(self._ctl_brief(el))
         bb = self.big_before
-        if bb is not None and (self.plan_t is None or bb[2] > self.plan_t):
+        scene_changed = bb is not None and (self.plan_t is None or bb[2] > self.plan_t)
+        routine_turn = (self.turn_hold and self.turn_moves > 0 and self.convo.turns > 0
+                        and not w and not scene_changed and self.turn_live < TURN_LIVE_EPS)
+        budget = COACH_THINK_FAST if routine_turn else None
+        if scene_changed:
             if all(abs(t - bb[0]) > 0.5 for t, _ in imgs):
                 try:
                     imgs = [(bb[0], self._view(Image.open(io.BytesIO(bb[1])).convert('RGB')))] + imgs
@@ -2255,7 +2262,7 @@ class QwenAgent:
                         + (' Nothing changed between the last two.' if len(imgs) >= 2 else ''))
         self._convo_trim(info, el)
         return (SYSTEM_PLAN, [im for _, im in imgs], '\n'.join(text), 'SCREEN:', T('PLAN_MAX_TOKENS'), 'plan',
-                None, self.convo)
+                budget, self.convo)
 
     def _turn_advice(self, fields):
         """MODE: turns -> the coach's ACT is the only input until its next reply (turn-based games)."""

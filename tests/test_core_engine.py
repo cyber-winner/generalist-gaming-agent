@@ -298,15 +298,16 @@ def test_v78_ctl_compile_indented_import_and_timings():
     fn2, err2 = oc.ctl_compile("def control(s):\n    if s.t < 1:\n        import math\n    return 'wait 100'\n")
     assert fn2 is not None and err2 == ""
 
-    assert oc.FlashNextBackend.timing["ACT_SECONDS"] == 0.0
+    assert oc.FlashNextBackend.timing["ACT_SECONDS"] == 0.25
     assert oc.FlashNextBackend.timing["PLAN_EVERY_S"] == 15.0
     assert oc.PROBE_OPEN_S == 15.0
-    assert oc.BIG_CHANGE == 0.28
+    assert oc.BIG_CHANGE == 0.22
     assert oc.TURN_SETTLE_S == 0.8
     assert oc.TURN_SETTLE_MAX_S == 3.0
     assert oc._TB_TIP in oc.SYSTEM_ACT and oc._TB_TIP in oc.SYSTEM_PLAN
     assert "<350 words" not in oc.SYSTEM_PLAN
     assert oc.COACH_THINK == 2000
+    assert oc.COACH_THINK_FAST == 1300
     assert oc.FlashNextBackend.timing["PLAN_MAX_TOKENS"] == 1000
     assert oc.CONVO_TRIM_AT == 44000
     assert oc.CONVO_KEEP_PAIRS == 3
@@ -486,3 +487,50 @@ def test_v78_mock_http_sglang_end_to_end(monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_v95_routine_turn_uses_fast_think_budget(monkeypatch):
+    from gga_agent import core_engine as oc
+
+    qa = oc.QwenAgent()
+    img = _solid_jpeg((20, 40, 60))
+    qa.frames.append((1.0, img))
+    qa.frames.append((2.0, img))
+    qa.prev_small = oc._small(Image.open(io.BytesIO(img)))
+
+    # Turn 1 (convo.turns == 0) always keeps None -> full COACH_THINK (2000)
+    req1 = qa._plan_request({"description": "Turn puzzle"}, 2.0, None)
+    assert req1[6] is None
+
+    # Steady-state routine turn after Coach already answered uses COACH_THINK_FAST (1300)
+    qa.convo.turns = 1
+    qa.turn_hold = True
+    qa.turn_moves = 1
+    qa.turn_live = 0.0
+    req2 = qa._plan_request({"description": "Turn puzzle"}, 5.0, None)
+    assert req2[6] == oc.COACH_THINK_FAST
+
+    # Scene change (big_before newer than plan_t) restores full COACH_THINK (None)
+    qa.plan_t = 3.0
+    qa.big_before = (2.5, img, 4.0)
+    req3 = qa._plan_request({"description": "Turn puzzle"}, 6.0, None)
+    assert req3[6] is None
+
+    # Active warning/freeze also restores full COACH_THINK (None)
+    qa.frozen = 3
+    req4 = qa._plan_request({"description": "Turn puzzle"}, 8.0, None)
+    assert req4[6] is None
+
+    # Verify FlashNextBackend passes budget -> max_tokens and uses 150s timeout in _converse / _think_plan
+    be = oc.FlashNextBackend("http://127.0.0.1:1", "flashnext")
+    seen_calls = []
+
+    def fake_post_full(body, timeout):
+        seen_calls.append((body["max_tokens"], timeout))
+        return ({"message": {"content": "SCREEN: board\nACT: click 100 100", "reasoning_content": "ok"}}, {"prompt_tokens": 10, "completion_tokens": 5})
+
+    monkeypatch.setattr(be, "_post_full", fake_post_full)
+    be.generate(*req1)
+    be.generate(*req2)
+    assert seen_calls == [(3000, 150), (2300, 150)]
+
