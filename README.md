@@ -98,8 +98,8 @@ Run the full local verification suite (**0 GPU cost**) before committing or push
 | `v78` | Two-tier `core_engine.py` port + 5 menu/polarity/turn fixes | `0.4598` / **`0.4929`** / `0.4133` | `0.373` (`#59476370`) |
 | **`v82`** | Unconstrained `2000+1000` Coach + `ACT_SECONDS=0.0` | `0.4701` / `0.4475` / `0.5017` (JSON) | **`0.400`** (`#59496168`, `#68`) |
 | `v85` | `PROBE_OPEN_S=10.0` + `CtlState.dist(*args)` + `<350w` cue | `0.4616` / `0.4494` / `0.4787` (JSON) | `0.356` (`#59496161`) |
-| `v93` | Paced `ACT_SECONDS=0.25` parity + safety fixes + `coach_menu_ops` | `0.3605` (`0.3752` JSON) / `0.4966` (`10g`) | `PENDING` (`#59523730`) |
-| **`v94`** | `v82` backbone + 5 surgical bugfixes (`20/24` nz, `0` rejects) | `0.4375` (`0.4575` JSON) / **`0.5097`** (`10g`) | `PENDING` (`#59525603`) |
+| `v93` | Paced `ACT_SECONDS=0.25` parity + safety fixes + `coach_menu_ops` | `0.3605` (`0.3752` JSON) / `0.4966` (`10g`) | **`0.380`** (`#59523730`) |
+| `v94` | `v82` backbone + 5 surgical bugfixes (`20/24` nz, `0` rejects) | `0.4375` (`0.4575` JSON) / **`0.5097`** (`10g`) | `0.372` (`#59525603`) |
 
 Full `v4`–`v94` benchmark log & tag history live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
