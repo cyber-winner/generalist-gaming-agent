@@ -11,11 +11,13 @@ build/
 competition/
 holdout/
 
-# Run logs, recordings, and temporary outputs
+# Local agent caches, secrets, and run artifacts
 runs/
 logs/
 scratch/
+.claude/
 .tmp/
+.env
 *.webm
 *.log
 *.parquet

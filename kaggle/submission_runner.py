@@ -922,11 +922,11 @@ def _run_off_rerun_holdout_smoke(harness_root: Path) -> None:
         capture_output=True,
     )
     print(res.stdout, flush=True)
-    if res.stderr.strip():
+    if res.returncode != 0 and res.stderr.strip():
         print(res.stderr[-2000:], flush=True)
     smoke_dir = work_holdout / "logs" / "extra_games" / "runs" / "kaggle_smoke"
     _copy_artifacts(smoke_dir, WORKING_DIR / "holdout_results", skip_exts={".webm"})
-    _summarize_step_telemetry("Kaggle Holdout VLM & Cadence Telemetry", work_holdout)
+    _summarize_holdout_results(WORKING_DIR / "holdout_results")
 
 
 def _run_off_rerun_sample_smoke(harness_root: Path) -> None:
@@ -962,13 +962,85 @@ def _run_off_rerun_sample_smoke(harness_root: Path) -> None:
         capture_output=True,
     )
     print(res.stdout[-3000:], flush=True)
-    if res.stderr.strip():
+    if res.returncode != 0 and res.stderr.strip():
         print(res.stderr[-1500:], flush=True)
     agent_log = sample_out / "agent.log"
     if agent_log.is_file() and agent_log.read_text(errors="replace").strip():
         _log("sample agent.log tail:\n" + agent_log.read_text(errors="replace")[-1200:].strip())
     _copy_artifacts(sample_out, WORKING_DIR / "sample_results", skip_exts={".webm"})
     _summarize_step_telemetry("Kaggle Sample-Game VLM & Cadence Telemetry", sample_out)
+
+
+def _summarize_holdout_results(holdout_dir: Path) -> None:
+    """Print an organized 14g/10g split summary + trace counters and save SUMMARY.txt."""
+    if not holdout_dir.is_dir():
+        return
+    core_14 = {
+        "boing_kat", "bridge_the_gap", "captain_katamov", "dive_and_pick", "falling_down",
+        "far_from_ground_control", "glitched_15", "lovely_drive", "pulse", "radius_raid",
+        "reverse_ground_battle", "roads", "sopwith_back", "terraform",
+    }
+    extra_10 = {
+        "backspace_figadore", "cat_out", "gauntlet_13c", "hyperspace", "junojs",
+        "lazer_car", "rainbow_dash", "starship_toggle", "stay_off_the_line", "super_section",
+    }
+    rows: list[str] = [
+        "=== Kaggle Holdout Split & Trace Summary ===",
+        f"{'game':24} {'split':5} {'stat':4} {'st':>3} {'score':>6} {'ch':>3} {'ctl':>3} {'rej':>3}  notes",
+    ]
+    s_all: list[float] = []
+    s_14: list[float] = []
+    s_10: list[float] = []
+    tot_ch = tot_ctl = tot_rej = tot_cm = 0
+
+    for fp in sorted(holdout_dir.glob("*.json")):
+        obj = json.loads(fp.read_text())
+        gid = str(obj.get("game") or obj.get("game_id") or fp.stem)
+        split = "14g" if gid in core_14 else ("10g" if gid in extra_10 else "other")
+        sc = float(obj.get("score", 0.0))
+        st = obj.get("steps", "-")
+        err_p = fp.with_suffix(".err")
+        txt = err_p.read_text(errors="replace") if err_p.is_file() else ""
+        ch = txt.count(" COACH ")
+        ctl = txt.count(" CTL_START ")
+        rej = txt.count(" CTL_REJECT ")
+        cm = txt.count("mode='coach-menu'")
+        m_c = re.search(r"t=([0-9.]+)s COACH ", txt)
+        m_w = re.findall(r"MENU on=\d+ worked=('[^']*'|None)", txt)
+        note_parts = [f"c@{m_c.group(1)}s" if m_c else "no_coach"]
+        if m_w:
+            note_parts.append(f"start={m_w[-1]}")
+        if cm:
+            note_parts.append(f"cm={cm}")
+        tot_ch += ch
+        tot_ctl += ctl
+        tot_rej += rej
+        tot_cm += cm
+        s_all.append(sc)
+        if split == "14g":
+            s_14.append(sc)
+        elif split == "10g":
+            s_10.append(sc)
+        rows.append(
+            f"{gid:24} {split:5} {str(obj.get('status', '?'))[:4]:4} {str(st):>3} "
+            f"{sc:6.3f} {ch:3d} {ctl:3d} {rej:3d}  {' '.join(note_parts)}"
+        )
+
+    def _mean(xs: list[float]) -> str:
+        if not xs:
+            return "n/a"
+        return f"{sum(xs) / len(xs):.4f} ({sum(1 for x in xs if x > 0)}/{len(xs)} nz)"
+
+    rows.append("--- Totals ---")
+    rows.append(f"  Overall JSON : {_mean(s_all)}")
+    if s_14:
+        rows.append(f"  Core 14g     : {_mean(s_14)}")
+    if s_10:
+        rows.append(f"  Extra 10g    : {_mean(s_10)}")
+    rows.append(f"  Telemetry    : COACH={tot_ch} | CTL_START={tot_ctl} | CTL_REJECT={tot_rej} | coach-menu={tot_cm}")
+    summary = "\n".join(rows)
+    print("\n" + summary, flush=True)
+    (holdout_dir / "SUMMARY.txt").write_text(summary + "\n")
 
 
 def _copy_artifacts(src_dir: Path, dst_dir: Path, *, skip_exts: set[str] | None = None) -> None:
@@ -1042,6 +1114,13 @@ def _summarize_step_telemetry(title: str, run_root: Path) -> None:
                 lag1_str = f"{100.0 * int((cad.get('lag') or {}).get('1', 0)) / rep:.1f}%"
             except Exception:
                 pass
+        if not vlm_lats and len(modes) == 1 and "?" in modes:
+            print(
+                f"{sp.parent.name:18} steps={total:3d} lag1={lag1_str:>6} solver=sample "
+                f"ref={refused} rEsc={bad_keys} errs={sorted(errs)[:2]}",
+                flush=True,
+            )
+            continue
         print(
             f"{sp.parent.name:18} steps={total:3d} lag1={lag1_str:>6} vlm={last_vlm:>7} "
             f"lat={p50:.2f}/{p95:.2f}s diff={mean_diff:.2f} ref={refused} rEsc={bad_keys} "

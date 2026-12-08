@@ -1,4 +1,4 @@
-"""Unit tests for v78 StartStepAgent / QwenAgent / o1 fixes on ozertuu_core."""
+"""Unit tests for StartStepAgent / QwenAgent / o1 core engine fixes."""
 from __future__ import annotations
 
 import io
@@ -138,7 +138,7 @@ def test_v78_menu_flicker_hysteresis_and_worked_validation():
 
 
 def test_v78_start_step_yields_when_coach_reads_playing_and_reengages_on_gameover(monkeypatch):
-    from gga_agent import ozertuu_core as oc
+    from gga_agent import core_engine as oc
 
     monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
     monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
@@ -194,7 +194,7 @@ def test_v78_start_step_yields_when_coach_reads_playing_and_reengages_on_gameove
 
 
 def test_v80_controller_protected_on_menu_overlap(monkeypatch):
-    from gga_agent import ozertuu_core as oc
+    from gga_agent import core_engine as oc
 
     monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
     monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "hold d")
@@ -218,7 +218,7 @@ def test_v80_controller_protected_on_menu_overlap(monkeypatch):
 
 
 def test_v78_polarity_flip_does_not_kill_controller(monkeypatch):
-    from gga_agent import ozertuu_core as oc
+    from gga_agent import core_engine as oc
 
     monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
     monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
@@ -245,7 +245,7 @@ def test_v78_polarity_flip_does_not_kill_controller(monkeypatch):
 
 
 def test_v78_turn_hold_exits_on_sustained_live_motion(monkeypatch):
-    from gga_agent import ozertuu_core as oc
+    from gga_agent import core_engine as oc
 
     monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
     monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
@@ -290,7 +290,7 @@ def test_v78_turn_hold_exits_on_sustained_live_motion(monkeypatch):
 
 
 def test_v78_ctl_compile_indented_import_and_timings():
-    from gga_agent import ozertuu_core as oc
+    from gga_agent import core_engine as oc
 
     fn, err = oc.ctl_compile("def control(s):\n    import math\n    return 'hold ArrowRight'\n")
     assert fn is not None and err == ""
@@ -333,7 +333,7 @@ def test_v78_ctl_compile_indented_import_and_timings():
 
 
 def test_v92_menu_blocks_ctl_and_empty_keep_survives_5s(monkeypatch):
-    from gga_agent import ozertuu_core as oc
+    from gga_agent import core_engine as oc
 
     monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
     monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
@@ -382,7 +382,7 @@ def test_v92_menu_blocks_ctl_and_empty_keep_survives_5s(monkeypatch):
 
 def test_v78_entrypoint_agent_sample_and_unseen_routing(monkeypatch):
     import agent as entry_agent
-    from gga_agent import ozertuu_core as oc
+    from gga_agent import core_engine as oc
 
     monkeypatch.setattr(oc.MANAGER, "ready", lambda: False)
     ag = entry_agent.Agent()
@@ -401,7 +401,7 @@ def test_v78_mock_http_sglang_end_to_end(monkeypatch):
     import time as _time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    from gga_agent import ozertuu_core as oc
+    from gga_agent import core_engine as oc
 
     seen = {"coach": 0, "actor": 0, "warmup": 0, "preserve": []}
 

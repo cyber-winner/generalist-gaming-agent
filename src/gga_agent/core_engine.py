@@ -1859,7 +1859,8 @@ class QwenAgent:
 
     def _new_game(self):
         self.game_epoch = getattr(self, 'game_epoch', 0) + 1
-        print('coach thinking so far:', COACH_STATS)
+        if COACH_STATS.get('calls') or COACH_STATS.get('errors'):
+            print('coach thinking so far:', COACH_STATS)
         self.steps = 0
         self.notes = ''
         self.big_before = None
