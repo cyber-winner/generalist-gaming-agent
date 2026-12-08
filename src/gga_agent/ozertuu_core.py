@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v93."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v94."""
 import os
 import sys
 import time
@@ -80,8 +80,8 @@ class CoachConvo:
 class FlashNextBackend:
     """Qwen3.8-Flash-Next (125B MoE, 6B active) behind SGLang's OpenAI-compatible API; thinking off, greedy."""
     name = 'flashnext'
-    # 6B active params + MTP drafting -> paced 0.25s actor loop matching kindasomethin 0.415 so Coach shares GPU cleanly
-    timing = dict(ACT_SECONDS=0.25, PLAN_SECONDS=2.5, PLAN_EVERY_S=15.0, PLAN_MIN_GAP_S=6.0,
+    # 6B active params + MTP drafting -> far faster replies than a dense 31B: no artificial actor sleep (v82 0.400 LB)
+    timing = dict(ACT_SECONDS=0.0, PLAN_SECONDS=2.5, PLAN_EVERY_S=15.0, PLAN_MIN_GAP_S=6.0,
                   ACT_MAX_TOKENS=56, PLAN_MAX_TOKENS=1000)
 
     def __init__(self, url, model):
@@ -1240,7 +1240,7 @@ TRAIL_HOLD_MS = 1600     # a final open-ended hold lasts this long (covers the n
 MAX_PROGRAM_MS = 5000
 IMG_SIDE = 1024          # screenshot long side handed to the processor
 FROZEN_EPS = 0.004       # mean |diff| (0..1) under which the screen counts as unchanged
-BIG_CHANGE = 0.22        # scene change (level / game over / menu) -> re-plan
+BIG_CHANGE = 0.28        # scene change (level / game over / menu) -> re-plan
 UNSTICK_AFTER = 6        # frozen replies before scripted probes are interleaved
 GRID_OVERLAY = True      # faint 0-999 axis grid drawn on the screenshot (axis-grid grounding scaffold)
 
@@ -1312,6 +1312,8 @@ SYSTEM_PLAN = (SYSTEM_PLAN.replace('\nReply in exactly this format', CTL_COACH +
                + '\nCODE: none, keep, or a controller in a ```python block (fast real-time games only)')
 _TB_TIP = '''
 TURN-BASED / GRID GAMES: read the HUD first (battery, energy, steps, health, floor, score) and plan a route to the goal, exit or next pickup before moving. Never walk into walls, and never repeat a move that changed nothing: try another direction or key instead. Prefer moves that make progress (new tiles, next floor, score up).'''
+SYSTEM_ACT = SYSTEM_ACT + _TB_TIP
+SYSTEM_PLAN = SYSTEM_PLAN + _TB_TIP
 
 # ---- key normalisation -------------------------------------------------------------------------------
 _ALIAS = {
@@ -1827,8 +1829,8 @@ def content_box(frame):
     return (cols[0] * sx, rows[0] * sy, (cols[-1] + 1) * sx, (rows[-1] + 1) * sy)
 
 
-TURN_SETTLE_S = 1.2       # turns mode: after the coach's move has played, wait this long, then for a still
-TURN_SETTLE_MAX_S = 4.0   # screen (3 grid points) or this much longer, before asking the coach again
+TURN_SETTLE_S = 0.8       # turns mode: after the coach's move has played, wait this long, then for a still
+TURN_SETTLE_MAX_S = 3.0   # screen (3 grid points) or this much longer, before asking the coach again
 TURN_QUIET_S = 3.0        # motion later than this after a move, with no input, means the game is live
 TURN_LIVE_EPS = 0.008     # ... when the screen changes by more than this (mean |diff|, 0..1)
 
@@ -1973,8 +1975,10 @@ class QwenAgent:
             self.seq_refusals = 0
 
         self._update_crop(frame, W, H)
-        if scene_delta > BIG_CHANGE and self.frames and self.steps > 2:
-            self.big_before = (self.frames[-1][0], self.frames[-1][1], el)   # the screen just before a scene change
+        if scene_delta > BIG_CHANGE:
+            self.coach_reply_can_act = False
+            if self.frames and self.steps > 2:
+                self.big_before = (self.frames[-1][0], self.frames[-1][1], el)   # the screen just before a scene change
         self.frames.append((el, obs.image))
         try:
             held = ran['cmd'] if ran is not None and el - ran['t'] < 2.0 else None
@@ -2442,6 +2446,10 @@ class QwenAgent:
             return
         code = ctl_source(rest)
         fn, err = ctl_compile(code)
+        if fn is not None and (self.ctl is None or self.ctl.src != code):
+            t_err = ctl_trial(fn, code, list(self.ctl_samples), self.ctl_track)
+            if t_err:
+                fn, err = None, t_err
         if fn is None:
             self.ctl_note = f'your last controller was rejected: {err}'
             self.ctl_events.append(f'reject {el:.1f}s: {err}\n{code[:1500]}')

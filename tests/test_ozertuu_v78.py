@@ -298,13 +298,13 @@ def test_v78_ctl_compile_indented_import_and_timings():
     fn2, err2 = oc.ctl_compile("def control(s):\n    if s.t < 1:\n        import math\n    return 'wait 100'\n")
     assert fn2 is not None and err2 == ""
 
-    assert oc.FlashNextBackend.timing["ACT_SECONDS"] == 0.25
+    assert oc.FlashNextBackend.timing["ACT_SECONDS"] == 0.0
     assert oc.FlashNextBackend.timing["PLAN_EVERY_S"] == 15.0
     assert oc.PROBE_OPEN_S == 15.0
-    assert oc.BIG_CHANGE == 0.22
-    assert oc.TURN_SETTLE_S == 1.2
-    assert oc.TURN_SETTLE_MAX_S == 4.0
-    assert oc._TB_TIP not in oc.SYSTEM_ACT and oc._TB_TIP not in oc.SYSTEM_PLAN
+    assert oc.BIG_CHANGE == 0.28
+    assert oc.TURN_SETTLE_S == 0.8
+    assert oc.TURN_SETTLE_MAX_S == 3.0
+    assert oc._TB_TIP in oc.SYSTEM_ACT and oc._TB_TIP in oc.SYSTEM_PLAN
     assert "<350 words" not in oc.SYSTEM_PLAN
     assert oc.COACH_THINK == 2000
     assert oc.FlashNextBackend.timing["PLAN_MAX_TOKENS"] == 1000
