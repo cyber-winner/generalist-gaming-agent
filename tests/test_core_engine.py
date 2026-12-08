@@ -298,16 +298,17 @@ def test_v78_ctl_compile_indented_import_and_timings():
     fn2, err2 = oc.ctl_compile("def control(s):\n    if s.t < 1:\n        import math\n    return 'wait 100'\n")
     assert fn2 is not None and err2 == ""
 
-    assert oc.FlashNextBackend.timing["ACT_SECONDS"] == 0.25
+    assert oc.FlashNextBackend.timing["ACT_SECONDS"] == 0.0
     assert oc.FlashNextBackend.timing["PLAN_EVERY_S"] == 15.0
     assert oc.PROBE_OPEN_S == 15.0
-    assert oc.BIG_CHANGE == 0.22
+    assert oc.BIG_CHANGE == 0.28
     assert oc.TURN_SETTLE_S == 0.8
     assert oc.TURN_SETTLE_MAX_S == 3.0
     assert oc._TB_TIP in oc.SYSTEM_ACT and oc._TB_TIP in oc.SYSTEM_PLAN
     assert "<350 words" not in oc.SYSTEM_PLAN
     assert oc.COACH_THINK == 2000
-    assert oc.COACH_THINK_FAST == 1300
+    assert oc.V34_COACH_CACHE_FB is True
+    assert oc.V34_DRAG_FIX is True
     assert oc.FlashNextBackend.timing["PLAN_MAX_TOKENS"] == 1000
     assert oc.CONVO_TRIM_AT == 44000
     assert oc.CONVO_KEEP_PAIRS == 3
@@ -489,48 +490,97 @@ def test_v78_mock_http_sglang_end_to_end(monkeypatch):
         srv.server_close()
 
 
-def test_v95_routine_turn_uses_fast_think_budget(monkeypatch):
+def test_v96_lead_blob_and_protocol_drag_scroll_and_cache_fb(monkeypatch):
     from gga_agent import core_engine as oc
+    from gga.protocol import tools as proto_tools
 
-    qa = oc.QwenAgent()
-    img = _solid_jpeg((20, 40, 60))
-    qa.frames.append((1.0, img))
-    qa.frames.append((2.0, img))
-    qa.prev_small = oc._small(Image.open(io.BytesIO(img)))
+    # 1) s.lead() returns a Blob supporting both .x/.y attribute access and tuple unpacking
+    arr = np.zeros((16, 16, 3), dtype=np.uint8)
+    tr = oc.CtlTracker()
+    blob = oc.Blob(250, 400, 20, 20, 40, 240, 390, 260, 410, 240, 50, 50, False)
+    tr.tracks = [{"seen": 2.0, "x": 250, "y": 400, "rgb": (240, 50, 50), "velocity": (100.0, -50.0), "blob": blob, "n": 40, "hist": []}]
+    tr.t = 2.0
+    tr.view = arr
+    st = oc.CtlState(arr, None, {}, 2.0, 1, None, tracker=tr)
+    p = st.lead(blob, 0.2)
+    assert isinstance(p, oc.Blob)
+    assert p.x == 270 and p.y == 390
+    px, py = p
+    assert (px, py) == (270, 390)
+    assert p[0] == 270 and p[1] == 390
 
-    # Turn 1 (convo.turns == 0) always keeps None -> full COACH_THINK (2000)
-    req1 = qa._plan_request({"description": "Turn puzzle"}, 2.0, None)
-    assert req1[6] is None
+    # 2) Compiler.single emits drag matching competition protocol ['x', 'y', 'x2', 'y2'] and drops dy==0 scroll
+    comp = oc.Compiler(800, 600, oc.ToolTable(proto_tools(800, 600)), (100, 100))
+    drag_act = comp.single({"op": "drag", "xy": (100, 200), "xy2": (500, 600)})
+    assert drag_act is not None and drag_act.tool == "drag"
+    assert {"x", "y", "x2", "y2"} <= set(drag_act.params)
+    assert "x1" not in drag_act.params and "y1" not in drag_act.params
+    assert comp.single({"op": "scroll", "xy": (500, 500), "dy": 0}) is None
+    scr_act = comp.single({"op": "scroll", "xy": (500, 500), "dy": 240})
+    assert scr_act is not None and scr_act.tool == "scroll" and scr_act.params["dy"] == 240
+    # Smooth drag segmentation in sequence (V34_DRAG_FIX)
+    seq_act = comp.sequence([{"op": "drag", "xy": (50, 50), "xy2": (750, 550)}])
+    assert seq_act.tool == "sequence" and len(seq_act.params["steps"]) >= 12
 
-    # Steady-state routine turn after Coach already answered uses COACH_THINK_FAST (1300)
-    qa.convo.turns = 1
-    qa.turn_hold = True
-    qa.turn_moves = 1
-    qa.turn_live = 0.0
-    req2 = qa._plan_request({"description": "Turn puzzle"}, 5.0, None)
-    assert req2[6] == oc.COACH_THINK_FAST
-
-    # Scene change (big_before newer than plan_t) restores full COACH_THINK (None)
-    qa.plan_t = 3.0
-    qa.big_before = (2.5, img, 4.0)
-    req3 = qa._plan_request({"description": "Turn puzzle"}, 6.0, None)
-    assert req3[6] is None
-
-    # Active warning/freeze also restores full COACH_THINK (None)
-    qa.frozen = 3
-    req4 = qa._plan_request({"description": "Turn puzzle"}, 8.0, None)
-    assert req4[6] is None
-
-    # Verify FlashNextBackend passes budget -> max_tokens and uses 150s timeout in _converse / _think_plan
+    # 3) V34_COACH_CACHE_FB appends [user, partial, follow] keeping vision KV prefix intact
     be = oc.FlashNextBackend("http://127.0.0.1:1", "flashnext")
-    seen_calls = []
+    calls = []
 
     def fake_post_full(body, timeout):
-        seen_calls.append((body["max_tokens"], timeout))
-        return ({"message": {"content": "SCREEN: board\nACT: click 100 100", "reasoning_content": "ok"}}, {"prompt_tokens": 10, "completion_tokens": 5})
+        calls.append((len(body["messages"]), body["messages"][-1]["role"], body["chat_template_kwargs"]["enable_thinking"]))
+        if len(calls) == 1:
+            return ({"message": {"content": "", "reasoning_content": "partial trace"}, "finish_reason": "length"}, {"prompt_tokens": 50, "completion_tokens": 100})
+        return ({"message": {"content": "SCREEN: arena\nACT: tap Space"}, "finish_reason": "stop"}, {"prompt_tokens": 60, "completion_tokens": 12})
 
     monkeypatch.setattr(be, "_post_full", fake_post_full)
-    be.generate(*req1)
-    be.generate(*req2)
-    assert seen_calls == [(3000, 150), (2300, 150)]
+    convo = oc.CoachConvo()
+    out = be.generate("sys", [Image.new("RGB", (64, 64), (10, 20, 30))], "initial prompt", "SCREEN:", 1000, "plan", None, convo)
+    assert "SCREEN: arena" in out
+    assert calls == [(2, "user", True), (4, "user", False)]
+
+
+def test_v96_on_reload_stale_scene_markdown_advice_and_bare_ctl():
+    from gga_agent import core_engine as oc
+
+    ag = oc.Agent()
+    img = _solid_jpeg((20, 30, 40), (80, 60, 220, 120, (240, 200, 50)))
+    ag.step(_obs(5.0, img), _tools())
+    ag.gemma.notes = "SCREEN: space arena\nLEARNED: W shoots"
+    ag.gemma.convo.turns = 2
+    ag.gemma.convo.messages = [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}]
+    ag.gemma.pending_plan = ("fut", ag.gemma.game_epoch)
+
+    # Same-game reload preserves CoachConvo and LEARNED notes while clearing transient pending/ctl state
+    ag.step(_obs(5.2, img, last_action={"ok": False, "dropped": [{"code": "reload"}]}), _tools())
+    assert ag.gemma.convo.turns == 2
+    assert "W shoots" in ag.gemma.notes
+    assert ag.gemma.pending_plan is None
+
+    # Markdown bullets/bold & bare def control(s) without CODE: header both parse cleanly
+    sample_out = "- **screen**: **Active wave**\n* **learned**: Move left/right\n```python\ndef control(s):\n    return 'tap Space'\n```"
+    ag.gemma.last_elapsed = 6.0
+    ag.gemma._read_advice(sample_out, 6.0, allow_actions=True, asked_t=5.5)
+    assert "**Active wave**" in ag.gemma.notes
+    assert ag.gemma.ctl is not None and ag.gemma.ctl.on
+
+    # BIG_CHANGE while a plan is pending marks plan_stale_scene=True without wiping state
+    from concurrent.futures import Future
+    fut = Future()
+    fut.set_result("SCREEN: new stage\nACT: wait 100")
+    ag.gemma.pending_plan = (fut, ag.gemma.game_epoch)
+    ag.gemma.plan_t = 11.5
+    old_ready = oc.MANAGER.ready
+    old_avail = oc.BACKGROUND_COACH.available
+    old_gen = oc.MANAGER.generate
+    try:
+        oc.MANAGER.ready = lambda: True
+        oc.BACKGROUND_COACH.available = lambda: False
+        oc.MANAGER.generate = lambda *a, **k: "wait 100"
+        new_scene = _solid_jpeg((30, 210, 40), (0, 0, 320, 90, (220, 30, 210)))
+        ag.gemma._step(_obs(12.0, new_scene), _tools())
+    finally:
+        oc.MANAGER.ready = old_ready
+        oc.BACKGROUND_COACH.available = old_avail
+        oc.MANAGER.generate = old_gen
+    assert ag.gemma.plan_stale_scene is True
 

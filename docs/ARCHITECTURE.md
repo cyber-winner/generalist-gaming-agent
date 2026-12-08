@@ -34,14 +34,14 @@ flowchart TD
 
 ## Key Tunables in `src/gga_agent/core_engine.py`
 
-Measured across `v78`–`v95` Kaggle experiments (current `v95` values):
+Measured across `v78`–`v96` Kaggle experiments (current `v96` values):
 
-| Constant / Parameter | `v95` Value | Role & Empirically Measured Effect |
+| Constant / Parameter | `v96` Value | Role & Empirically Measured Effect |
 | :--- | :--- | :--- |
-| `FlashNextBackend.timing["ACT_SECONDS"]` | `0.25` | Sync actor pacing freeing Coach GPU bandwidth (`+47%` Coach replies in `v93` -> `0.380` LB vs `v94` `0.372`). |
-| `COACH_THINK` / `COACH_THINK_FAST` / `PLAN_MAX_TOKENS` | `2000` / `1300` / `1000` | Full reasoning headroom on Turn 1, scene transitions, and live play; `1300` only for steady-state routine follow-up turns. |
+| `FlashNextBackend.timing["ACT_SECONDS"]` | `0.0` | Unthrottled actor reaction cadence (`0.25` in `v83`/`v95` cut Extra `10g` `0.5097 -> 0.3407` with zero Coach gain). |
+| `COACH_THINK` / `PLAN_MAX_TOKENS` | `2000` / `1000` | Full unconstrained Coach reasoning with `150/60s` HTTP timeouts and `V34_COACH_CACHE_FB` KV-preserving retries. |
 | `PROBE_OPEN_S` | `15.0` | Seconds `StartStepAgent` may probe opening menus/loading screens before yielding fully. |
-| `BIG_CHANGE` | `0.22` | Scene change threshold (using polarity-flip safe `min(delta, inv_delta)`) resetting `CtlTracker` & `coach_reply_can_act`. |
+| `BIG_CHANGE` | `0.28` | Scene change threshold (using polarity-flip safe `min(delta, inv_delta)`) resetting `CtlTracker`, `coach_reply_can_act`, and triggering `plan_stale_scene`. |
 | `TURN_SETTLE_S` / `TURN_SETTLE_MAX_S` | `0.8` / `3.0` | Settle window in `MODE: turns`; exits early once post-`TURN_QUIET_S` mean diff exceeds `TURN_LIVE_EPS = 0.008` or screen hits `MENU_SCREEN_RE`. |
 | `_TB_TIP` | Appended to `SYSTEM_ACT` & `SYSTEM_PLAN` | Turn-based/grid HUD planning cue (removing it in `v92`/`v93` dropped `14g` sharply). |
 

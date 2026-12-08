@@ -77,19 +77,15 @@ Track **four metrics together** (not just overall mean, because `v82` `0.400 LB`
 3. **`COACH` & `CTL_START` / `CTL_REJECT` Counts** in `runs/<run>/holdout_results/*.err` (`CTL_REJECT` must stay `0`).
 4. **Trace Inspection on `0.000` Games** (`cat runs/<run>/holdout_results/<game>.err`).
 
-## 4. Current Open Bottlenecks (`v94` Trace Diagnosis -> `v95` Ideas)
+## 4. Open Bottlenecks & Verified Lessons (`v95` -> `v96`)
 
-Inspecting `runs/kaggle_v94_ozertuu_fixes/holdout_results/*.err` surfaced 4 concrete, generalizable failures to tackle next:
-
-1. **Coach Starvation (`COACH = 0` on `16/24` holdout games):**
-   - Total Coach completions dropped to `15` across `24` games (`bridge_the_gap` got first Coach at `t=26.2s`, `gauntlet_13c` got first Coach + `CTL_START` at `t=28.4s` leaving only `1.6s`, while `dive_and_pick` and `hyperspace` had `COACH = 0`).
-   - Continuous `ACT_SECONDS = 0.0` Actor calls (`~0.44s` each) compete on the single GPU against `COACH_THINK = 2000` after `PROBE_OPEN_S = 15s`. Finding a way to give Coach earlier GPU headroom *without* crippling Actor responsiveness (`v93` tests `ACT_SECONDS = 0.25`) or compressing Coach prompts (`<350 words` hurt `v84`/`v85`) is the highest-leverage experiment.
-2. **Menu Exit Suppressed by `allow_actions` (`sopwith_back = 0.000`):**
-   - At `t=8.0s`, Coach explicitly identified `'Title/menu screen...'` and recommended `ACT: click 143 485`, yet Actor kept playing keyboard holds.
-   - Check why [`_read_advice`](../src/gga_agent/core_engine.py#L2343-L2350) gates `coach_menu_ops` inside `if allow_actions:` when `scene_delta > BIG_CHANGE` can clear `coach_reply_can_act`.
-3. **Exhausted Start Probes (`hyperspace = 0.000`):**
-   - `StartStepAgent` exhausted `PROBE_OPEN_S = 15s` on center vertical clicks (`worked=None`), then handed off to blind center clicks with `COACH = 0`.
-4. **Stagnant Loop Controller (`terraform = 0.000` with `COACH = 3`, `CTL = 1`):**
-   - Controller repeated `[ctl] tap ArrowLeft` while `"Ready"` overlaid the planet and score stayed `Habitability 0%` for 9+ seconds. General controller stagnation / score-stuck detection or varied probe triggers could break loops without hardcoded game logic.
+1. **Never throttle `ACT_SECONDS` (`0.25` hurt `v83`, `v93`, and `v95`):**
+   - `v95` tested `ACT_SECONDS=0.25`, `BIG_CHANGE=0.22`, and `COACH_THINK_FAST=1300` on top of `v94`. `COACH` stayed identical (`18 == 18`), while `Extra 10g` dropped **`0.5097 -> 0.3407`** (`rainbow_dash 1.0 -> 0.0`, `stay_off_the_line 1.0 -> 0.202`). Keeping `ACT_SECONDS=0.0`, `BIG_CHANGE=0.28`, and `COACH_THINK=2000` is strictly required.
+2. **Resolved in `v96` Code & Protocol Fixes:**
+   - `s.lead()` now returns `Blob` (`Point`) instead of raw `tuple`, fixing `terraform` `CTL_REJECT=1` (`AttributeError: 'tuple' object has no attribute 'x'`) seen in `v95`.
+   - `Compiler.single` `drag`/`scroll` schemas now match `competition/gga/protocol.py` (`['x', 'y', 'x2', 'y2']`, non-zero `dy`) with smooth `V34_DRAG_FIX` segment scaling.
+   - `V34_COACH_CACHE_FB` preserves SGLang's vision KV prefix on fallback retries; `plan_stale_scene` triggers immediate re-plan after `BIG_CHANGE` invalidation; `on_reload` preserves `LEARNED` notes & `CoachConvo` across reloads (keep `GGA_ENABLE_SAMPLE_SMOKE=1` on by default so sample solver verification stays logged).
+3. **Remaining Open Frontier Targets (`v96+`):**
+   - Exhausted opening `StartStepAgent` probes on `start=None` (`o1_agent.py` exemptions on `self.opening`) and zero-progress controller recovery when `SCORE:` stalls across multiple Coach replies.
 
 Remember: test **one idea at a time**, pass `pytest -q`, check **`10g`** + `COACH` telemetry, and only submit when clear gains justify spending one of our `5` daily team submissions.

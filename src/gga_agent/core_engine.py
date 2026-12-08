@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v95."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v96."""
 import os
 import sys
 import time
@@ -50,7 +50,8 @@ from PIL import Image
 
 
 COACH_THINK = 2000   # tokens of coach reasoning per call (0: thinking off; full headroom prevents length fallback double-calls)
-COACH_THINK_FAST = 1300  # steady-state follow-up turns in turn-based games keep latency lower without hurting Turn-1 analysis
+V34_COACH_CACHE_FB = True
+V34_DRAG_FIX = True
 COACH_STATS = {'calls': 0, 'fallbacks': 0, 'think_chars': 0, 'seconds': 0.0}
 
 
@@ -81,8 +82,8 @@ class CoachConvo:
 class FlashNextBackend:
     """Qwen3.8-Flash-Next (125B MoE, 6B active) behind SGLang's OpenAI-compatible API; thinking off, greedy."""
     name = 'flashnext'
-    # 6B active params + MTP drafting -> 0.25s actor pacing gives Coach GPU bandwidth (+47% Coach replies in v93)
-    timing = dict(ACT_SECONDS=0.25, PLAN_SECONDS=2.5, PLAN_EVERY_S=15.0, PLAN_MIN_GAP_S=6.0,
+    # 6B active params + MTP drafting -> no artificial actor sleep (proven best in v82 0.400 LB & v94 0.5097 10g)
+    timing = dict(ACT_SECONDS=0.0, PLAN_SECONDS=2.5, PLAN_EVERY_S=15.0, PLAN_MIN_GAP_S=6.0,
                   ACT_MAX_TOKENS=56, PLAN_MAX_TOKENS=1000)
 
     def __init__(self, url, model):
@@ -126,6 +127,10 @@ class FlashNextBackend:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read())['choices'][0]
 
+    @staticmethod
+    def _strip_think(raw):
+        return re.sub(r'(?s)<think>.*?</think>', '', (raw or '')).strip()
+
     def _think_plan(self, body, prefill, max_new, budget=None):
         t0 = time.time()
         think_toks = COACH_THINK if budget is None else int(budget)
@@ -133,17 +138,21 @@ class FlashNextBackend:
                   chat_template_kwargs={'enable_thinking': True})
         ch = self._post(tb, 150)
         msg = ch.get('message') or {}
-        out = re.sub(r'(?s)<think>.*?</think>', '', (msg.get('content') or '')).strip()
+        out = self._strip_think(msg.get('content'))
         thought = (msg.get('reasoning_content') or '').strip()
         COACH_STATS['calls'] += 1
         COACH_STATS['think_chars'] += len(thought)
         if not out or ch.get('finish_reason') == 'length' or 'SCREEN' not in out.upper():
             COACH_STATS['fallbacks'] += 1
             fb = json.loads(json.dumps(body))
+            fb.update(temperature=0.0, top_p=1.0, top_k=1, max_tokens=int(max_new),
+                      chat_template_kwargs={'enable_thinking': False})
             last = fb['messages'][1]['content'][-1]
             last['text'] = (last['text'] + '\n\nYOUR ANALYSIS SO FAR (unfinished):\n' + thought[-3000:]
                             + '\n\nNow reply in exactly the required format.')
-            out = ((self._post(fb, 60).get('message') or {}).get('content') or '').strip()
+            out2 = self._strip_think((self._post(fb, 60).get('message') or {}).get('content'))
+            if out2:
+                out = out2
         COACH_STATS['seconds'] += time.time() - t0
         if prefill and not out.lstrip().upper().startswith(prefill.rstrip(':').upper()):
             out = prefill + ' ' + out
@@ -155,6 +164,15 @@ class FlashNextBackend:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             d = json.loads(r.read())
         return d['choices'][0], d.get('usage') or {}
+
+    def _legacy_fallback_post(self, body, thought, max_new):
+        fb = json.loads(json.dumps(body))
+        fb.update(temperature=0.0, top_p=1.0, top_k=1, max_tokens=int(max_new),
+                  chat_template_kwargs={'enable_thinking': False, 'preserve_thinking': True})
+        last = fb['messages'][-1]['content'][-1]
+        last['text'] = (last['text'] + '\n\nYOUR ANALYSIS SO FAR (unfinished):\n' + thought[-3000:]
+                        + '\n\nNow reply in exactly the required format.')
+        return self._post_full(fb, 60)
 
     def _converse(self, convo, system, images, text, prefill, max_new, budget=None):
         """A coach call inside the game's conversation (STATEFUL); the turn and reply are appended to it."""
@@ -189,7 +207,7 @@ class FlashNextBackend:
             convo.tokens = 10 ** 9
             raise
         msg = ch.get('message') or {}
-        out = re.sub(r'(?s)<think>.*?</think>', '', (msg.get('content') or '')).strip()
+        out = self._strip_think(msg.get('content'))
         thought = (msg.get('reasoning_content') or '').strip()
         COACH_STATS['calls'] += 1
         COACH_STATS['think_chars'] += len(thought)
@@ -198,14 +216,29 @@ class FlashNextBackend:
         size = int(usage.get('prompt_tokens') or 0) + int(usage.get('completion_tokens') or 0)
         if not out or ch.get('finish_reason') == 'length' or 'SCREEN' not in out.upper():
             COACH_STATS['fallbacks'] += 1
-            fb = json.loads(json.dumps(body))
-            fb.update(temperature=0.0, top_p=1.0, top_k=1, max_tokens=int(max_new),
-                      chat_template_kwargs={'enable_thinking': False, 'preserve_thinking': True})
-            last = fb['messages'][-1]['content'][-1]
-            last['text'] = (last['text'] + '\n\nYOUR ANALYSIS SO FAR (unfinished):\n' + thought[-3000:]
-                            + '\n\nNow reply in exactly the required format.')
-            ch2, usage2 = self._post_full(fb, 60)
-            out = ((ch2.get('message') or {}).get('content') or '').strip()
+            if V34_COACH_CACHE_FB:
+                partial = {'role': 'assistant', 'content': out or '(thinking truncated)'}
+                if thought:
+                    if CONVO_THINK_IN_CONTENT:
+                        partial['content'] = '<think>\n' + thought[-2800:] + '\n</think>\n\n' + partial['content']
+                    else:
+                        partial['reasoning_content'] = thought[-2800:]
+                follow = {'role': 'user', 'content': 'Stop thinking and output ONLY the final formatted fields now '
+                          '(SCREEN, SCORE, LEARNED, PLAN, MODE, ACT, CODE).'}
+                fb = {'model': self.model,
+                      'messages': [{'role': 'system', 'content': system}] + convo.messages + [user, partial, follow],
+                      'temperature': 0.0, 'top_p': 1.0, 'top_k': 1, 'max_tokens': int(max_new),
+                      'skip_special_tokens': True,
+                      'chat_template_kwargs': {'enable_thinking': False, 'preserve_thinking': True}}
+                try:
+                    ch2, usage2 = self._post_full(fb, 60)
+                except Exception:
+                    ch2, usage2 = self._legacy_fallback_post(body, thought, max_new)
+            else:
+                ch2, usage2 = self._legacy_fallback_post(body, thought, max_new)
+            out2 = self._strip_think((ch2.get('message') or {}).get('content'))
+            if out2:
+                out = out2
             size = max(size, int(usage2.get('prompt_tokens') or 0) + int(usage2.get('completion_tokens') or 0))
         COACH_STATS['seconds'] += time.time() - t0
         if prefill and not out.lstrip().upper().startswith(prefill.rstrip(':').upper()):
@@ -1115,19 +1148,20 @@ def update_motion(track, blob, t, ambiguous):
 
 
 def lead(state, blob, seconds=0.2):
-    """Aim at predicted future position for moving targets; fallback to current center."""
+    """Aim at predicted future position for moving targets as a Blob/Point (supports .x/.y and unpacking)."""
     point = state._xy(blob)
     tracker = state._tracker
     if not tracker or not isinstance(blob, Blob):
-        return point
+        return _make_point(point[0], point[1])
     matches = [tr for tr in tracker.tracks
                if tr['seen'] == tracker.t and _near_rgb(tr['rgb'], blob.rgb)
                and abs(tr['x'] - blob.x) + abs(tr['y'] - blob.y) <= 14]
     if len(matches) != 1 or not matches[0].get('velocity'):
-        return point
+        return _make_point(point[0], point[1])
     dt = min(0.45, max(0.0, float(seconds)))
-    return tuple(int(_clamp(round(q + _clamp(dt * v, -100, 100)), 0, 999))
-                 for q, v in zip(point, matches[0]['velocity']))
+    px, py = (int(_clamp(round(q + _clamp(dt * v, -100, 100)), 0, 999))
+              for q, v in zip(point, matches[0]['velocity']))
+    return _make_point(px, py)
 
 
 def ctl_trial(fn, src, samples, tracker):
@@ -1243,7 +1277,7 @@ TRAIL_HOLD_MS = 1600     # a final open-ended hold lasts this long (covers the n
 MAX_PROGRAM_MS = 5000
 IMG_SIDE = 1024          # screenshot long side handed to the processor
 FROZEN_EPS = 0.004       # mean |diff| (0..1) under which the screen counts as unchanged
-BIG_CHANGE = 0.22        # scene change (level / game over / menu) -> re-plan
+BIG_CHANGE = 0.28        # scene change (level / game over / menu) -> re-plan
 UNSTICK_AFTER = 6        # frozen replies before scripted probes are interleaved
 GRID_OVERLAY = True      # faint 0-999 axis grid drawn on the screenshot (axis-grid grounding scaffold)
 
@@ -1566,10 +1600,16 @@ class Compiler:
         if o['op'] == 'drag' and t.has('drag'):
             props = t.props('drag')
             (x1, y1), (x2, y2) = self.pix(o['xy']), self.pix(o['xy2'])
+            if {'x', 'y', 'x2', 'y2'} <= props:
+                self.px, self.py = x2, y2
+                return Action('drag', {'x': x1, 'y': y1, 'x2': x2, 'y2': y2})
             if {'x1', 'y1', 'x2', 'y2'} <= props:
                 self.px, self.py = x2, y2
                 return Action('drag', {'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2})
         if o['op'] == 'scroll' and t.has('scroll'):
+            dy = int(o['dy'])
+            if dy == 0:
+                return None  # competition protocol refuses zero scrolls when dx and dy are both 0
             props = t.props('scroll')
             req = set((t.schemas.get('scroll') or {}).get('required') or ())
             x, y = self.pix(o['xy'])
@@ -1577,9 +1617,9 @@ class Compiler:
             if not props or 'x' in props:
                 p['x'], p['y'] = x, y
             if not props or 'delta_y' in props:
-                p['delta_y'] = int(o['dy'])
+                p['delta_y'] = dy
             elif 'dy' in props:
-                p['dy'] = int(o['dy'])
+                p['dy'] = dy
             if 'delta_x' in req:
                 p['delta_x'] = 0
             elif 'dx' in req:
@@ -1619,9 +1659,10 @@ class Compiler:
                 add([], [], max(40, o['ms']), self.pix(o['xy']))
             elif k == 'drag':
                 (x1, y1), (x2, y2) = self.pix(o['xy']), self.pix(o['xy2'])
+                nseg = int(_clamp(_math.hypot(x2 - x1, y2 - y1) / 35.0, 6, 16)) if V34_DRAG_FIX else 6
                 add([], [], 30, (x1, y1)); add([], ['left'], 60, (x1, y1))
-                for j in range(1, 7):
-                    add([], ['left'], 30, (x1 + (x2 - x1) * j // 6, y1 + (y2 - y1) * j // 6))
+                for j in range(1, nseg + 1):
+                    add([], ['left'], 30, (x1 + (x2 - x1) * j // nseg, y1 + (y2 - y1) * j // nseg))
                 add([], ['left'], 60, (x2, y2)); add([], [], 30)
             elif k == 'tap':
                 for _ in range(o['n']):
@@ -1879,6 +1920,8 @@ class QwenAgent:
         self.plan_t = None
         self.pending_plan = None
         self.coach_reply_can_act = False
+        self.plan_stale_scene = False
+        self._reloaded_marker = False
         self.log = deque(maxlen=8)          # {'t', 'cmd', 'change', 'active', 'key', 'ops', 'commit'}
         self.frames = deque(maxlen=48)      # (elapsed, jpeg bytes)
         self.prev_small = None
@@ -1909,6 +1952,40 @@ class QwenAgent:
         self.ctl_vnow = None                # controller view of this observation (the tracker's)
         self.ctl_samples = deque(maxlen=3)  # recent views for compile-time controller dry-run
 
+    def on_reload(self, el=0.0):
+        """Reload/relaunch within the same game: clear transient timers while keeping LEARNED notes and CoachConvo."""
+        self.pointer = None
+        self.prev_small = None
+        self.last_tool = None
+        self.run_entry = None
+        self.next_entry = None
+        self.commit_until = -1.0
+        self.last_prog_s = 0.0
+        self.turn_hold = False
+        self.turn_ops = None
+        self.turn_until = None
+        self.turn_still = 0
+        self.turn_live = 0.0
+        self.turn_live_prev = 0.0
+        self.turn_live_streak = 0
+        self.coach_reply_can_act = False
+        self.plan_stale_scene = False
+        self.coach_menu_ops = None
+        self.pending_plan = None
+        self.game_epoch = getattr(self, 'game_epoch', 0) + 1
+        self.frozen = 0
+        self.win_active = 0.0
+        self.frames.clear()
+        self.ctl_samples.clear()
+        self.big_before = None
+        self.ctl_prev = self.ctl_cur = self.ctl_vnow = None
+        self.ctl_track.reset()
+        if self.ctl is not None:
+            self._ctl_stop('reload', el)
+        self.plan_t = None
+        self.last_action = 'none'
+        self._reloaded_marker = True
+
     # -- public interface ------------------------------------------------------------------------------
     def step(self, obs, tools):
         t0 = time.time()
@@ -1929,8 +2006,12 @@ class QwenAgent:
         desc = str(info.get('description', ''))
         receipt = getattr(obs, 'last_action', None) or {}
         restarted = any(d.get('code') in ('reload', 'relaunch') for d in (receipt.get('dropped') or []))
-        if restarted or el < self.last_elapsed - 0.5 or (self.desc is not None and desc != self.desc):
+        new_game = el < self.last_elapsed - 0.5 or (self.desc is not None and desc != self.desc)
+        if new_game:
             self._new_game()
+        elif restarted and not self._reloaded_marker:
+            self.on_reload(el)
+        self._reloaded_marker = False
         self.desc = desc
         self.last_elapsed = el
         if id(tools) != self._tools_id:
@@ -1981,6 +2062,8 @@ class QwenAgent:
         self._update_crop(frame, W, H)
         if scene_delta > BIG_CHANGE:
             self.coach_reply_can_act = False
+            if self.pending_plan is not None:
+                self.plan_stale_scene = True
             if self.frames and self.steps > 2:
                 self.big_before = (self.frames[-1][0], self.frames[-1][1], el)   # the screen just before a scene change
         self.frames.append((el, obs.image))
@@ -2003,6 +2086,7 @@ class QwenAgent:
         since = None if self.plan_t is None else el - self.plan_t
         need_plan = (since is None or since >= (CTL_PLAN_EVERY_S if self.ctl is not None and self.ctl.on
                                                else T('PLAN_EVERY_S'))
+                     or self.plan_stale_scene
                      or (self.frozen >= 3 and since >= T('PLAN_MIN_GAP_S'))
                      or (scene_delta > BIG_CHANGE and since >= T('PLAN_MIN_GAP_S'))
                      or (self._looping() and since >= T('PLAN_MIN_GAP_S')))
@@ -2024,6 +2108,7 @@ class QwenAgent:
                          and (self.turn_still >= 3 or el >= self.turn_until + TURN_SETTLE_MAX_S))
         if need_plan and self.pending_plan is None and BACKGROUND_COACH.available():
             self.coach_reply_can_act = True
+            self.plan_stale_scene = False
             self.pending_plan = (BACKGROUND_COACH.start(self._plan_request(info, el, refused)), self.game_epoch)
             self.plan_t = el
 
@@ -2236,11 +2321,7 @@ class QwenAgent:
             text.append(t)
         text.append(self._ctl_brief(el))
         bb = self.big_before
-        scene_changed = bb is not None and (self.plan_t is None or bb[2] > self.plan_t)
-        routine_turn = (self.turn_hold and self.turn_moves > 0 and self.convo.turns > 0
-                        and not w and not scene_changed and self.turn_live < TURN_LIVE_EPS)
-        budget = COACH_THINK_FAST if routine_turn else None
-        if scene_changed:
+        if bb is not None and (self.plan_t is None or bb[2] > self.plan_t):
             if all(abs(t - bb[0]) > 0.5 for t, _ in imgs):
                 try:
                     imgs = [(bb[0], self._view(Image.open(io.BytesIO(bb[1])).convert('RGB')))] + imgs
@@ -2262,7 +2343,7 @@ class QwenAgent:
                         + (' Nothing changed between the last two.' if len(imgs) >= 2 else ''))
         self._convo_trim(info, el)
         return (SYSTEM_PLAN, [im for _, im in imgs], '\n'.join(text), 'SCREEN:', T('PLAN_MAX_TOKENS'), 'plan',
-                budget, self.convo)
+                None, self.convo)
 
     def _turn_advice(self, fields):
         """MODE: turns -> the coach's ACT is the only input until its next reply (turn-based games)."""
@@ -2335,9 +2416,9 @@ class QwenAgent:
     def _read_advice(self, out, el, *, allow_actions=True, asked_t=None):
         fields = {}
         for line in out.splitlines():
-            m = re.match(r'\s*(SCREEN|SCORE|LEARNED|PLAN|MODE|ACT)\s*:\s*(.*)', line)
+            m = re.match(r'^\s*(?:[-*]\s*)?\*{0,2}(SCREEN|SCORE|LEARNED|PLAN|MODE|ACT)\*{0,2}\s*:\s*(.*)', line, re.I)
             if m:
-                fields[m.group(1)] = m.group(2).strip()
+                fields[m.group(1).upper()] = m.group(2).strip()
         notes = [f'{k}: {fields[k][:JOURNAL_NOTE_MAX]}' for k in ('SCREEN', 'LEARNED', 'PLAN') if fields.get(k)]
         kept = {k: fields[k][:JOURNAL_FIELD_MAX] for k in ('SCREEN', 'SCORE', 'LEARNED', 'PLAN', 'MODE', 'ACT')
                 if fields.get(k)}
@@ -2426,9 +2507,13 @@ class QwenAgent:
     def _ctl_advice(self, out, fields=None):
         """The coach's CODE field: none / keep / a new controller (blocked when SCREEN names a menu)."""
         m = re.search(r'(?im)^[ \t*#]*CODE[ \t*]*:', out)
-        if not m:
-            return
-        rest = out[m.end():]
+        if m:
+            rest = out[m.end():]
+        else:
+            m_bare = re.search(r'(?m)^[ \t]*(?:def[ \t]+control[ \t]*\(|```(?:python|py)?[ \t]*\n[ \t]*def[ \t]+control[ \t]*\()', out)
+            if not m_bare:
+                return
+            rest = out[m_bare.start():]
         head = rest.strip().lower()
         el = self.last_elapsed
         scr = (fields or {}).get('SCREEN', '')
@@ -2515,7 +2600,7 @@ class QwenAgent:
 MODEL_AGENT = QwenAgent   # any agent with step(obs, tools), last_action, thought_s
 
 import time
-from o1_actions import starter_options
+from o1_actions import InputState, starter_options
 from o1_agent import START_PATIENCE_S, STATIC_DISTANCE, TwoTierAgent
 from o1_perception import Scene
 
@@ -2549,8 +2634,27 @@ class Agent(TwoTierAgent):
         began = time.time()
         la = getattr(obs, 'last_action', None) or {}
         restarted = any(d.get('code') in ('reload', 'relaunch') for d in (la.get('dropped') or []))
-        if restarted or obs.elapsed_s < self.last_elapsed or (obs.elapsed_s == self.last_elapsed and not la and self.steps > 0):
+        new_game = obs.elapsed_s < self.last_elapsed or (obs.elapsed_s == self.last_elapsed and not la and self.steps > 0)
+        if new_game:
             self._new_game(obs.info)
+        elif restarted:
+            self.inputs = InputState()
+            self.previous = 'none'
+            self.static_steps = 0
+            self.last_scene = None
+            self.menus = []
+            self.learned = 0
+            self.menu_now = None
+            self.opening = None
+            self.on_menu = False
+            self.off_menu_streak = 0
+            self.menu_cand_used = False
+            self.menu_since = obs.elapsed_s
+            self.start_index = 0
+            self.worked = None
+            self.last_candidate = None
+            if hasattr(self.gemma, 'on_reload'):
+                self.gemma.on_reload(obs.elapsed_s)
         self.last_elapsed = obs.elapsed_s
         self.steps += 1
         scene = Scene(obs.image)
