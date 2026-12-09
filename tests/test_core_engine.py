@@ -606,3 +606,52 @@ def test_v101_convo_44k_screen_is_menu_and_flash_ctl_resume(monkeypatch):
     assert ag.ctl is not None and ag.ctl.on
     assert any("auto-resume" in ev for ev in ag.ctl_events)
 
+
+def test_v102_open_probe_limit_and_known_retry(monkeypatch):
+    from gga_agent import core_engine as oc
+
+    # 1) Candidate-scaled opening limit frees small-candidate games at 4.0s while covering 13 click candidates (~9.1s)
+    assert oc._open_probe_limit([]) == 4.0
+    assert oc._open_probe_limit(["a", "b"]) == 4.0
+    assert abs(oc._open_probe_limit(list(range(13))) - 9.1) < 1e-6
+
+    # 2) Known-menu Game Over past open_probe_s: clicks proven self.worked ONCE after static_steps>=2, then stops blocking VLM
+    ag = oc.Agent()
+    menu_im = _solid_jpeg((15, 15, 35), (80, 70, 240, 110, (240, 220, 60)))
+    play_im = _solid_jpeg((60, 140, 220), (140, 90, 200, 150, (255, 80, 40)))
+    tools = _tools()
+
+    # Step through opening menu -> exit to play screen -> set self.worked
+    ag.step(_obs(0.2, menu_im), tools)
+    a_start = ag.step(_obs(0.4, menu_im), tools)
+    assert a_start.tool != "skip"
+    assert ag.worked is None
+    # Two off-menu frames clear on_menu and record self.worked
+    ag.step(_obs(0.6, play_im), tools)
+    ag.step(_obs(0.8, play_im), tools)
+    assert ag.worked is not None and not ag.on_menu
+
+    # Mock VLM to detect if StartStepAgent hands off instead of looping
+    vlm_calls = []
+    monkeypatch.setattr(ag.gemma, "step", lambda o, t: (vlm_calls.append(o.elapsed_s), oc.Action("skip"))[1])
+    ag.gemma.notes = "SCREEN: Active rainbow track gameplay"
+
+    # Past open_probe_s (e.g. t=24.4s), returning to Game Over menu waits until static_steps >= 2 & >=0.4s
+    ag.step(_obs(24.4, menu_im), tools)  # static_steps = 0, el-menu_since = 0.0 -> falls through to gemma
+    assert ag.on_menu and ag.start_index == 0
+    ag.step(_obs(24.6, menu_im), tools)  # static_steps = 1, el-menu_since = 0.2 -> falls through to gemma
+    assert len(vlm_calls) == 2
+
+    # At t=24.8s..25.0s (static_steps >= 2, >=0.4s on menu), known_retry fires self.worked ONCE
+    fired = []
+    for t in (24.8, 25.0):
+        act = ag.step(_obs(t, menu_im), tools)
+        if ag.previous == ag.worked.label and act.tool != "skip":
+            fired.append(t)
+    assert len(fired) == 1 and ag.start_index == 1
+
+    # Subsequent steps while still on menu (start_index=1) hand back to VLM cleanly without looping
+    vlm_before = len(vlm_calls)
+    ag.step(_obs(25.2, menu_im), tools)
+    assert len(vlm_calls) == vlm_before + 1
+

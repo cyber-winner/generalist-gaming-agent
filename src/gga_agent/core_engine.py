@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v101."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v102."""
 import os
 import sys
 import time
@@ -1271,6 +1271,11 @@ def coach_reads_menu(notes):
     """The coach's latest SCREEN line names a screen that waits for a start / continue input."""
     screen = next((l for l in (notes or '').splitlines() if l.upper().startswith('SCREEN')), '')
     return _screen_is_menu(screen)
+
+
+def _open_probe_limit(candidates):
+    """Cap initial menu probing proportionally to candidate count (4.0s min for keys, up to PROBE_OPEN_S)."""
+    return min(PROBE_OPEN_S, max(4.0, 0.7 * max(1, len(candidates or ()))))
 
 
 CTL_COACH = "\nFast real-time games (shooters, dodging, racing / steering, paddle and ball, runners, flyers): your replies come every few seconds and the player's every half second, too slow to react. There, write CODE: a Python controller that runs every 0.2 s between replies and plays from the pixels. control(s) returns one line of commands (as above, 0-999 grid), '' to keep the current input, or 'DONE' to hand back. Return the whole input state every call, keys, pointer and fire together (hold ArrowLeft+Space; hold w+Mouse 610 340; wait 100 releases everything).\n  s.me() -> the player once its motion has followed your movement keys (COLOURS says so); None while unsure (often): then find it by colour\n  s.find((r, g, b), tol=30) -> blobs of that colour, largest first; blob.x, blob.y = centre, blob.w, blob.h = size, blob.n = pixels, blob.rgb = mean colour, blob.static = unchanged for 5 s (HUD text, labels, walls)\n  s.moving() -> blobs that changed since the last call;  s.nearest(blobs, x, y) -> the closest blob or None;  s.lead(blob, 0.2) -> predicted (x, y) ahead of moving blob\n  s.dist(a, b) -> distance of blobs or (x, y) points;  s.mem -> dict kept between calls;  s.t -> seconds running;  math, random\nUse s.me() when COLOURS names the player, else its colour; if you cannot find it, fire or keep still rather than hold one direction (that pins it in a corner). Skip static blobs when looking for enemies or targets. Take colours from COLOURS (approximate: tol 30-60). No imports, no while loops, no comments; keep it short. CONTROLLER shows what each s.find / s.moving found in the recent calls and the commands sent: fix a colour that finds nothing or the wrong objects. Example (aim at the nearest red enemy and fire, keep a distance):\ndef control(s):\n    p = s.me() or s.nearest(s.find((240, 240, 240)), 500, 500)\n    foes = [f for f in s.find((200, 40, 40), tol=50) if not f.static]\n    if not p or not foes:\n        return 'hold Mouse 500 500'\n    f = s.nearest(foes, p.x, p.y)\n    away = 'a' if f.x > p.x else 'd'\n    return f'hold {away}+Mouse {f.x} {f.y}'\nPaddle / catcher / steering: move toward the target's x (or the track's centre): 'hold ArrowLeft' when it is left of you, 'hold ArrowRight' when right, '' when close.\nCODE: keep keeps the running controller (and resumes it after a pause), CODE: none stops it. Menus, puzzles that need thought, idle / clicker and management games: CODE: none (2048-like merge puzzles are the exception: a controller cycling the keys plays them fast).\n"
@@ -2642,16 +2647,26 @@ class Agent(TwoTierAgent):
         notes_t = float(getattr(self.gemma, 'notes_asked_t', -1.0))
         coach_known = bool(notes)
         coach_menu = coach_reads_menu(notes)
+        open_probe_s = _open_probe_limit(self.candidates)
+        known_retry = (
+            self.on_menu
+            and self.worked is not None
+            and self.static_steps >= 2
+            and self.start_index == 0
+            and 0.4 <= (obs.elapsed_s - self.menu_since) < 3.0
+        )
         if ctl_running:
             wants_menu = False
-        elif obs.elapsed_s <= PROBE_OPEN_S:
-            wants_menu = (not coach_known) or (notes_t < self.menu_since) or coach_menu or (getattr(self.gemma, 'frozen', 0) >= 15)
+        elif coach_menu or known_retry:
+            wants_menu = True
+        elif obs.elapsed_s <= open_probe_s:
+            wants_menu = (not coach_known) or (notes_t < self.menu_since) or (getattr(self.gemma, 'frozen', 0) >= 15)
         else:
-            wants_menu = coach_menu
+            wants_menu = False
 
         on_start_gate = self.on_menu or (
             not self.menus
-            and obs.elapsed_s <= PROBE_OPEN_S
+            and obs.elapsed_s <= open_probe_s
             and (self.static_steps >= 4 or coach_menu)
             and bool(self.candidates)
             and ((not coach_known) or coach_menu)
