@@ -642,3 +642,47 @@ def test_v98_opening_limit_proven_retry_and_screen_is_menu(monkeypatch):
     assert oc._screen_is_menu("No longer on the start screen, combat active.") is False
     assert oc._screen_is_menu("Title screen of neon shooter.") is True
 
+
+def test_v99_warmup_ready_join_and_fast_static_gameover_retry(monkeypatch):
+    import time as _time
+    from gga_agent import core_engine as oc
+
+    # 1) BackendManager.ready() waits >0.15s (up to 2.5s) for in-flight warmup_bg() after fast menu exit
+    mgr = oc.BackendManager()
+
+    def fake_run_warmup():
+        _time.sleep(0.28)
+        mgr.backend, mgr.state, mgr.errors = mgr.flash, "ready", 0
+        return True
+
+    monkeypatch.setattr(mgr, "_run_warmup", fake_run_warmup)
+    mgr.warmup_bg()
+    assert mgr.ready() is True
+
+    # 2) Post-15s static Game Over without active controller needs only static_steps >= 2 (not 4),
+    #    while still skipping static_steps == 1 single-frame flicker.
+    monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
+    monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
+    monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "click 100 100")
+
+    ag = oc.StartStepAgent()
+    menu_img = _solid_jpeg((15, 15, 30), (80, 40, 240, 140, (240, 200, 40)))
+    play_img = _solid_jpeg((40, 120, 60), (20, 20, 80, 90, (240, 60, 60)))
+    ag.step(_obs(0.2, menu_img, controls="Click start"), _tools())  # steps=1
+    ag.step(_obs(0.4, menu_img, controls="Click start"), _tools())  # steps=2
+    ag.step(_obs(0.6, play_img, controls="Click start"), _tools())  # steps=3
+    ag.step(_obs(0.8, play_img, controls="Click start"), _tools())  # steps=4
+    assert ag.worked is not None
+
+    ag.step(_obs(18.0, menu_img, controls="Click start"), _tools())  # steps=5, static=0
+    before = ag.gemma.steps
+    ag.step(_obs(18.2, menu_img, controls="Click start"), _tools())  # steps=6 (even!), static=1 < 2 -> Actor runs
+    assert ag.gemma.steps == before + 1
+
+    ag.step(_obs(18.4, menu_img, controls="Click start"), _tools())  # steps=7, static=2 -> proven_retry gate active
+    gemma_before_retry = ag.gemma.steps
+    act = ag.step(_obs(18.6, menu_img, controls="Click start"), _tools())  # steps=8 (even!), static=3 -> replays worked
+    assert ag.gemma.steps == gemma_before_retry
+    assert ag.previous == ag.worked.label
+    assert act.tool in ("click", "press_key", "sequence")
+

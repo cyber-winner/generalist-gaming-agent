@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v98."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v99."""
 import os
 import sys
 import time
@@ -313,7 +313,8 @@ class BackendManager:
             return True
         th = self._warmup_thread
         if th is not None and th.is_alive():
-            th.join(timeout=0.15)
+            # Wait briefly for an in-flight warmup_bg() after fast (<1.5s) menu exits to avoid [no-model] clicks
+            th.join(timeout=2.5)
             return self.state == 'ready'
         return self._run_warmup()
 
@@ -2703,7 +2704,8 @@ class Agent(TwoTierAgent):
         notes_t = float(getattr(self.gemma, 'notes_asked_t', -1.0))
         coach_known = bool(notes)
         coach_menu = coach_reads_menu(notes)
-        proven_retry = (self.on_menu and self.worked is not None and self.static_steps >= 4
+        proven_retry = (self.on_menu and self.worked is not None
+                        and self.static_steps >= (4 if ctl_running else 2)
                         and ((not coach_known) or coach_menu or (notes_t < self.menu_since)))
         if proven_retry:
             wants_menu = True
