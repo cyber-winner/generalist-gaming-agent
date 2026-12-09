@@ -310,8 +310,8 @@ def test_v78_ctl_compile_indented_import_and_timings():
     assert oc.V34_COACH_CACHE_FB is False
     assert oc.V34_DRAG_FIX is True
     assert oc.FlashNextBackend.timing["PLAN_MAX_TOKENS"] == 1000
-    assert oc.CONVO_TRIM_AT == 60000
-    assert oc.CONVO_KEEP_PAIRS == 4
+    assert oc.CONVO_TRIM_AT == 44000
+    assert oc.CONVO_KEEP_PAIRS == 3
 
     # Single-digit key parsing (e.g., lane hotkeys 'tap 2' / 'hold 2 400')
     d_tap = oc.parse_program("tap 2")
@@ -542,7 +542,7 @@ def test_v96_lead_blob_and_protocol_drag_scroll_and_cache_fb(monkeypatch):
     assert calls == [(2, "user", True, False), (2, "user", False, True)]
 
 
-def test_v96_on_reload_stale_scene_markdown_advice_and_bare_ctl():
+def test_v101_reload_reset_markdown_advice_and_bare_ctl():
     from gga_agent import core_engine as oc
 
     ag = oc.Agent()
@@ -551,14 +551,12 @@ def test_v96_on_reload_stale_scene_markdown_advice_and_bare_ctl():
     ag.gemma.notes = "SCREEN: space arena\nLEARNED: W shoots"
     ag.gemma.convo.turns = 2
     ag.gemma.convo.messages = [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}]
-    ag.gemma.reflections.append((4.0, "cause: touched wall; change: steer earlier"))
     ag.gemma.pending_plan = ("fut", ag.gemma.game_epoch)
 
-    # Same-game reload preserves CoachConvo, LEARNED notes, and reflections while clearing transient pending/ctl state
+    # Reload/relaunch resets cleanly via _new_game (matching v94/v82/ozertuu/goodpjw2008) so stale plans cannot trap menus
     ag.step(_obs(5.2, img, last_action={"ok": False, "dropped": [{"code": "reload"}]}), _tools())
-    assert ag.gemma.convo.turns == 2
-    assert "W shoots" in ag.gemma.notes
-    assert len(ag.gemma.reflections) == 1
+    assert ag.gemma.convo.turns == 0
+    assert ag.gemma.notes == ""
     assert ag.gemma.pending_plan is None
 
     # Markdown bullets/bold & bare def control(s) without CODE: header parse cleanly; fenced lines inside code block do not leak
@@ -576,51 +574,18 @@ def test_v96_on_reload_stale_scene_markdown_advice_and_bare_ctl():
     assert ag.gemma.ctl is not None and ag.gemma.ctl.on
 
 
-def test_v100_convo_60k_reflect_stall_frame_ctl_resume_and_screen_is_menu(monkeypatch):
+def test_v101_convo_44k_screen_is_menu_and_flash_ctl_resume(monkeypatch):
     from gga_agent import core_engine as oc
 
-    # 1) 60k/4 convo trim & clean negation-guarded _screen_is_menu
-    assert oc.CONVO_TRIM_AT == 60000 and oc.CONVO_KEEP_PAIRS == 4
+    # 1) Proven 44k/3 convo trim & clean negation-guarded _screen_is_menu (no REFLECT bloat or 2-frame actor overhead)
+    assert oc.CONVO_TRIM_AT == 44000 and oc.CONVO_KEEP_PAIRS == 3
+    assert "REFLECT:" not in oc.SYSTEM_PLAN
+    assert not hasattr(oc.QwenAgent, "_stall_inputs")
     assert oc._screen_is_menu("Title already passed; gameplay running.") is False
     assert oc._screen_is_menu("No longer on the start screen, combat active.") is False
     assert oc._screen_is_menu("Title screen of neon shooter.") is True
 
-    # 2) REFLECT failure lessons extract cleanly, ignore 'none', inject into Actor & Coach prompts, reset on _new_game
-    qa = oc.QwenAgent()
-    qa.last_elapsed = 10.0
-    qa._read_advice("SCREEN: playing\nREFLECT: none\nPLAN: dodge", 10.0, allow_actions=False)
-    assert len(qa.reflections) == 0
-    qa._read_advice(
-        "SCREEN: game over\nREFLECT: cause: hit asteroid at center; change: stay left\nPLAN: click retry",
-        12.0, allow_actions=False,
-    )
-    assert list(qa.reflections) == [(12.0, "cause: hit asteroid at center; change: stay left")]
-    ap = qa._act_prompt({"description": "d", "controls": "c"}, 13.0, "", "k0")
-    assert "LESSONS from earlier failed tries" in ap and "stay left" in ap
-
-    qa.prev_small = oc._small(Image.new("RGB", (64, 64), (10, 10, 10)))
-    qa.frames.append((13.0, _solid_jpeg((10, 10, 10))))
-    _, _, plan_text, *_ = qa._plan_request({"description": "d", "controls": "c"}, 14.0, "")
-    assert "LESSONS from earlier failed tries" in plan_text
-
-    # 3) Stall-only 2-frame Actor input attaches a <=384px earlier frame on frozen>=3 with 5s cooldown
-    qa.notes = "SCREEN: active gameplay"
-    f_old = _solid_jpeg((20, 20, 20), (40, 40, 100, 100, (240, 60, 60)))
-    f_now = _solid_jpeg((20, 20, 20), (140, 40, 200, 100, (240, 60, 60)))
-    qa.frames.clear()
-    qa.frames.append((20.0, f_old))
-    qa.frames.append((23.0, f_now))
-    cur_im = Image.open(io.BytesIO(f_now)).convert("RGB")
-    qa.frozen = 0
-    imgs0, _ = qa._stall_inputs(cur_im, 23.0, "", "prompt")
-    assert len(imgs0) == 1
-    qa.frozen = 3
-    imgs1, p1 = qa._stall_inputs(cur_im, 23.0, "", "prompt")
-    assert len(imgs1) == 2 and max(imgs1[0].size) <= 384 and "First image:" in p1
-    imgs2, _ = qa._stall_inputs(cur_im, 25.0, "", "prompt")
-    assert len(imgs2) == 1  # respects 5s cooldown
-
-    # 4) Temporary flash > BIG_CHANGE stops controller ('scene change'), then auto-resumes when arena returns
+    # 2) Temporary flash > BIG_CHANGE stops controller ('scene change'), then auto-resumes when arena returns
     monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
     monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
     monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "hold ArrowRight")

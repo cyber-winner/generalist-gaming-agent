@@ -24,6 +24,7 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v98` | `0.3280` (`19/24`) | `0.2712` (`11/14`) | `0.4075` (`8/10`) | Not submitted |
 | `v99` | `Superseded` | — | — | Superseded in queue |
 | `v100` | `0.3818` (`19/24`) | `0.4262` (`12/14`) | `0.3196` (`7/10`) | `0.334` (`#59595133`) |
+| `v101` | `Pending` | `Pending` | `Pending` | `Local dev` |
 
 ---
 
@@ -106,6 +107,7 @@ Measured on the 14-game offline holdout suite (`v4`–`v54`) and 24-game suite (
 | `v98` | Keep `warmup_bg()`, static-gated proven Game Over retry past `PROBE_OPEN_S=15s`, remove `v97`'s over-eager `scene_still` (`ctl_stop 11->1`), widen `opening_limit` (`max(4.0, 0.7 * n)`), add `LIVE_SCREEN_RE` guard inside `_screen_is_menu` (`Slot B Kernel v19`; **`0.4075` `10g`**, `19/24` nz, **`CTL_START=16`**, **`CTL_REJECT=0`**, `4/4` sample `100%` lag1: `cat_out=1.0`, `stay=1.0`, `junojs=0.859`, `lazer=0.368`, `super_section=0.226`, `terraform=0.012`; `th.join(0.15)` caused `8` `[no-model] click 500 500` stalls after fast menus & `4`-step Game Over gate delayed `rainbow_dash` `15.8s->26.2s`) | `0.3280` (19/24) / `0.2712` (14g) | Not submitted |
 | `v99` | Diagnostic `ready()` `2.5s` `warmup_bg()` join + `static_steps >= 2` non-`ctl` Game Over retry on `v98` base (superseded in queue by clean `v94/v82` reset `v100`) | Superseded | — |
 | `v100` | Clean reset to proven `v94` (`0.5097` `10g`, `20/24` nz) / `v82` (`0.400` LB) backbone — strip out `V34_COACH_CACHE_FB` (proven slower/worse), `plan_stale_scene`, `warmup_bg` `[no-model]`, `scene_still`, `opening_limit`, and `proven_retry` — keep surgical fixes (`s.lead()->Blob`, `protocol` `drag`/`scroll`, `on_reload`, markdown `_read_advice` + `in_fence`, `_screen_is_menu` negation guard) + add `CONVO_TRIM_AT=60000/4`, `REFLECT` failure-lesson memory (`3` kept across deaths/trims/reloads), stall-only `384px` 2-frame Actor comparison, and brief-flash `CTL_RESUME` (`Slot B Kernel v21`: **`0.4262` `14g`** beating `v94`, `19/24` nz, `COACH=18`, `CTL_START=9`, **`CTL_REJECT=0`**, `coach-menu=0`, `TURN_EXIT=0`, `0` tracebacks/`[no-model]`, `4/4` sample `100.0%` lag1; `pulse=1.0`, `boing_kat=0.935`, `lovely_drive=0.882`, `stay_off_the_line=0.810`, `cat_out=0.793`, `roads=0.724`, `junojs=0.540`, `backspace=0.500`, `falling=0.480`, `captain=0.406`; `super_section=0.0` `[LOADING...]` & `rainbow_dash=0.143` timed out before `c@27.8s`) | `0.3818` (19/24) / `0.4262` (14g) | `0.334` (`#59595133`) |
+| `v101` | Pure `v94` (`0.5097` `10g`, `20/24` nz) / `v82` (`0.400` LB) backbone: restore `CONVO_TRIM_AT=44000/3`, restore `_new_game` on reload/relaunch (drop `on_reload`), remove `REFLECT` prompt/fields (lower `27.9%` Coach fallback rate back to `v94` `~20%`), remove `_stall_inputs` 2-frame Actor input, and keep only verified zero-cost bugfixes (`s.lead()->Blob`, `protocol drag/scroll`, markdown `_read_advice` + `in_fence`, `_screen_is_menu` negation guard, `150/60s` timeouts) + flash `CTL_RESUME` | Pending | — |
 
 ## Version History Note
 

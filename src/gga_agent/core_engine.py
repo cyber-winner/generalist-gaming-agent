@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v100."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v101."""
 import os
 import sys
 import time
@@ -55,10 +55,8 @@ V34_DRAG_FIX = True
 COACH_STATS = {'calls': 0, 'fallbacks': 0, 'think_chars': 0, 'seconds': 0.0}
 
 
-CONVO_TRIM_AT = 60000   # tokens (within 64k CTX): preserves multi-turn plans across long levels before trimming
-CONVO_KEEP_PAIRS = 4    # ... keep last 4 exchanges when trimmed
-REFLECT_KEEP = 3        # failure lessons kept across deaths, coach trims, and reloads
-REFLECT_MAX = 220       # max chars per failure lesson
+CONVO_TRIM_AT = 44000   # tokens (prompt + reply of the coach's last call): past this the conversation is cut
+CONVO_KEEP_PAIRS = 3    # ... back to its last exchanges (older images dropped, brief + journal up front)
 COACH_STATS.update(prompt_tokens=0, cached_tokens=0, trims=0, errors=0, think_in_content=0)
 CONVO_THINK_IN_CONTENT = False   # set if the server refuses reasoning_content in earlier assistant turns
 
@@ -1352,7 +1350,6 @@ Reply in exactly this format, one short line each:
 SCREEN: what is on screen now
 SCORE: the score, money or level shown, or ?
 LEARNED: the rules and facts established so far in this game (carry earlier ones forward while they hold) and what your last inputs did
-REFLECT: only right after a game over, a lost life, a reset or a failed level: 'cause: <what ended the run>; change: <the one concrete change for the next try>'; otherwise none
 PLAN: the best concrete tactic for the next 30 seconds (where to click, which keys, what to avoid)
 MODE: live or turns
 ACT: one line of commands to run now (turns: your move, played once as written)'''
@@ -1931,10 +1928,6 @@ class QwenAgent:
         self.plan_t = None
         self.pending_plan = None
         self.coach_reply_can_act = False
-        self._reloaded_marker = False
-        self.reflections = deque(maxlen=REFLECT_KEEP)
-        self.reflect_dirty = False
-        self.last_stall_frame_at = -1e9
         self.scene_pre_small = None
         self.log = deque(maxlen=8)          # {'t', 'cmd', 'change', 'active', 'key', 'ops', 'commit'}
         self.frames = deque(maxlen=48)      # (elapsed, jpeg bytes)
@@ -1966,41 +1959,6 @@ class QwenAgent:
         self.ctl_vnow = None                # controller view of this observation (the tracker's)
         self.ctl_samples = deque(maxlen=3)  # recent views for compile-time controller dry-run
 
-    def on_reload(self, el=0.0):
-        """Reload/relaunch within the same game: clear transient timers while keeping LEARNED notes and CoachConvo."""
-        self.pointer = None
-        self.prev_small = None
-        self.last_tool = None
-        self.run_entry = None
-        self.next_entry = None
-        self.commit_until = -1.0
-        self.last_prog_s = 0.0
-        self.turn_hold = False
-        self.turn_ops = None
-        self.turn_until = None
-        self.turn_still = 0
-        self.turn_live = 0.0
-        self.turn_live_prev = 0.0
-        self.turn_live_streak = 0
-        self.coach_reply_can_act = False
-        self.coach_menu_ops = None
-        self.pending_plan = None
-        self.last_stall_frame_at = -1e9
-        self.scene_pre_small = None
-        self.game_epoch = getattr(self, 'game_epoch', 0) + 1
-        self.frozen = 0
-        self.win_active = 0.0
-        self.frames.clear()
-        self.ctl_samples.clear()
-        self.big_before = None
-        self.ctl_prev = self.ctl_cur = self.ctl_vnow = None
-        self.ctl_track.reset()
-        if self.ctl is not None:
-            self._ctl_stop('reload', el)
-        self.plan_t = None
-        self.last_action = 'none'
-        self._reloaded_marker = True
-
     # -- public interface ------------------------------------------------------------------------------
     def step(self, obs, tools):
         t0 = time.time()
@@ -2021,12 +1979,8 @@ class QwenAgent:
         desc = str(info.get('description', ''))
         receipt = getattr(obs, 'last_action', None) or {}
         restarted = any(d.get('code') in ('reload', 'relaunch') for d in (receipt.get('dropped') or []))
-        new_game = el < self.last_elapsed - 0.5 or (self.desc is not None and desc != self.desc)
-        if new_game:
+        if restarted or el < self.last_elapsed - 0.5 or (self.desc is not None and desc != self.desc):
             self._new_game()
-        elif restarted and not self._reloaded_marker:
-            self.on_reload(el)
-        self._reloaded_marker = False
         self.desc = desc
         self.last_elapsed = el
         if id(tools) != self._tools_id:
@@ -2194,9 +2148,9 @@ class QwenAgent:
         else:
             self.mode = 'act'
             img = self._view(frame)
-            imgs, prompt = self._stall_inputs(img, el, refused, self._act_prompt(info, el, refused, skey))
             try:
-                text = MANAGER.generate(SYSTEM_ACT, imgs, prompt, '', T('ACT_MAX_TOKENS'), 'line')
+                text = MANAGER.generate(SYSTEM_ACT, [img], self._act_prompt(info, el, refused, skey), '',
+                                        T('ACT_MAX_TOKENS'), 'line')
             except Exception as e:
                 print('actor error:', repr(e)[:160])
                 text = ''
@@ -2311,35 +2265,10 @@ class QwenAgent:
         rem = info.get('remaining_s')
         return f'Game time: {el:.0f} s played' + (f', {float(rem):.0f} s left.' if rem is not None else '.')
 
-    def _stall_inputs(self, current, el, refused, prompt):
-        """Show an earlier 384px frame alongside NOW only when frozen or looping (>=5s cooldown)."""
-        if (refused or not (self.frozen >= 3 or self._looping()) or coach_reads_menu(self.notes)
-                or el - self.last_stall_frame_at < 5.0):
-            return [current], prompt
-        earlier = next(((t, j) for t, j in reversed(self.frames) if 1.5 <= el - t <= 5.0), None)
-        if earlier is None:
-            return [current], prompt
-        try:
-            t, jpeg = earlier
-            previous = Image.open(io.BytesIO(jpeg)).convert('RGB')
-            if self.fbox is not None:
-                previous = previous.crop(self.fbox)
-            previous.thumbnail((384, 384))
-            self.last_stall_frame_at = el
-            hint = (f'First image: {el - t:.1f} seconds ago. Second image: NOW. Use the second image for '
-                    'coordinates. Compare your last inputs with what visibly changed.')
-            return [previous, current], hint + '\n' + prompt
-        except Exception as e:
-            print('stall frame error:', repr(e)[:120])
-            return [current], prompt
-
     def _act_prompt(self, info, el, refused, skey):
         text = [self._brief(info), self._time(info, el)]
         if self.notes:
             text.append('NOTES from your coach:\n' + self.notes)
-        if self.reflections:
-            text.append('LESSONS from earlier failed tries in this game (apply the change): '
-                        + ' | '.join(r for _, r in self.reflections))
         text.append('Recent inputs (oldest first):\n' + self._log_text(4))
         w = self._warnings(refused, skey)
         if w:
@@ -2360,10 +2289,6 @@ class QwenAgent:
             text.append('Your previous notes:\n' + self.notes)
         if self.scores:
             text.append('Score readings so far: ' + ', '.join(f'{t:.0f}s: {s}' for t, s in self.scores))
-        if self.reflections and (self.reflect_dirty or not self.convo.turns or self.convo.tokens >= CONVO_TRIM_AT):
-            text.append('LESSONS from earlier failed tries in this game (keep applying the change):\n'
-                        + '\n'.join(f'- {r}' for _, r in self.reflections))
-            self.reflect_dirty = False
         text.append('Recent inputs (oldest first):\n' + self._log_text(8))
         w = self._warnings(refused, _screen_key(self.prev_small))
         if w:
@@ -2383,8 +2308,7 @@ class QwenAgent:
                     imgs = [(bb[0], self._view(Image.open(io.BytesIO(bb[1])).convert('RGB')))] + imgs
                     text.append(f'The screen changed completely at t={bb[2]:.0f}s (a game over, a new level or a '
                                 f'menu?). The FIRST image is the screen just before that, at t={bb[0]:.0f}s: '
-                                'check it for what happened - what ended the run, or what was completed. '
-                                'If the run ended, fill REFLECT.')
+                                'check it for what happened - what ended the run, or what was completed.')
                 except Exception as e:
                     print('death frame error:', repr(e)[:120])
             self.big_before = None
@@ -2479,15 +2403,9 @@ class QwenAgent:
                 continue
             if in_fence:
                 continue
-            m = re.match(r'^\s*(?:[-*]\s*)?[*_]{0,2}(SCREEN|SCORE|LEARNED|REFLECT|PLAN|MODE|ACT)[*_]{0,2}\s*:\s*[*_]{0,2}\s*(.*)', line, re.I)
+            m = re.match(r'^\s*(?:[-*]\s*)?[*_]{0,2}(SCREEN|SCORE|LEARNED|PLAN|MODE|ACT)[*_]{0,2}\s*:\s*[*_]{0,2}\s*(.*)', line, re.I)
             if m:
                 fields[m.group(1).upper()] = m.group(2).strip().rstrip('*_').strip()
-        rf = fields.pop('REFLECT', '').strip().strip('"\'')
-        if rf and not re.match(r'(?i)^(none|n/?a|-|no\b|nothing)', rf):
-            rf = rf[:REFLECT_MAX]
-            if all(rf != r for _, r in self.reflections):
-                self.reflections.append((el, rf))
-                self.reflect_dirty = True
         notes = [f'{k}: {fields[k][:JOURNAL_NOTE_MAX]}' for k in ('SCREEN', 'LEARNED', 'PLAN') if fields.get(k)]
         kept = {k: fields[k][:JOURNAL_FIELD_MAX] for k in ('SCREEN', 'SCORE', 'LEARNED', 'PLAN', 'MODE', 'ACT')
                 if fields.get(k)}
@@ -2672,7 +2590,7 @@ class QwenAgent:
 MODEL_AGENT = QwenAgent   # any agent with step(obs, tools), last_action, thought_s
 
 import time
-from o1_actions import InputState, starter_options
+from o1_actions import starter_options
 from o1_agent import START_PATIENCE_S, STATIC_DISTANCE, TwoTierAgent
 from o1_perception import Scene
 
@@ -2706,27 +2624,8 @@ class Agent(TwoTierAgent):
         began = time.time()
         la = getattr(obs, 'last_action', None) or {}
         restarted = any(d.get('code') in ('reload', 'relaunch') for d in (la.get('dropped') or []))
-        new_game = obs.elapsed_s < self.last_elapsed or (obs.elapsed_s == self.last_elapsed and not la and self.steps > 0)
-        if new_game:
+        if restarted or obs.elapsed_s < self.last_elapsed or (obs.elapsed_s == self.last_elapsed and not la and self.steps > 0):
             self._new_game(obs.info)
-        elif restarted:
-            self.inputs = InputState()
-            self.previous = 'none'
-            self.static_steps = 0
-            self.last_scene = None
-            self.menus = []
-            self.learned = 0
-            self.menu_now = None
-            self.opening = None
-            self.on_menu = False
-            self.off_menu_streak = 0
-            self.menu_cand_used = False
-            self.menu_since = obs.elapsed_s
-            self.start_index = 0
-            self.worked = None
-            self.last_candidate = None
-            if hasattr(self.gemma, 'on_reload'):
-                self.gemma.on_reload(obs.elapsed_s)
         self.last_elapsed = obs.elapsed_s
         self.steps += 1
         scene = Scene(obs.image)
