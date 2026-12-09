@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v99."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v100."""
 import os
 import sys
 import time
@@ -50,13 +50,15 @@ from PIL import Image
 
 
 COACH_THINK = 2000   # tokens of coach reasoning per call (0: thinking off; full headroom prevents length fallback double-calls)
-V34_COACH_CACHE_FB = True
+V34_COACH_CACHE_FB = False   # v94/v82 fallback path (faster & higher-scoring than assistant-prefill fallback)
 V34_DRAG_FIX = True
 COACH_STATS = {'calls': 0, 'fallbacks': 0, 'think_chars': 0, 'seconds': 0.0}
 
 
-CONVO_TRIM_AT = 44000   # tokens (prompt + reply of the coach's last call): past this the conversation is cut
-CONVO_KEEP_PAIRS = 3    # ... back to its last exchanges (older images dropped, brief + journal up front)
+CONVO_TRIM_AT = 60000   # tokens (within 64k CTX): preserves multi-turn plans across long levels before trimming
+CONVO_KEEP_PAIRS = 4    # ... keep last 4 exchanges when trimmed
+REFLECT_KEEP = 3        # failure lessons kept across deaths, coach trims, and reloads
+REFLECT_MAX = 220       # max chars per failure lesson
 COACH_STATS.update(prompt_tokens=0, cached_tokens=0, trims=0, errors=0, think_in_content=0)
 CONVO_THINK_IN_CONTENT = False   # set if the server refuses reasoning_content in earlier assistant turns
 
@@ -260,8 +262,6 @@ class BackendManager:
         self.flash = FlashNextBackend(FLASH_URL, SERVED_MODEL_NAME)
         self.backend, self.state, self.errors, self.relaunches = None, 'starting', 0, 0
         self._last_poll = 0.0
-        self._warmup_lock = threading.Lock()
-        self._warmup_thread = None
         self.timing = FlashNextBackend.timing
 
     def _relaunch(self, why):
@@ -278,45 +278,24 @@ class BackendManager:
         launch_flash()
         self.backend, self.state = None, 'starting'
 
-    def _run_warmup(self):
-        with self._warmup_lock:
-            if self.state == 'ready':
-                return True
-            now = time.time()
-            if now - self._last_poll < 3.0:
-                return False
-            self._last_poll = now
-            if _flash_healthy(1.5):
-                try:
-                    self.flash.warmup()
-                    self.backend, self.state, self.errors = self.flash, 'ready', 0
-                    print(f'Flash-Next ready at notebook {now - NOTEBOOK_START_TIME:.0f}s')
-                    return True
-                except Exception as e:
-                    print('Flash-Next warm-up failed:', repr(e)[:200])
-            if FLASH_PROC is not None and FLASH_PROC.poll() is not None:
-                self._relaunch(f'server exited with code {FLASH_PROC.returncode}')
-            return False
-
-    def warmup_bg(self):
-        """Warm up SGLang kernels asynchronously during opening probes so gameplay does not stall."""
-        if self.state == 'ready':
-            return
-        th = self._warmup_thread
-        if th is None or not th.is_alive():
-            th = threading.Thread(target=self._run_warmup, daemon=True)
-            self._warmup_thread = th
-            th.start()
-
     def ready(self):
         if self.state == 'ready':
             return True
-        th = self._warmup_thread
-        if th is not None and th.is_alive():
-            # Wait briefly for an in-flight warmup_bg() after fast (<1.5s) menu exits to avoid [no-model] clicks
-            th.join(timeout=2.5)
-            return self.state == 'ready'
-        return self._run_warmup()
+        now = time.time()
+        if now - self._last_poll < 3.0:
+            return False
+        self._last_poll = now
+        if _flash_healthy(1.5):
+            try:
+                self.flash.warmup()
+                self.backend, self.state, self.errors = self.flash, 'ready', 0
+                print(f'Flash-Next ready at notebook {now - NOTEBOOK_START_TIME:.0f}s')
+                return True
+            except Exception as e:
+                print('Flash-Next warm-up failed:', repr(e)[:200])
+        if FLASH_PROC is not None and FLASH_PROC.poll() is not None:
+            self._relaunch(f'server exited with code {FLASH_PROC.returncode}')
+        return False
 
     def wait_until(self, deadline_s, poll=2.0):
         while time.time() - NOTEBOOK_START_TIME < deadline_s:
@@ -1084,7 +1063,8 @@ def ctl_source(text):
     if in_fence:
         parts = t.split('```')
         if len(parts) >= 2:
-            t = parts[1]
+            t = next((p for p in parts[1::2] if 'def control' in p),
+                     parts[0] if 'def control' in parts[0] else parts[1])
             if _re.match(r'^(python|py)\b', t.lstrip(), _re.I):
                 t = _re.sub(r'^\s*(?:python|py)\b', '', t, count=1, flags=_re.I)
     lines = [l.rstrip() for l in t.splitlines()]
@@ -1212,7 +1192,7 @@ class Controller:
         self.fn, self.src = fn, src
         self.t0 = self.renewed = el
         self.mem, self.n, self.errors, self.still = {}, 0, 0, 0
-        self.last, self.last_t, self.err, self.on, self.stopped = '', -1e9, '', True, ''
+        self.last, self.last_t, self.err, self.on, self.stopped, self.stop_t = '', -1e9, '', True, '', -1e9
         self.trace = _collections.deque(maxlen=CTL_TRACE)   # (command or '(error)', {query: blobs found})
         self.last_seen = {}
 
@@ -1372,6 +1352,7 @@ Reply in exactly this format, one short line each:
 SCREEN: what is on screen now
 SCORE: the score, money or level shown, or ?
 LEARNED: the rules and facts established so far in this game (carry earlier ones forward while they hold) and what your last inputs did
+REFLECT: only right after a game over, a lost life, a reset or a failed level: 'cause: <what ended the run>; change: <the one concrete change for the next try>'; otherwise none
 PLAN: the best concrete tactic for the next 30 seconds (where to click, which keys, what to avoid)
 MODE: live or turns
 ACT: one line of commands to run now (turns: your move, played once as written)'''
@@ -1950,8 +1931,11 @@ class QwenAgent:
         self.plan_t = None
         self.pending_plan = None
         self.coach_reply_can_act = False
-        self.plan_stale_scene = False
         self._reloaded_marker = False
+        self.reflections = deque(maxlen=REFLECT_KEEP)
+        self.reflect_dirty = False
+        self.last_stall_frame_at = -1e9
+        self.scene_pre_small = None
         self.log = deque(maxlen=8)          # {'t', 'cmd', 'change', 'active', 'key', 'ops', 'commit'}
         self.frames = deque(maxlen=48)      # (elapsed, jpeg bytes)
         self.prev_small = None
@@ -1999,9 +1983,10 @@ class QwenAgent:
         self.turn_live_prev = 0.0
         self.turn_live_streak = 0
         self.coach_reply_can_act = False
-        self.plan_stale_scene = False
         self.coach_menu_ops = None
         self.pending_plan = None
+        self.last_stall_frame_at = -1e9
+        self.scene_pre_small = None
         self.game_epoch = getattr(self, 'game_epoch', 0) + 1
         self.frozen = 0
         self.win_active = 0.0
@@ -2053,6 +2038,7 @@ class QwenAgent:
 
         # screen change in the interval that just ended
         small = _small(frame)
+        pre_small = self.prev_small
         delta = 1.0 if self.prev_small is None else float(np.abs(small - self.prev_small).mean())
         inv_delta = delta if self.prev_small is None else float(np.abs((1.0 - small) - self.prev_small).mean())
         scene_delta = min(delta, inv_delta)
@@ -2090,10 +2076,10 @@ class QwenAgent:
             self.seq_refusals = 0
 
         self._update_crop(frame, W, H)
+        if scene_delta > BIG_CHANGE and pre_small is not None and self.ctl is not None and self.ctl.on:
+            self.scene_pre_small = pre_small
         if scene_delta > BIG_CHANGE:
             self.coach_reply_can_act = False
-            if self.pending_plan is not None:
-                self.plan_stale_scene = True
             if self.frames and self.steps > 2:
                 self.big_before = (self.frames[-1][0], self.frames[-1][1], el)   # the screen just before a scene change
         self.frames.append((el, obs.image))
@@ -2116,7 +2102,6 @@ class QwenAgent:
         since = None if self.plan_t is None else el - self.plan_t
         need_plan = (since is None or since >= (CTL_PLAN_EVERY_S if self.ctl is not None and self.ctl.on
                                                else T('PLAN_EVERY_S'))
-                     or self.plan_stale_scene
                      or (self.frozen >= 3 and since >= T('PLAN_MIN_GAP_S'))
                      or (scene_delta > BIG_CHANGE and since >= T('PLAN_MIN_GAP_S'))
                      or (self._looping() and since >= T('PLAN_MIN_GAP_S')))
@@ -2138,13 +2123,25 @@ class QwenAgent:
                          and (self.turn_still >= 3 or el >= self.turn_until + TURN_SETTLE_MAX_S))
         if need_plan and self.pending_plan is None and BACKGROUND_COACH.available():
             self.coach_reply_can_act = True
-            self.plan_stale_scene = False
             self.pending_plan = (BACKGROUND_COACH.start(self._plan_request(info, el, refused)), self.game_epoch)
             self.plan_t = el
 
+        # Auto-resume controller immediately once the screen returns to pre-flash arena (delta vs flash may be > BIG_CHANGE).
+        ctl_resumed = False
+        if (self.ctl is not None and not self.ctl.on and self.ctl.stopped == 'scene change'
+                and self.scene_pre_small is not None and 0.4 <= el - self.ctl.stop_t <= 10.0
+                and not self.turn_hold and not coach_reads_menu(self.notes)
+                and float(np.abs(small - self.scene_pre_small).mean()) < 0.5 * BIG_CHANGE):
+            self.ctl.on, self.ctl.still = True, 0
+            self.ctl.renewed = max(self.ctl.renewed, el - CTL_MAX_S + 10.0)
+            self.ctl_cur = self.ctl_prev = None
+            self.scene_pre_small = None
+            ctl_resumed = True
+            self.ctl_events.append(f'auto-resume {el:.1f}s (arena returned)')
+
         # The coach's controller plays every grid point between model replies (variant C).
         if self.ctl is not None and self.ctl.on:
-            res = self._ctl_step(frame, el, scene_delta, refused, W, H, skey)
+            res = self._ctl_step(frame, el, 0.0 if ctl_resumed else scene_delta, refused, W, H, skey)
             if res is not None:
                 return res
 
@@ -2197,9 +2194,9 @@ class QwenAgent:
         else:
             self.mode = 'act'
             img = self._view(frame)
+            imgs, prompt = self._stall_inputs(img, el, refused, self._act_prompt(info, el, refused, skey))
             try:
-                text = MANAGER.generate(SYSTEM_ACT, [img], self._act_prompt(info, el, refused, skey), '',
-                                        T('ACT_MAX_TOKENS'), 'line')
+                text = MANAGER.generate(SYSTEM_ACT, imgs, prompt, '', T('ACT_MAX_TOKENS'), 'line')
             except Exception as e:
                 print('actor error:', repr(e)[:160])
                 text = ''
@@ -2314,10 +2311,35 @@ class QwenAgent:
         rem = info.get('remaining_s')
         return f'Game time: {el:.0f} s played' + (f', {float(rem):.0f} s left.' if rem is not None else '.')
 
+    def _stall_inputs(self, current, el, refused, prompt):
+        """Show an earlier 384px frame alongside NOW only when frozen or looping (>=5s cooldown)."""
+        if (refused or not (self.frozen >= 3 or self._looping()) or coach_reads_menu(self.notes)
+                or el - self.last_stall_frame_at < 5.0):
+            return [current], prompt
+        earlier = next(((t, j) for t, j in reversed(self.frames) if 1.5 <= el - t <= 5.0), None)
+        if earlier is None:
+            return [current], prompt
+        try:
+            t, jpeg = earlier
+            previous = Image.open(io.BytesIO(jpeg)).convert('RGB')
+            if self.fbox is not None:
+                previous = previous.crop(self.fbox)
+            previous.thumbnail((384, 384))
+            self.last_stall_frame_at = el
+            hint = (f'First image: {el - t:.1f} seconds ago. Second image: NOW. Use the second image for '
+                    'coordinates. Compare your last inputs with what visibly changed.')
+            return [previous, current], hint + '\n' + prompt
+        except Exception as e:
+            print('stall frame error:', repr(e)[:120])
+            return [current], prompt
+
     def _act_prompt(self, info, el, refused, skey):
         text = [self._brief(info), self._time(info, el)]
         if self.notes:
             text.append('NOTES from your coach:\n' + self.notes)
+        if self.reflections:
+            text.append('LESSONS from earlier failed tries in this game (apply the change): '
+                        + ' | '.join(r for _, r in self.reflections))
         text.append('Recent inputs (oldest first):\n' + self._log_text(4))
         w = self._warnings(refused, skey)
         if w:
@@ -2338,6 +2360,10 @@ class QwenAgent:
             text.append('Your previous notes:\n' + self.notes)
         if self.scores:
             text.append('Score readings so far: ' + ', '.join(f'{t:.0f}s: {s}' for t, s in self.scores))
+        if self.reflections and (self.reflect_dirty or not self.convo.turns or self.convo.tokens >= CONVO_TRIM_AT):
+            text.append('LESSONS from earlier failed tries in this game (keep applying the change):\n'
+                        + '\n'.join(f'- {r}' for _, r in self.reflections))
+            self.reflect_dirty = False
         text.append('Recent inputs (oldest first):\n' + self._log_text(8))
         w = self._warnings(refused, _screen_key(self.prev_small))
         if w:
@@ -2357,7 +2383,8 @@ class QwenAgent:
                     imgs = [(bb[0], self._view(Image.open(io.BytesIO(bb[1])).convert('RGB')))] + imgs
                     text.append(f'The screen changed completely at t={bb[2]:.0f}s (a game over, a new level or a '
                                 f'menu?). The FIRST image is the screen just before that, at t={bb[0]:.0f}s: '
-                                'check it for what happened - what ended the run, or what was completed.')
+                                'check it for what happened - what ended the run, or what was completed. '
+                                'If the run ended, fill REFLECT.')
                 except Exception as e:
                     print('death frame error:', repr(e)[:120])
             self.big_before = None
@@ -2445,10 +2472,22 @@ class QwenAgent:
 
     def _read_advice(self, out, el, *, allow_actions=True, asked_t=None):
         fields = {}
+        in_fence = False
         for line in out.splitlines():
-            m = re.match(r'^\s*(?:[-*]\s*)?\*{0,2}(SCREEN|SCORE|LEARNED|PLAN|MODE|ACT)\*{0,2}\s*:\s*(.*)', line, re.I)
+            if line.lstrip().startswith('```'):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            m = re.match(r'^\s*(?:[-*]\s*)?[*_]{0,2}(SCREEN|SCORE|LEARNED|REFLECT|PLAN|MODE|ACT)[*_]{0,2}\s*:\s*[*_]{0,2}\s*(.*)', line, re.I)
             if m:
-                fields[m.group(1).upper()] = m.group(2).strip()
+                fields[m.group(1).upper()] = m.group(2).strip().rstrip('*_').strip()
+        rf = fields.pop('REFLECT', '').strip().strip('"\'')
+        if rf and not re.match(r'(?i)^(none|n/?a|-|no\b|nothing)', rf):
+            rf = rf[:REFLECT_MAX]
+            if all(rf != r for _, r in self.reflections):
+                self.reflections.append((el, rf))
+                self.reflect_dirty = True
         notes = [f'{k}: {fields[k][:JOURNAL_NOTE_MAX]}' for k in ('SCREEN', 'LEARNED', 'PLAN') if fields.get(k)]
         kept = {k: fields[k][:JOURNAL_FIELD_MAX] for k in ('SCREEN', 'SCORE', 'LEARNED', 'PLAN', 'MODE', 'ACT')
                 if fields.get(k)}
@@ -2530,6 +2569,8 @@ class QwenAgent:
             _tlog(f't={el:.1f}s CTL_STOP n={c.n} drop={drop} why={why!r}')
         c.on, c.stopped, c.stop_t = False, why, el
         self.ctl_cur = self.ctl_prev = None
+        if why != 'scene change':
+            self.scene_pre_small = None
         if drop:
             self.ctl_note = f'your last controller was dropped: {why}'
             self.ctl = None
@@ -2586,6 +2627,7 @@ class QwenAgent:
             return
         self.ctl = Controller(fn, code, el)
         self.ctl_note = ''
+        self.scene_pre_small = None
         self.ctl_cur = self.ctl_prev = None
         self.ctl_events.append(f'start {el:.1f}s:\n{code}')
         _tlog(f't={el:.1f}s CTL_START len={len(code)}')
@@ -2676,7 +2718,6 @@ class Agent(TwoTierAgent):
             self.learned = 0
             self.menu_now = None
             self.opening = None
-            self.opening_dropped = False
             self.on_menu = False
             self.off_menu_streak = 0
             self.menu_cand_used = False
@@ -2688,8 +2729,6 @@ class Agent(TwoTierAgent):
                 self.gemma.on_reload(obs.elapsed_s)
         self.last_elapsed = obs.elapsed_s
         self.steps += 1
-        if getattr(MANAGER, 'state', None) == 'starting' and getattr(MANAGER.ready, '__func__', None) is BackendManager.ready:
-            MANAGER.warmup_bg()
         scene = Scene(obs.image)
         self.static_steps = self.static_steps + 1 if (self.last_scene is not None and
                                                       scene.distance(self.last_scene) < STATIC_DISTANCE) else 0
@@ -2704,14 +2743,7 @@ class Agent(TwoTierAgent):
         notes_t = float(getattr(self.gemma, 'notes_asked_t', -1.0))
         coach_known = bool(notes)
         coach_menu = coach_reads_menu(notes)
-        proven_retry = (self.on_menu and self.worked is not None
-                        and self.static_steps >= (4 if ctl_running else 2)
-                        and ((not coach_known) or coach_menu or (notes_t < self.menu_since)))
-        if proven_retry:
-            wants_menu = True
-            if ctl_running:
-                self.gemma._ctl_stop('menu screen', obs.elapsed_s)
-        elif ctl_running:
+        if ctl_running:
             wants_menu = False
         elif obs.elapsed_s <= PROBE_OPEN_S:
             wants_menu = (not coach_known) or (notes_t < self.menu_since) or coach_menu or (getattr(self.gemma, 'frozen', 0) >= 15)
@@ -2721,7 +2753,7 @@ class Agent(TwoTierAgent):
         on_start_gate = self.on_menu or (
             not self.menus
             and obs.elapsed_s <= PROBE_OPEN_S
-            and (coach_menu or (not getattr(self, 'opening_dropped', False) and self.static_steps >= 4))
+            and (self.static_steps >= 4 or coach_menu)
             and bool(self.candidates)
             and ((not coach_known) or coach_menu)
         )

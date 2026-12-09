@@ -79,7 +79,6 @@ class TwoTierAgent:
         self.learned = 0                            # how many of them came from the orchestrator, ever
         self.menu_now = None                        # the menu Scene the current frame matches
         self.opening = None                         # the opening screen's Scene
-        self.opening_dropped = False                # True once opening candidates were exhausted without leaving
         self.on_menu = False
         self.off_menu_streak = 0                    # consecutive off-menu steps before confirming menu exit
         self.menu_cand_used = False                 # a start candidate was actually sent during this menu stay
@@ -192,24 +191,9 @@ class TwoTierAgent:
         else:
             self.menu_now = None
 
-        ordered = self._ordered_candidates()
-        opening_limit = min(START_PATIENCE_S, max(4.0, 0.7 * max(1, len(ordered))))
-        opening_exhausted = (
-            self.menu_now is not None
-            and self.menu_now is self.opening
-            and self.on_menu
-            and self.worked is None
-            and self.menu_cand_used
-            and self.start_index >= max(len(ordered), 4)
-            and obs.elapsed_s - self.menu_since >= opening_limit
-        )
-        if self.menu_now is not None and self.on_menu and (
-            (self.menu_now is not self.opening and obs.elapsed_s - self.menu_since >= START_PATIENCE_S)
-            or opening_exhausted
-        ):
-            self.menus.remove(self.menu_now)        # a learned or exhausted opening "menu" we could not leave: forget it
-            if self.menu_now is self.opening:
-                self.opening_dropped = True
+        if self.menu_now is not None and self.menu_now is not self.opening and self.on_menu \
+                and obs.elapsed_s - self.menu_since >= START_PATIENCE_S:
+            self.menus.remove(self.menu_now)        # a learned "menu" the start step could not leave: forget it
             self.menu_now = None
             self.off_menu_streak = 0
             self._trace({"event": "menu_forgotten", "t": round(obs.elapsed_s, 2)})
@@ -226,20 +210,16 @@ class TwoTierAgent:
                 obs.elapsed_s - self.menu_since, 2), "last_candidate": self.worked.label if self.worked else None})
         self.on_menu = on_menu
 
-    def _ordered_candidates(self):
-        seen, ordered = set(), []
-        for option in [self.worked, self.start_option, *self.candidates]:
-            if option is not None and option.label not in seen:
-                seen.add(option.label)
-                ordered.append(option)
-        return ordered
-
     def _start_candidate(self, obs):
         """The start candidate due at this step, or None when it is not a candidate's turn."""
         waited = obs.elapsed_s - self.menu_since
         if self.steps % (START_EVERY if waited < START_PATIENCE_S else 5):
             return None
-        ordered = self._ordered_candidates()
+        seen, ordered = set(), []
+        for option in [self.worked, self.start_option, *self.candidates]:
+            if option is not None and option.label not in seen:
+                seen.add(option.label)
+                ordered.append(option)
         option = ordered[self.start_index % len(ordered)]
         self.start_index += 1
         self.last_candidate = option

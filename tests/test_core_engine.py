@@ -307,11 +307,11 @@ def test_v78_ctl_compile_indented_import_and_timings():
     assert oc._TB_TIP in oc.SYSTEM_ACT and oc._TB_TIP in oc.SYSTEM_PLAN
     assert "<350 words" not in oc.SYSTEM_PLAN
     assert oc.COACH_THINK == 2000
-    assert oc.V34_COACH_CACHE_FB is True
+    assert oc.V34_COACH_CACHE_FB is False
     assert oc.V34_DRAG_FIX is True
     assert oc.FlashNextBackend.timing["PLAN_MAX_TOKENS"] == 1000
-    assert oc.CONVO_TRIM_AT == 44000
-    assert oc.CONVO_KEEP_PAIRS == 3
+    assert oc.CONVO_TRIM_AT == 60000
+    assert oc.CONVO_KEEP_PAIRS == 4
 
     # Single-digit key parsing (e.g., lane hotkeys 'tap 2' / 'hold 2 400')
     d_tap = oc.parse_program("tap 2")
@@ -522,12 +522,14 @@ def test_v96_lead_blob_and_protocol_drag_scroll_and_cache_fb(monkeypatch):
     seq_act = comp.sequence([{"op": "drag", "xy": (50, 50), "xy2": (750, 550)}])
     assert seq_act.tool == "sequence" and len(seq_act.params["steps"]) >= 12
 
-    # 3) V34_COACH_CACHE_FB appends [user, partial, follow] keeping vision KV prefix intact
+    # 3) Legacy coach fallback (V34_COACH_CACHE_FB=False) appends analysis to prompt without extra assistant partial turn
     be = oc.FlashNextBackend("http://127.0.0.1:1", "flashnext")
     calls = []
 
     def fake_post_full(body, timeout):
-        calls.append((len(body["messages"]), body["messages"][-1]["role"], body["chat_template_kwargs"]["enable_thinking"]))
+        last_content = body["messages"][-1]["content"]
+        has_unfinished = isinstance(last_content, list) and any("YOUR ANALYSIS SO FAR" in p.get("text", "") for p in last_content)
+        calls.append((len(body["messages"]), body["messages"][-1]["role"], body["chat_template_kwargs"]["enable_thinking"], has_unfinished))
         if len(calls) == 1:
             return ({"message": {"content": "", "reasoning_content": "partial trace"}, "finish_reason": "length"}, {"prompt_tokens": 50, "completion_tokens": 100})
         return ({"message": {"content": "SCREEN: arena\nACT: tap Space"}, "finish_reason": "stop"}, {"prompt_tokens": 60, "completion_tokens": 12})
@@ -535,8 +537,9 @@ def test_v96_lead_blob_and_protocol_drag_scroll_and_cache_fb(monkeypatch):
     monkeypatch.setattr(be, "_post_full", fake_post_full)
     convo = oc.CoachConvo()
     out = be.generate("sys", [Image.new("RGB", (64, 64), (10, 20, 30))], "initial prompt", "SCREEN:", 1000, "plan", None, convo)
+    assert oc.V34_COACH_CACHE_FB is False
     assert "SCREEN: arena" in out
-    assert calls == [(2, "user", True), (4, "user", False)]
+    assert calls == [(2, "user", True, False), (2, "user", False, True)]
 
 
 def test_v96_on_reload_stale_scene_markdown_advice_and_bare_ctl():
@@ -548,141 +551,93 @@ def test_v96_on_reload_stale_scene_markdown_advice_and_bare_ctl():
     ag.gemma.notes = "SCREEN: space arena\nLEARNED: W shoots"
     ag.gemma.convo.turns = 2
     ag.gemma.convo.messages = [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}]
+    ag.gemma.reflections.append((4.0, "cause: touched wall; change: steer earlier"))
     ag.gemma.pending_plan = ("fut", ag.gemma.game_epoch)
 
-    # Same-game reload preserves CoachConvo and LEARNED notes while clearing transient pending/ctl state
+    # Same-game reload preserves CoachConvo, LEARNED notes, and reflections while clearing transient pending/ctl state
     ag.step(_obs(5.2, img, last_action={"ok": False, "dropped": [{"code": "reload"}]}), _tools())
     assert ag.gemma.convo.turns == 2
     assert "W shoots" in ag.gemma.notes
+    assert len(ag.gemma.reflections) == 1
     assert ag.gemma.pending_plan is None
 
-    # Markdown bullets/bold & bare def control(s) without CODE: header both parse cleanly
-    sample_out = "- **screen**: **Active wave**\n* **learned**: Move left/right\n```python\ndef control(s):\n    return 'tap Space'\n```"
+    # Markdown bullets/bold & bare def control(s) without CODE: header parse cleanly; fenced lines inside code block do not leak
+    sample_out = (
+        "- **screen**: **Active wave**\n"
+        "* **learned**: Move left/right\n"
+        "* **plan**: Dodge red shots\n"
+        "```python\nPLAN: fake line inside fence\ndef control(s):\n    return 'tap Space'\n```"
+    )
     ag.gemma.last_elapsed = 6.0
     ag.gemma._read_advice(sample_out, 6.0, allow_actions=True, asked_t=5.5)
-    assert "**Active wave**" in ag.gemma.notes
+    assert "Active wave" in ag.gemma.notes
+    assert "Dodge red shots" in ag.gemma.notes
+    assert "fake line" not in ag.gemma.notes
     assert ag.gemma.ctl is not None and ag.gemma.ctl.on
 
-    # BIG_CHANGE while a plan is pending marks plan_stale_scene=True without wiping state
-    from concurrent.futures import Future
-    fut = Future()
-    fut.set_result("SCREEN: new stage\nACT: wait 100")
-    ag.gemma.pending_plan = (fut, ag.gemma.game_epoch)
-    ag.gemma.plan_t = 11.5
-    old_ready = oc.MANAGER.ready
-    old_avail = oc.BACKGROUND_COACH.available
-    old_gen = oc.MANAGER.generate
-    try:
-        oc.MANAGER.ready = lambda: True
-        oc.BACKGROUND_COACH.available = lambda: False
-        oc.MANAGER.generate = lambda *a, **k: "wait 100"
-        new_scene = _solid_jpeg((30, 210, 40), (0, 0, 320, 90, (220, 30, 210)))
-        ag.gemma._step(_obs(12.0, new_scene), _tools())
-    finally:
-        oc.MANAGER.ready = old_ready
-        oc.BACKGROUND_COACH.available = old_avail
-        oc.MANAGER.generate = old_gen
-    assert ag.gemma.plan_stale_scene is True
 
-
-def test_v98_opening_limit_proven_retry_and_screen_is_menu(monkeypatch):
+def test_v100_convo_60k_reflect_stall_frame_ctl_resume_and_screen_is_menu(monkeypatch):
     from gga_agent import core_engine as oc
 
-    # 1) Single-candidate StartStepAgent exhausts opening at ~4.0s instead of waiting 10s
-    monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
-    monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
-    monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "hold d")
-
-    ag = oc.StartStepAgent()
-    menu_img = _solid_jpeg((15, 15, 30), (80, 40, 240, 140, (240, 200, 40)))
-    modes = []
-    for k in range(25):
-        t = round(0.2 * (k + 1), 2)
-        ag.step(_obs(t, menu_img, controls="Press Space to play"), _tools())
-        modes.append((t, ag.gemma.mode, ag.on_menu, ag.opening_dropped))
-
-    assert any(d is True for _, _, _, d in modes)
-    # By t=4.4s, Agent must have handed off to Actor ('act') rather than stuck looping start until 10s
-    assert any(t >= 4.4 and m == "act" for t, m, _, _ in modes)
-
-    # 2) Multi-candidate vertical click menu (no keys) keeps long opening budget (>5s) to reach lower rows
-    ag_multi = oc.StartStepAgent()
-    for k in range(28):
-        t = round(0.2 * (k + 1), 2)
-        ag_multi.step(_obs(t, menu_img, controls="Click play button"), _tools())
-    assert not ag_multi.opening_dropped
-
-    # 3) Proven static Game Over retry (self.on_menu, self.worked, static_steps>=4) fires past PROBE_OPEN_S=15s
-    ag_retry = oc.StartStepAgent()
-    play_img = _solid_jpeg((40, 120, 60), (20, 20, 80, 90, (240, 60, 60)))
-    ag_retry.step(_obs(0.2, menu_img, controls="Click start"), _tools())
-    ag_retry.step(_obs(0.4, menu_img, controls="Click start"), _tools())
-    ag_retry.step(_obs(0.6, play_img, controls="Click start"), _tools())
-    ag_retry.step(_obs(0.8, play_img, controls="Click start"), _tools())
-    assert ag_retry.worked is not None
-    # Transition onto menu_img first so play_img -> menu_img delta doesn't trigger 'scene change',
-    # then run active controller on the static screen until static_steps >= 4 triggers 'menu screen'.
-    ag_retry.step(_obs(18.0, menu_img, controls="Click start"), _tools())
-    fn, _ = oc.ctl_compile("def control(s):\n    return 'move 500 500'")
-    ag_retry.gemma.ctl = oc.Controller(fn, "def control(s):\n    return 'move 500 500'", 18.0)
-    act_retry = None
-    for t_probe in (18.2, 18.4, 18.6):
-        act_retry = ag_retry.step(_obs(t_probe, menu_img, controls="Click start"), _tools())
-        assert ag_retry.gemma.ctl.on
-    act_retry = ag_retry.step(_obs(18.8, menu_img, controls="Click start"), _tools())
-    assert not ag_retry.gemma.ctl.on
-    assert ag_retry.gemma.ctl.stopped == "menu screen"
-    # Step to next START_EVERY cadence (steps=10) so _start_candidate fires worked
-    act_retry = ag_retry.step(_obs(19.0, menu_img, controls="Click start"), _tools())
-    assert ag_retry.previous == ag_retry.worked.label
-    assert act_retry.tool in ("click", "press_key", "sequence")
-
-    # 4) Negated/live-transition SCREEN descriptions do not false-match MENU_SCREEN_RE
+    # 1) 60k/4 convo trim & clean negation-guarded _screen_is_menu
+    assert oc.CONVO_TRIM_AT == 60000 and oc.CONVO_KEEP_PAIRS == 4
     assert oc._screen_is_menu("Title already passed; gameplay running.") is False
     assert oc._screen_is_menu("No longer on the start screen, combat active.") is False
     assert oc._screen_is_menu("Title screen of neon shooter.") is True
 
+    # 2) REFLECT failure lessons extract cleanly, ignore 'none', inject into Actor & Coach prompts, reset on _new_game
+    qa = oc.QwenAgent()
+    qa.last_elapsed = 10.0
+    qa._read_advice("SCREEN: playing\nREFLECT: none\nPLAN: dodge", 10.0, allow_actions=False)
+    assert len(qa.reflections) == 0
+    qa._read_advice(
+        "SCREEN: game over\nREFLECT: cause: hit asteroid at center; change: stay left\nPLAN: click retry",
+        12.0, allow_actions=False,
+    )
+    assert list(qa.reflections) == [(12.0, "cause: hit asteroid at center; change: stay left")]
+    ap = qa._act_prompt({"description": "d", "controls": "c"}, 13.0, "", "k0")
+    assert "LESSONS from earlier failed tries" in ap and "stay left" in ap
 
-def test_v99_warmup_ready_join_and_fast_static_gameover_retry(monkeypatch):
-    import time as _time
-    from gga_agent import core_engine as oc
+    qa.prev_small = oc._small(Image.new("RGB", (64, 64), (10, 10, 10)))
+    qa.frames.append((13.0, _solid_jpeg((10, 10, 10))))
+    _, _, plan_text, *_ = qa._plan_request({"description": "d", "controls": "c"}, 14.0, "")
+    assert "LESSONS from earlier failed tries" in plan_text
 
-    # 1) BackendManager.ready() waits >0.15s (up to 2.5s) for in-flight warmup_bg() after fast menu exit
-    mgr = oc.BackendManager()
+    # 3) Stall-only 2-frame Actor input attaches a <=384px earlier frame on frozen>=3 with 5s cooldown
+    qa.notes = "SCREEN: active gameplay"
+    f_old = _solid_jpeg((20, 20, 20), (40, 40, 100, 100, (240, 60, 60)))
+    f_now = _solid_jpeg((20, 20, 20), (140, 40, 200, 100, (240, 60, 60)))
+    qa.frames.clear()
+    qa.frames.append((20.0, f_old))
+    qa.frames.append((23.0, f_now))
+    cur_im = Image.open(io.BytesIO(f_now)).convert("RGB")
+    qa.frozen = 0
+    imgs0, _ = qa._stall_inputs(cur_im, 23.0, "", "prompt")
+    assert len(imgs0) == 1
+    qa.frozen = 3
+    imgs1, p1 = qa._stall_inputs(cur_im, 23.0, "", "prompt")
+    assert len(imgs1) == 2 and max(imgs1[0].size) <= 384 and "First image:" in p1
+    imgs2, _ = qa._stall_inputs(cur_im, 25.0, "", "prompt")
+    assert len(imgs2) == 1  # respects 5s cooldown
 
-    def fake_run_warmup():
-        _time.sleep(0.28)
-        mgr.backend, mgr.state, mgr.errors = mgr.flash, "ready", 0
-        return True
-
-    monkeypatch.setattr(mgr, "_run_warmup", fake_run_warmup)
-    mgr.warmup_bg()
-    assert mgr.ready() is True
-
-    # 2) Post-15s static Game Over without active controller needs only static_steps >= 2 (not 4),
-    #    while still skipping static_steps == 1 single-frame flicker.
+    # 4) Temporary flash > BIG_CHANGE stops controller ('scene change'), then auto-resumes when arena returns
     monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
     monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
-    monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "click 100 100")
+    monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "hold ArrowRight")
 
-    ag = oc.StartStepAgent()
-    menu_img = _solid_jpeg((15, 15, 30), (80, 40, 240, 140, (240, 200, 40)))
-    play_img = _solid_jpeg((40, 120, 60), (20, 20, 80, 90, (240, 60, 60)))
-    ag.step(_obs(0.2, menu_img, controls="Click start"), _tools())  # steps=1
-    ag.step(_obs(0.4, menu_img, controls="Click start"), _tools())  # steps=2
-    ag.step(_obs(0.6, play_img, controls="Click start"), _tools())  # steps=3
-    ag.step(_obs(0.8, play_img, controls="Click start"), _tools())  # steps=4
-    assert ag.worked is not None
+    ag = oc.QwenAgent()
+    tools = _tools()
+    arena = _solid_jpeg((20, 30, 50), (100, 80, 180, 140, (240, 200, 40)))
+    flash = _solid_jpeg((40, 220, 90), (0, 0, 320, 90, (240, 40, 210)))
+    ag.step(_obs(1.0, arena), tools)
+    ag._ctl_advice("CODE:\n```python\ndef control(s):\n    return 'hold ArrowRight'\n```")
+    assert ag.ctl is not None and ag.ctl.on
 
-    ag.step(_obs(18.0, menu_img, controls="Click start"), _tools())  # steps=5, static=0
-    before = ag.gemma.steps
-    ag.step(_obs(18.2, menu_img, controls="Click start"), _tools())  # steps=6 (even!), static=1 < 2 -> Actor runs
-    assert ag.gemma.steps == before + 1
+    ag.step(_obs(1.2, flash), tools)
+    assert ag.ctl is not None and not ag.ctl.on and ag.ctl.stopped == "scene change"
 
-    ag.step(_obs(18.4, menu_img, controls="Click start"), _tools())  # steps=7, static=2 -> proven_retry gate active
-    gemma_before_retry = ag.gemma.steps
-    act = ag.step(_obs(18.6, menu_img, controls="Click start"), _tools())  # steps=8 (even!), static=3 -> replays worked
-    assert ag.gemma.steps == gemma_before_retry
-    assert ag.previous == ag.worked.label
-    assert act.tool in ("click", "press_key", "sequence")
+    # Returning to original arena within 0.4-10s resumes the controller automatically
+    ag.step(_obs(1.8, arena), tools)
+    assert ag.ctl is not None and ag.ctl.on
+    assert any("auto-resume" in ev for ev in ag.ctl_events)
 
