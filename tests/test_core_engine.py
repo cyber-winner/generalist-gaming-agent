@@ -585,10 +585,10 @@ def test_v96_on_reload_stale_scene_markdown_advice_and_bare_ctl():
     assert ag.gemma.plan_stale_scene is True
 
 
-def test_v97_bg_warmup_opening_exhaust_and_ctl_scene_still(monkeypatch):
+def test_v98_opening_limit_proven_retry_and_screen_is_menu(monkeypatch):
     from gga_agent import core_engine as oc
 
-    # 1) Single-candidate StartStepAgent exhausts opening at ~2.8s instead of waiting 10s
+    # 1) Single-candidate StartStepAgent exhausts opening at ~4.0s instead of waiting 10s
     monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
     monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
     monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "hold d")
@@ -596,14 +596,14 @@ def test_v97_bg_warmup_opening_exhaust_and_ctl_scene_still(monkeypatch):
     ag = oc.StartStepAgent()
     menu_img = _solid_jpeg((15, 15, 30), (80, 40, 240, 140, (240, 200, 40)))
     modes = []
-    for k in range(18):
+    for k in range(25):
         t = round(0.2 * (k + 1), 2)
         ag.step(_obs(t, menu_img, controls="Press Space to play"), _tools())
         modes.append((t, ag.gemma.mode, ag.on_menu, ag.opening_dropped))
 
     assert any(d is True for _, _, _, d in modes)
-    # By t=3.2s, Agent must have handed off to Actor ('act') rather than stuck looping start until 10s
-    assert any(t >= 3.0 and m == "act" for t, m, _, _ in modes)
+    # By t=4.4s, Agent must have handed off to Actor ('act') rather than stuck looping start until 10s
+    assert any(t >= 4.4 and m == "act" for t, m, _, _ in modes)
 
     # 2) Multi-candidate vertical click menu (no keys) keeps long opening budget (>5s) to reach lower rows
     ag_multi = oc.StartStepAgent()
@@ -612,19 +612,33 @@ def test_v97_bg_warmup_opening_exhaust_and_ctl_scene_still(monkeypatch):
         ag_multi.step(_obs(t, menu_img, controls="Click play button"), _tools())
     assert not ag_multi.opening_dropped
 
-    # 3) ctl_step catches whole-screen freeze (delta < FROZEN_EPS for CTL_STILL+4 steps) even if ctl_cur flickers
-    qa = oc.QwenAgent()
-    fn, _ = oc.ctl_compile("def control(s):\n    return 'hold Left'")
-    qa.ctl = oc.Controller(fn, "def control(s):\n    return 'hold Left'", 1.0)
-    f_a = Image.new("RGB", (64, 64), (10, 10, 10))
-    f_b = f_a.copy()
-    f_b.putpixel((5, 5), (255, 255, 255))
-    qa.ctl_cur = None
-    for i in range(oc.CTL_STILL + 5):
-        img = f_a if i % 2 == 0 else f_b
-        res = qa._ctl_step(img, 2.0 + 0.2 * i, 0.001, "", 640, 360, "k")
-        if res is None:
-            break
-    assert qa.ctl is not None and not qa.ctl.on
-    assert "frozen" in qa.ctl.stopped
+    # 3) Proven static Game Over retry (self.on_menu, self.worked, static_steps>=4) fires past PROBE_OPEN_S=15s
+    ag_retry = oc.StartStepAgent()
+    play_img = _solid_jpeg((40, 120, 60), (20, 20, 80, 90, (240, 60, 60)))
+    ag_retry.step(_obs(0.2, menu_img, controls="Click start"), _tools())
+    ag_retry.step(_obs(0.4, menu_img, controls="Click start"), _tools())
+    ag_retry.step(_obs(0.6, play_img, controls="Click start"), _tools())
+    ag_retry.step(_obs(0.8, play_img, controls="Click start"), _tools())
+    assert ag_retry.worked is not None
+    # Transition onto menu_img first so play_img -> menu_img delta doesn't trigger 'scene change',
+    # then run active controller on the static screen until static_steps >= 4 triggers 'menu screen'.
+    ag_retry.step(_obs(18.0, menu_img, controls="Click start"), _tools())
+    fn, _ = oc.ctl_compile("def control(s):\n    return 'move 500 500'")
+    ag_retry.gemma.ctl = oc.Controller(fn, "def control(s):\n    return 'move 500 500'", 18.0)
+    act_retry = None
+    for t_probe in (18.2, 18.4, 18.6):
+        act_retry = ag_retry.step(_obs(t_probe, menu_img, controls="Click start"), _tools())
+        assert ag_retry.gemma.ctl.on
+    act_retry = ag_retry.step(_obs(18.8, menu_img, controls="Click start"), _tools())
+    assert not ag_retry.gemma.ctl.on
+    assert ag_retry.gemma.ctl.stopped == "menu screen"
+    # Step to next START_EVERY cadence (steps=10) so _start_candidate fires worked
+    act_retry = ag_retry.step(_obs(19.0, menu_img, controls="Click start"), _tools())
+    assert ag_retry.previous == ag_retry.worked.label
+    assert act_retry.tool in ("click", "press_key", "sequence")
+
+    # 4) Negated/live-transition SCREEN descriptions do not false-match MENU_SCREEN_RE
+    assert oc._screen_is_menu("Title already passed; gameplay running.") is False
+    assert oc._screen_is_menu("No longer on the start screen, combat active.") is False
+    assert oc._screen_is_menu("Title screen of neon shooter.") is True
 

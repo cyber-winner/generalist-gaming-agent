@@ -1,4 +1,4 @@
-"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v97."""
+"""Qwen3.8 Two-Tier Generalist Engine (StartStepAgent / QwenAgent / CtlTracker), v98."""
 import os
 import sys
 import time
@@ -1210,7 +1210,7 @@ class Controller:
     def __init__(self, fn, src, el):
         self.fn, self.src = fn, src
         self.t0 = self.renewed = el
-        self.mem, self.n, self.errors, self.still, self.scene_still = {}, 0, 0, 0, 0
+        self.mem, self.n, self.errors, self.still = {}, 0, 0, 0
         self.last, self.last_t, self.err, self.on, self.stopped = '', -1e9, '', True, ''
         self.trace = _collections.deque(maxlen=CTL_TRACE)   # (command or '(error)', {query: blobs found})
         self.last_seen = {}
@@ -1279,12 +1279,19 @@ MENU_SCREEN_RE = re.compile(r'title|main menu|start menu|pause menu|game menu|me
                             r'play button|start button|game ?over|you (died|lose|lost)|try again|retry|'
                             r'continue\?|paused|level (complete|cleared|select)|stage clear|victory|'
                             r'you win|dialog|pop-?up|modal|enter (your )?name|loading', re.I)
+LIVE_SCREEN_RE = re.compile(r'already\s+(?:passed|started|in play|left|exited)|gameplay\s+running|'
+                            r'no longer\s+(?:on|in)\b|not a menu|left the menu', re.I)
+
+
+def _screen_is_menu(screen):
+    """Return True when a SCREEN description indicates a menu/overlay and not live-gameplay transition text."""
+    return bool(screen and MENU_SCREEN_RE.search(screen) and not LIVE_SCREEN_RE.search(screen))
 
 
 def coach_reads_menu(notes):
     """The coach's latest SCREEN line names a screen that waits for a start / continue input."""
     screen = next((l for l in (notes or '').splitlines() if l.upper().startswith('SCREEN')), '')
-    return bool(MENU_SCREEN_RE.search(screen))
+    return _screen_is_menu(screen)
 
 
 CTL_COACH = "\nFast real-time games (shooters, dodging, racing / steering, paddle and ball, runners, flyers): your replies come every few seconds and the player's every half second, too slow to react. There, write CODE: a Python controller that runs every 0.2 s between replies and plays from the pixels. control(s) returns one line of commands (as above, 0-999 grid), '' to keep the current input, or 'DONE' to hand back. Return the whole input state every call, keys, pointer and fire together (hold ArrowLeft+Space; hold w+Mouse 610 340; wait 100 releases everything).\n  s.me() -> the player once its motion has followed your movement keys (COLOURS says so); None while unsure (often): then find it by colour\n  s.find((r, g, b), tol=30) -> blobs of that colour, largest first; blob.x, blob.y = centre, blob.w, blob.h = size, blob.n = pixels, blob.rgb = mean colour, blob.static = unchanged for 5 s (HUD text, labels, walls)\n  s.moving() -> blobs that changed since the last call;  s.nearest(blobs, x, y) -> the closest blob or None;  s.lead(blob, 0.2) -> predicted (x, y) ahead of moving blob\n  s.dist(a, b) -> distance of blobs or (x, y) points;  s.mem -> dict kept between calls;  s.t -> seconds running;  math, random\nUse s.me() when COLOURS names the player, else its colour; if you cannot find it, fire or keep still rather than hold one direction (that pins it in a corner). Skip static blobs when looking for enemies or targets. Take colours from COLOURS (approximate: tol 30-60). No imports, no while loops, no comments; keep it short. CONTROLLER shows what each s.find / s.moving found in the recent calls and the commands sent: fix a colour that finds nothing or the wrong objects. Example (aim at the nearest red enemy and fire, keep a distance):\ndef control(s):\n    p = s.me() or s.nearest(s.find((240, 240, 240)), 500, 500)\n    foes = [f for f in s.find((200, 40, 40), tol=50) if not f.static]\n    if not p or not foes:\n        return 'hold Mouse 500 500'\n    f = s.nearest(foes, p.x, p.y)\n    away = 'a' if f.x > p.x else 'd'\n    return f'hold {away}+Mouse {f.x} {f.y}'\nPaddle / catcher / steering: move toward the target's x (or the track's centre): 'hold ArrowLeft' when it is left of you, 'hold ArrowRight' when right, '' when close.\nCODE: keep keeps the running controller (and resumes it after a pause), CODE: none stops it. Menus, puzzles that need thought, idle / clicker and management games: CODE: none (2048-like merge puzzles are the exception: a controller cycling the keys plays them fast).\n"
@@ -2377,7 +2384,7 @@ class QwenAgent:
         # the actor's harm in turn games came from blind clicks and drags, so turns needs a mouse move
         mouse = any(o.get('op') in ('click', 'clicks', 'drag') or (o.get('op') == 'hold' and o.get('buttons'))
                     for o in ops)
-        scr_menu = bool(MENU_SCREEN_RE.search(fields.get('SCREEN', '')))
+        scr_menu = _screen_is_menu(fields.get('SCREEN', ''))
         if mode and mode[0].startswith('turn') and ops and mouse and not busy and not scr_menu:
             self.turn_hold, self.turn_ops, self.turn_until = True, ops, None
             self.turn_t = self.last_elapsed
@@ -2477,9 +2484,8 @@ class QwenAgent:
             self.ctl_prev, self.ctl_cur = self.ctl_cur, (self.ctl_vnow if self.ctl_vnow is not None
                                                         else ctl_view(frame, self.fbox))
             c.still = c.still + 1 if ctl_still(self.ctl_cur, self.ctl_prev) else 0
-            c.scene_still = getattr(c, 'scene_still', 0) + 1 if (self.win_active < FROZEN_EPS and delta < FROZEN_EPS) else 0
             self.frozen, self.win_active = c.still, 0.0
-            if c.still >= CTL_STILL or c.scene_still >= CTL_STILL + 4:
+            if c.still >= CTL_STILL:
                 why = 'frozen screen'
         if not why:
             text, fail = c.call(self.ctl_cur, self.ctl_prev, el, self.ctl_track)
@@ -2543,7 +2549,7 @@ class QwenAgent:
         if not scr:
             m_scr = re.search(r'(?im)^[ \t*]*SCREEN\s*:\s*(.*)', out)
             scr = m_scr.group(1) if m_scr else ''
-        scr_menu = bool(MENU_SCREEN_RE.search(scr))
+        scr_menu = _screen_is_menu(scr)
         if 'def control' not in rest:
             if head.startswith(('none', 'no', 'stop', 'n/a', '-')) and self.ctl is not None:
                 self._ctl_stop('the coach said none', el)
@@ -2553,7 +2559,7 @@ class QwenAgent:
                     return
                 if not self.ctl.on:
                     self.ctl_events.append(f'resume {el:.1f}s')
-                    self.ctl.still = self.ctl.scene_still = 0
+                    self.ctl.still = 0
                 self.ctl.on, self.ctl.renewed, self.ctl.errors = True, el, 0
             return
         if scr_menu:
@@ -2574,7 +2580,7 @@ class QwenAgent:
         if self.ctl is not None and self.ctl.src == code:
             if not self.ctl.on:
                 self.ctl_events.append(f'resume {el:.1f}s (same code)')
-                self.ctl.still = self.ctl.scene_still = 0
+                self.ctl.still = 0
             self.ctl.on, self.ctl.renewed, self.ctl.errors = True, el, 0
             return
         self.ctl = Controller(fn, code, el)
@@ -2697,7 +2703,13 @@ class Agent(TwoTierAgent):
         notes_t = float(getattr(self.gemma, 'notes_asked_t', -1.0))
         coach_known = bool(notes)
         coach_menu = coach_reads_menu(notes)
-        if ctl_running:
+        proven_retry = (self.on_menu and self.worked is not None and self.static_steps >= 4
+                        and ((not coach_known) or coach_menu or (notes_t < self.menu_since)))
+        if proven_retry:
+            wants_menu = True
+            if ctl_running:
+                self.gemma._ctl_stop('menu screen', obs.elapsed_s)
+        elif ctl_running:
             wants_menu = False
         elif obs.elapsed_s <= PROBE_OPEN_S:
             wants_menu = (not coach_known) or (notes_t < self.menu_since) or coach_menu or (getattr(self.gemma, 'frozen', 0) >= 15)

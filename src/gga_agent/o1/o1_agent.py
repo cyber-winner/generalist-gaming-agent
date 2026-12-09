@@ -193,7 +193,7 @@ class TwoTierAgent:
             self.menu_now = None
 
         ordered = self._ordered_candidates()
-        opening_limit = min(START_PATIENCE_S, max(2.8, 0.55 * max(1, len(ordered))))
+        opening_limit = min(START_PATIENCE_S, max(4.0, 0.7 * max(1, len(ordered))))
         opening_exhausted = (
             self.menu_now is not None
             and self.menu_now is self.opening
