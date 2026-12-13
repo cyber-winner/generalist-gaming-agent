@@ -90,6 +90,20 @@ class FlashNextBackend:
         self.url, self.model = url.rstrip('/'), model
 
     @staticmethod
+    def _extract_thought(msg):
+        return (msg.get('reasoning_content') or msg.get('reasoning') or '').strip()
+
+    @staticmethod
+    def _coach_chat_kwargs(enable_thinking, preserve=True):
+        kwargs = {'enable_thinking': bool(enable_thinking)}
+        if os.environ.get('GGA_VLM_ENGINE', 'sglang').strip().lower() == 'vllm':
+            # Keep prior-turn <think> blocks intact so vLLM prefix cache holds across Coach turns.
+            kwargs['truncate_history_thinking'] = False
+        elif preserve:
+            kwargs['preserve_thinking'] = True
+        return kwargs
+
+    @staticmethod
     def _data_url(im):
         buf = io.BytesIO()
         im.save(buf, format='JPEG', quality=90)
@@ -115,7 +129,7 @@ class FlashNextBackend:
                                      headers={'Content-Type': 'application/json'})
         with urllib.request.urlopen(req, timeout=15 if mode == 'line' else 60) as r:   # a hung actor call must not freeze a game for a minute
             msg = json.loads(r.read())['choices'][0]['message']
-        out = (msg.get('content') or msg.get('reasoning_content') or '').strip()
+        out = (msg.get('content') or self._extract_thought(msg)).strip()
         out = re.sub(r'(?s)<think>.*?</think>', '', out).strip()
         if prefill and not out.lstrip().upper().startswith(prefill.rstrip(':').upper()):
             out = prefill + ' ' + out
@@ -135,18 +149,18 @@ class FlashNextBackend:
         t0 = time.time()
         think_toks = COACH_THINK if budget is None else int(budget)
         tb = dict(body, temperature=0.6, top_p=0.95, top_k=20, max_tokens=think_toks + int(max_new),
-                  chat_template_kwargs={'enable_thinking': True})
+                  chat_template_kwargs=self._coach_chat_kwargs(True, preserve=False))
         ch = self._post(tb, 150)
         msg = ch.get('message') or {}
         out = self._strip_think(msg.get('content'))
-        thought = (msg.get('reasoning_content') or '').strip()
+        thought = self._extract_thought(msg)
         COACH_STATS['calls'] += 1
         COACH_STATS['think_chars'] += len(thought)
         if not out or ch.get('finish_reason') == 'length' or 'SCREEN' not in out.upper():
             COACH_STATS['fallbacks'] += 1
             fb = json.loads(json.dumps(body))
             fb.update(temperature=0.0, top_p=1.0, top_k=1, max_tokens=int(max_new),
-                      chat_template_kwargs={'enable_thinking': False})
+                      chat_template_kwargs=self._coach_chat_kwargs(False, preserve=False))
             last = fb['messages'][1]['content'][-1]
             last['text'] = (last['text'] + '\n\nYOUR ANALYSIS SO FAR (unfinished):\n' + thought[-3000:]
                             + '\n\nNow reply in exactly the required format.')
@@ -168,7 +182,7 @@ class FlashNextBackend:
     def _legacy_fallback_post(self, body, thought, max_new):
         fb = json.loads(json.dumps(body))
         fb.update(temperature=0.0, top_p=1.0, top_k=1, max_tokens=int(max_new),
-                  chat_template_kwargs={'enable_thinking': False, 'preserve_thinking': True})
+                  chat_template_kwargs=self._coach_chat_kwargs(False, preserve=True))
         last = fb['messages'][-1]['content'][-1]
         last['text'] = (last['text'] + '\n\nYOUR ANALYSIS SO FAR (unfinished):\n' + thought[-3000:]
                         + '\n\nNow reply in exactly the required format.')
@@ -183,7 +197,7 @@ class FlashNextBackend:
         body = {'model': self.model, 'messages': [{'role': 'system', 'content': system}] + convo.messages + [user],
                 'temperature': 0.6, 'top_p': 0.95, 'top_k': 20, 'max_tokens': think_toks + int(max_new),
                 'skip_special_tokens': True,
-                'chat_template_kwargs': {'enable_thinking': True, 'preserve_thinking': True}}
+                'chat_template_kwargs': self._coach_chat_kwargs(True, preserve=True)}
         global CONVO_THINK_IN_CONTENT
         try:
             ch, usage = self._post_full(body, 150)
@@ -208,7 +222,7 @@ class FlashNextBackend:
             raise
         msg = ch.get('message') or {}
         out = self._strip_think(msg.get('content'))
-        thought = (msg.get('reasoning_content') or '').strip()
+        thought = self._extract_thought(msg)
         COACH_STATS['calls'] += 1
         COACH_STATS['think_chars'] += len(thought)
         COACH_STATS['prompt_tokens'] += int(usage.get('prompt_tokens') or 0)
@@ -229,7 +243,7 @@ class FlashNextBackend:
                       'messages': [{'role': 'system', 'content': system}] + convo.messages + [user, partial, follow],
                       'temperature': 0.0, 'top_p': 1.0, 'top_k': 1, 'max_tokens': int(max_new),
                       'skip_special_tokens': True,
-                      'chat_template_kwargs': {'enable_thinking': False, 'preserve_thinking': True}}
+                      'chat_template_kwargs': self._coach_chat_kwargs(False, preserve=True)}
                 try:
                     ch2, usage2 = self._post_full(fb, 60)
                 except Exception:

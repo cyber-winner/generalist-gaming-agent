@@ -90,22 +90,44 @@ def sync_dataset(args: argparse.Namespace) -> int:
     return res.returncode
 
 
+def _build_kernel_metadata(base_meta: dict, slot: str, dataset_id: str, title: str, kernel_id: str, vlm: str) -> dict:
+    """Build slot/VLM-specific kernel metadata without mutating kaggle/kernel-metadata.json."""
+    kmeta = dict(base_meta)
+    kmeta["id"] = kernel_id
+    kmeta["title"] = title
+    ds_sources = [dataset_id if ds == str(SLOTS["a"]["dataset_id"]) else ds for ds in kmeta.get("dataset_sources", [])]
+    if vlm == "nemotron":
+        ds_sources = [
+            "debmalya84/vllm-0-34-0-wheels-py313" if ds == "dfranzen/pennyroyal-v253" else ds
+            for ds in ds_sources
+        ]
+        kmeta["kernel_sources"] = []
+        kmeta["model_sources"] = ["hcfighting/nemotron-3-5-super-vl-120b-a12b-nvfp4/Transformers/original/1"]
+    kmeta["dataset_sources"] = ds_sources
+    return kmeta
+
+
 def push_kernel(args: argparse.Namespace) -> int:
-    """Push runner script targeting NvidiaRtxPro6000 for the chosen deployment slot."""
+    """Push runner script targeting NvidiaRtxPro6000 for the chosen deployment slot and VLM profile."""
     cfg = _slot_cfg(args.slot)
-    kernel_dir = Path(cfg["dist_kernel"])
-    if args.slot != "a":
+    vlm = getattr(args, "vlm", "qwen")
+    if args.slot == "a" and vlm == "qwen":
+        kernel_dir = Path(cfg["dist_kernel"])
+    else:
+        kernel_dir = ROOT / "dist" / f"kaggle_kernel_{args.slot}"
         if kernel_dir.exists():
             shutil.rmtree(kernel_dir)
         kernel_dir.mkdir(parents=True)
         shutil.copy2(KAGGLE_DIR / "submission_runner.py", kernel_dir / "submission_runner.py")
-        kmeta = json.loads((KAGGLE_DIR / "kernel-metadata.json").read_text())
-        kmeta["id"] = str(cfg["kernel_id"])
-        kmeta["title"] = str(cfg["kernel_title"])
-        kmeta["dataset_sources"] = [
-            str(cfg["dataset_id"]) if ds == str(SLOTS["a"]["dataset_id"]) else ds
-            for ds in kmeta.get("dataset_sources", [])
-        ]
+        base_meta = json.loads((KAGGLE_DIR / "kernel-metadata.json").read_text())
+        kmeta = _build_kernel_metadata(
+            base_meta,
+            slot=args.slot,
+            dataset_id=str(cfg["dataset_id"]),
+            title=str(cfg["kernel_title"]),
+            kernel_id=str(cfg["kernel_id"]),
+            vlm=vlm,
+        )
         (kernel_dir / "kernel-metadata.json").write_text(json.dumps(kmeta, indent=2) + "\n")
 
     k = _kaggle_bin()
@@ -183,6 +205,7 @@ def pull_output(args: argparse.Namespace) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--slot", choices=sorted(SLOTS), default="a", help="Concurrent Kaggle runner slot (default: a)")
+    ap.add_argument("--vlm", choices=("qwen", "nemotron"), default="qwen", help="VLM model profile to attach on push-kernel")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_sync = sub.add_parser("sync-code", help="Upload src/ to private Kaggle dataset")

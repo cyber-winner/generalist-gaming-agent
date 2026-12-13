@@ -655,3 +655,69 @@ def test_v102_open_probe_limit_and_known_retry(monkeypatch):
     ag.step(_obs(25.2, menu_im), tools)
     assert len(vlm_calls) == vlm_before + 1
 
+
+def test_v103_vllm_nemotron_support(monkeypatch):
+    import importlib.util
+    import json
+    from pathlib import Path
+    from PIL import Image
+    from gga_agent import core_engine as oc
+
+    backend = oc.FlashNextBackend("http://127.0.0.1:8001/v1", "nemotron-3.5-super-vl")
+    im = Image.new("RGB", (64, 40), (30, 40, 50))
+
+    # Default SGLang kwargs remain unchanged
+    monkeypatch.delenv("GGA_VLM_ENGINE", raising=False)
+    assert backend._coach_chat_kwargs(True) == {"enable_thinking": True, "preserve_thinking": True}
+    assert backend._extract_thought({"reasoning_content": "  rc  "}) == "rc"
+
+    # vLLM 0.34.0 mode parses msg['reasoning'] and preserves prior-turn thinking for prefix cache
+    monkeypatch.setenv("GGA_VLM_ENGINE", "vllm")
+    assert backend._coach_chat_kwargs(True) == {"enable_thinking": True, "truncate_history_thinking": False}
+    assert backend._extract_thought({"reasoning": "  nemotron trace  "}) == "nemotron trace"
+
+    seen_bodies = []
+
+    def _fake_post_full(body, timeout):
+        seen_bodies.append(body)
+        return (
+            {
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "SCREEN: Active\nSCORE: 5\nLEARNED: - ok\nPLAN: - go\nMODE: coach\nACT: hold Right 200\nCODE:\n",
+                    "reasoning": "analyzed frames",
+                },
+            },
+            {"prompt_tokens": 1200, "completion_tokens": 40, "prompt_tokens_details": {"cached_tokens": 800}},
+        )
+
+    monkeypatch.setattr(backend, "_post_full", _fake_post_full)
+    convo = oc.CoachConvo()
+    before_chars = oc.COACH_STATS["think_chars"]
+    out = backend._converse(convo, "sys", [im], "obs", "", 700)
+    assert "SCREEN: Active" in out
+    assert seen_bodies[0]["chat_template_kwargs"] == {"enable_thinking": True, "truncate_history_thinking": False}
+    assert oc.COACH_STATS["think_chars"] >= before_chars + len("analyzed frames")
+    assert convo.messages[-1]["reasoning_content"] == "analyzed frames"
+
+    # deploy_kaggle _build_kernel_metadata switches cleanly without mutating kaggle/kernel-metadata.json
+    root = Path(__file__).resolve().parents[1]
+    base_meta = json.loads((root / "kaggle" / "kernel-metadata.json").read_text())
+    spec = importlib.util.spec_from_file_location("deploy_kaggle", root / "scripts" / "deploy_kaggle.py")
+    dk = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dk)
+    nem_meta = dk._build_kernel_metadata(
+        base_meta,
+        slot="a",
+        dataset_id="cyberwinner/gga-agent-code",
+        title="GGA Agent Runner",
+        kernel_id="cyberwinner/gga-agent-runner",
+        vlm="nemotron",
+    )
+    assert "debmalya84/vllm-0-34-0-wheels-py313" in nem_meta["dataset_sources"]
+    assert nem_meta["kernel_sources"] == []
+    assert nem_meta["model_sources"] == ["hcfighting/nemotron-3-5-super-vl-120b-a12b-nvfp4/Transformers/original/1"]
+    assert "ozertuu/gga-sglang-cache-builder" in base_meta["kernel_sources"]
+
+

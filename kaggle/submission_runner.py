@@ -1,4 +1,4 @@
-"""Kaggle Option B runner: stages gga_agent, launches SGLang Qwen3.8-Flash-Next or Gemma-4 server on RTX Pro 6000, validates off-rerun, and serves."""
+"""Kaggle Option B runner: stages gga_agent, launches SGLang Qwen3.8, vLLM Nemotron-3.5-Super-VL, or Gemma-4 server on RTX Pro 6000, validates off-rerun, and serves."""
 from __future__ import annotations
 
 import base64
@@ -249,7 +249,7 @@ def _precache_paths(*paths: Path, threads: int = 4, chunk_mb: int = 16) -> None:
     _log(f"Precached {file_count} files ({total_bytes / 1e9:.2f} GB) in {time.time() - t0:.1f}s")
 
 
-def _py_version_ok(exe: str | None) -> bool:
+def _py_version_ok(exe: str | None, major: int = 3, minor: int = 12, require_header: bool = True) -> bool:
     if not exe or not os.path.isfile(exe):
         return False
     try:
@@ -264,25 +264,35 @@ def _py_version_ok(exe: str | None) -> bool:
             capture_output=True,
             timeout=20,
         ).stdout.split()
-        return len(out) == 3 and int(out[0]) == 3 and int(out[1]) == 12 and int(out[2]) == 1
+        return len(out) == 3 and int(out[0]) == major and int(out[1]) == minor and (not require_header or int(out[2]) == 1)
     except Exception:
         return False
 
 
-def _find_python312() -> str:
-    """Locate or extract CPython 3.12 with headers (needed for Pennyroyal cp312 + Triton/CUDA JIT)."""
+def _find_python_dev(major: int, minor: int, require_header: bool = True) -> str | None:
+    """Search standard paths for a matching CPython interpreter."""
+    tag = f"{major}.{minor}"
     cands = [
-        shutil.which("python3.12"),
-        "/usr/bin/python3.12",
-        "/usr/local/bin/python3.12",
-        "/opt/conda/bin/python3.12",
-        *sorted(glob.glob("/opt/conda/envs/*/bin/python3.12")),
-        *sorted(glob.glob("/root/.local/share/uv/python/cpython-3.12*/bin/python3.12")),
-        "/tmp/sgl_py312/python/bin/python3.12",
+        sys.executable,
+        shutil.which(f"python{tag}"),
+        f"/usr/bin/python{tag}",
+        f"/usr/local/bin/python{tag}",
+        f"/opt/conda/bin/python{tag}",
+        *sorted(glob.glob(f"/opt/conda/envs/*/bin/python{tag}")),
+        *sorted(glob.glob(f"/root/.local/share/uv/python/cpython-{tag}*/bin/python{tag}")),
+        f"/tmp/sgl_py{major}{minor}/python/bin/python{tag}",
     ]
     for exe in cands:
-        if _py_version_ok(exe):
+        if _py_version_ok(exe, major, minor, require_header=require_header):
             return str(exe)
+    return None
+
+
+def _find_python312() -> str:
+    """Locate or extract CPython 3.12 with headers (needed for Pennyroyal cp312 + Triton/CUDA JIT)."""
+    found = _find_python_dev(3, 12, require_header=True)
+    if found is not None:
+        return found
 
     dest = Path("/tmp/sgl_py312")
     tars = sorted(INPUT_ROOT.rglob("cpython-3.12*x86_64*linux-gnu*.tar.gz*"))
@@ -306,9 +316,96 @@ def _find_python312() -> str:
     for p in (dest / "python/bin").iterdir():
         with contextlib.suppress(OSError):
             p.chmod(0o755)
-    if not _py_version_ok(str(exe_path)):
+    if not _py_version_ok(str(exe_path), 3, 12, require_header=True):
         raise RuntimeError(f"Extracted CPython 3.12 at {exe_path} is incomplete (missing Python.h)")
     return str(exe_path)
+
+
+def _find_python313() -> str:
+    """Locate CPython 3.13 (preferring dev headers) for vLLM 0.34.0 cp313 wheelhouses."""
+    for need_hdr in (True, False):
+        found = _find_python_dev(3, 13, require_header=need_hdr)
+        if found is not None:
+            return found
+    raise RuntimeError("No CPython 3.13 runtime found on host for vLLM 0.34.0 wheels")
+
+
+def _extract_uv_bin(uv_whl: Path, prefix: Path) -> Path:
+    uv_exe = prefix / "uv"
+    with zipfile.ZipFile(uv_whl) as zf:
+        members = [n for n in zf.namelist() if Path(n).name == "uv" and not n.endswith("/")]
+        if not members:
+            raise RuntimeError(f"No uv binary inside {uv_whl}")
+        uv_exe.write_bytes(zf.read(members[0]))
+    uv_exe.chmod(0o755)
+    return uv_exe
+
+
+def _link_cuda_dir(cuda_home: Path, py_bin: Path, install_env: dict[str, str], *, required: bool = True) -> None:
+    libdir = cuda_home / "lib"
+    if not libdir.is_dir():
+        return
+    lib64 = cuda_home / "lib64"
+    if not lib64.exists() and not lib64.is_symlink():
+        lib64.symlink_to("lib")
+    for so in sorted(libdir.glob("*.so.*")):
+        lnk = libdir / re.sub(r"\.so\..*$", ".so", so.name)
+        if not lnk.exists() and not lnk.is_symlink():
+            lnk.symlink_to(so.name)
+    if not (libdir / "libcuda.so").exists():
+        cands: list[Path] = []
+        for d in ("/usr/local/nvidia/lib64", "/usr/local/nvidia/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib64"):
+            cands.extend(sorted(p for p in Path(d).glob("libcuda.so*") if p.is_file()))
+        if not cands:
+            with contextlib.suppress(Exception):
+                maps = subprocess.run(
+                    [str(py_bin), "-c", 'import torch; torch.cuda.init(); print(open("/proc/self/maps").read())'],
+                    env=install_env,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                ).stdout
+                cands = [Path(p) for p in re.findall(r"(/[^\s]*libcuda\.so[^\s]*)", maps)]
+        if not cands:
+            if required:
+                raise RuntimeError("libcuda.so not found for CUDA JIT linker")
+            return
+        lnk = libdir / "libcuda.so"
+        if lnk.is_symlink():
+            lnk.unlink()
+        lnk.symlink_to(cands[0].resolve())
+
+
+def _set_agent_vlm_env(
+    port: int,
+    model_name: str,
+    *,
+    engine: str,
+    actor_timeout_s: str = "10.0",
+    coach_timeout_s: str = "24.0",
+) -> None:
+    """Export unified OpenAI VLM server endpoint and Actor/Coach defaults."""
+    os.environ["GGA_VLM_ENGINE"] = engine
+    os.environ["GGA_VLM_URL"] = f"http://127.0.0.1:{port}/v1"
+    os.environ["GGA_VLM_MODEL"] = model_name
+    os.environ["GGA_COACH_MODEL"] = model_name
+    os.environ["GGA_DISABLE_THINKING"] = "1"
+    os.environ.setdefault("GGA_ACTOR_WAIT_S", "0.52")
+    os.environ.setdefault("GGA_ACTOR_MOVING_WAIT_S", "0.33")
+    os.environ.setdefault("GGA_ACTOR_MAX_TOKENS", "56")
+    os.environ.setdefault("GGA_COACH_MAX_TOKENS", "700")
+    os.environ.setdefault("GGA_COACH_THINK_TOKENS", "950")
+    os.environ.setdefault("GGA_COACH_TRIM_TOKENS", "14000")
+    os.environ.setdefault("GGA_COACH_KEEP_PAIRS", "2")
+    os.environ.setdefault("GGA_COACH_KEEP_PREFIX_THINK", "0")
+    os.environ.setdefault("GGA_COACH_STATEFUL", "1")
+    os.environ.setdefault("GGA_ENABLE_AUTOPILOT", "1")
+    os.environ.setdefault("GGA_CTL_MIN_ELAPSED_S", "3.0")
+    os.environ.setdefault("GGA_COACH_INTERVAL_S", "15.0")
+    os.environ.setdefault("GGA_COACH_CTL_INTERVAL_S", "6.0")
+    os.environ.setdefault("GGA_COACH_MIN_GAP_S", "6.0")
+    os.environ.setdefault("GGA_ACTOR_TIMEOUT_S", actor_timeout_s)
+    os.environ.setdefault("GGA_COACH_TIMEOUT_S", coach_timeout_s)
 
 
 def _prepare_draft_view(target_dir: Path, draft_dir: Path, work_root: Path) -> Path | None:
@@ -416,11 +513,7 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
         # Warm only the wheelhouse before uv install when prebuilt archive is absent.
         _precache_paths(wheelhouse_dir, threads=4, chunk_mb=16)
         host_py312 = _find_python312()
-        uv_exe = prefix / "uv"
-        with zipfile.ZipFile(uv_whls[0]) as zf:
-            members = [n for n in zf.namelist() if Path(n).name == "uv" and not n.endswith("/")]
-            uv_exe.write_bytes(zf.read(members[0]))
-        uv_exe.chmod(0o755)
+        uv_exe = _extract_uv_bin(uv_whls[0], prefix)
         if not py312_bin.exists():
             subprocess.run([str(uv_exe), "venv", "--python", host_py312, str(venv_dir)], env=install_env, check=True)
         pip_cmd = [str(uv_exe), "pip", "install", "--python", str(py312_bin), "--no-index", "--find-links", str(wheels_dir)]
@@ -433,33 +526,7 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
     if not cu13 or not (cu13[0] / "bin/nvcc").is_file():
         raise RuntimeError("Bundled CUDA 13 nvcc missing from Pennyroyal venv")
     cuda_home = cu13[0]
-    libdir = cuda_home / "lib"
-    lib64 = cuda_home / "lib64"
-    if not lib64.exists() and not lib64.is_symlink():
-        lib64.symlink_to("lib")
-    for so in sorted(libdir.glob("*.so.*")):
-        lnk = libdir / re.sub(r"\.so\..*$", ".so", so.name)
-        if not lnk.exists() and not lnk.is_symlink():
-            lnk.symlink_to(so.name)
-    if not (libdir / "libcuda.so").exists():
-        cands: list[Path] = []
-        for d in ("/usr/local/nvidia/lib64", "/usr/local/nvidia/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib64"):
-            cands.extend(sorted(p for p in Path(d).glob("libcuda.so*") if p.is_file()))
-        if not cands:
-            maps = subprocess.run(
-                [str(py312_bin), "-c", 'import torch; torch.cuda.init(); print(open("/proc/self/maps").read())'],
-                env=install_env,
-                text=True,
-                capture_output=True,
-                check=True,
-            ).stdout
-            cands = [Path(p) for p in re.findall(r"(/[^\s]*libcuda\.so[^\s]*)", maps)]
-        if not cands:
-            raise RuntimeError("libcuda.so not found for Pennyroyal JIT linker")
-        lnk = libdir / "libcuda.so"
-        if lnk.is_symlink():
-            lnk.unlink()
-        lnk.symlink_to(cands[0].resolve())
+    _link_cuda_dir(cuda_home, py312_bin, install_env, required=True)
 
     cxx = next((c for c in ("g++-15", "g++-14", "g++-13", "g++-12", "g++-11", "g++") if shutil.which(c)), None)
     if not cxx:
@@ -656,27 +723,220 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
-    os.environ["GGA_VLM_URL"] = f"http://127.0.0.1:{port}/v1"
-    os.environ["GGA_VLM_MODEL"] = model_name
-    os.environ["GGA_COACH_MODEL"] = model_name
-    os.environ["GGA_DISABLE_THINKING"] = "1"
-    os.environ.setdefault("GGA_ACTOR_WAIT_S", "0.52")
-    os.environ.setdefault("GGA_ACTOR_MOVING_WAIT_S", "0.33")
-    os.environ.setdefault("GGA_ACTOR_MAX_TOKENS", "56")
-    os.environ.setdefault("GGA_COACH_MAX_TOKENS", "700")
-    os.environ.setdefault("GGA_COACH_THINK_TOKENS", "950")
-    os.environ.setdefault("GGA_COACH_TRIM_TOKENS", "14000")
-    os.environ.setdefault("GGA_COACH_KEEP_PAIRS", "2")
-    os.environ.setdefault("GGA_COACH_KEEP_PREFIX_THINK", "0")
-    os.environ.setdefault("GGA_COACH_STATEFUL", "1")
-    os.environ.setdefault("GGA_ENABLE_AUTOPILOT", "1")
-    os.environ.setdefault("GGA_CTL_MIN_ELAPSED_S", "3.0")
-    os.environ.setdefault("GGA_COACH_INTERVAL_S", "15.0")
-    os.environ.setdefault("GGA_COACH_CTL_INTERVAL_S", "6.0")
-    os.environ.setdefault("GGA_COACH_MIN_GAP_S", "6.0")
-    os.environ.setdefault("GGA_ACTOR_TIMEOUT_S", "10.0")
-    os.environ.setdefault("GGA_COACH_TIMEOUT_S", "24.0")
+    _set_agent_vlm_env(port, model_name, engine="sglang", actor_timeout_s="10.0", coach_timeout_s="24.0")
     _log(f"Launched SGLang Pennyroyal PID={proc.pid} (draft={draft_view is not None}) -> {log_path}")
+    return proc, log_path
+
+
+def _maybe_start_vllm_nemotron() -> tuple[subprocess.Popen | None, Path | None]:
+    """Launch offline vLLM 0.34.0 serving Nemotron-3.5-Super-VL-120B-A12B-NVFP4 when attached."""
+    wheelhouse_lock = _find_first(
+        [
+            INPUT_ROOT / "datasets/debmalya84/vllm-0-34-0-wheels-py313/requirements.lock",
+            INPUT_ROOT / "debmalya84/vllm-0-34-0-wheels-py313/requirements.lock",
+            INPUT_ROOT / "vllm-0-34-0-wheels-py313/requirements.lock",
+        ],
+        "*/*vllm-0-34-0*/requirements.lock",
+        parent_levels=0,
+    )
+    if wheelhouse_lock is None:
+        wheelhouse_lock = _find_first([], "*vllm-0-34-0*/requirements.lock", parent_levels=0)
+    if wheelhouse_lock is None:
+        return None, None
+    wheelhouse_dir = wheelhouse_lock.parent
+    wheels_dir = wheelhouse_dir / "wheels" if (wheelhouse_dir / "wheels").is_dir() else wheelhouse_dir
+
+    nemotron_idx = _find_first(
+        [
+            INPUT_ROOT / "models/hcfighting/nemotron-3-5-super-vl-120b-a12b-nvfp4/transformers/original/1/model.safetensors.index.json",
+            INPUT_ROOT / "models/hcfighting/nemotron-3-5-super-vl-120b-a12b-nvfp4/Transformers/original/1/model.safetensors.index.json",
+            INPUT_ROOT / "hcfighting/nemotron-3-5-super-vl-120b-a12b-nvfp4/transformers/original/1/model.safetensors.index.json",
+            INPUT_ROOT / "hcfighting/nemotron-3-5-super-vl-120b-a12b-nvfp4/Transformers/original/1/model.safetensors.index.json",
+            INPUT_ROOT / "nemotron-3-5-super-vl-120b-a12b-nvfp4/transformers/original/1/model.safetensors.index.json",
+            INPUT_ROOT / "nemotron-3-5-super-vl-120b-a12b-nvfp4/Transformers/original/1/model.safetensors.index.json",
+        ],
+        "*/*/*nemotron-3-5*/*/*/*/model.safetensors.index.json",
+        parent_levels=0,
+    )
+    if nemotron_idx is None:
+        nemotron_idx = _find_first([], "*/*nemotron-3-5*/*/*/*/model.safetensors.index.json", parent_levels=0)
+    if nemotron_idx is None:
+        nemotron_idx = _find_first([], "*nemotron-3-5*/*/*/*/model.safetensors.index.json", parent_levels=0)
+    if nemotron_idx is None:
+        return None, None
+
+    model_dir = nemotron_idx.parent
+    vllm_whls = sorted(wheels_dir.glob("vllm-*.whl"))
+    uv_whls = sorted(wheels_dir.glob("uv-*.whl"))
+    if not vllm_whls or not uv_whls:
+        raise RuntimeError(f"Incomplete vLLM 0.34.0 wheelhouse under {wheels_dir}")
+    _log(f"Found Nemotron vLLM bundle: wheelhouse={wheelhouse_dir} model={model_dir}")
+
+    prefix = Path("/tmp/vllm-env")
+    prefix.mkdir(parents=True, exist_ok=True)
+    venv_dir = prefix / "venv"
+    py_bin = venv_dir / "bin" / "python"
+    vllm_bin = venv_dir / "bin" / "vllm"
+    install_env = dict(os.environ, UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never", PYTHONNOUSERSITE="1")
+    install_env.pop("PYTHONPATH", None)
+    marker = prefix / "installed.ok"
+    if not vllm_bin.exists() or not marker.is_file():
+        t_inst = time.time()
+        _precache_paths(wheels_dir, threads=8, chunk_mb=16)
+        host_py313 = _find_python313()
+        uv_exe = _extract_uv_bin(uv_whls[0], prefix)
+        if not py_bin.exists():
+            subprocess.run([str(uv_exe), "venv", "--python", host_py313, str(venv_dir)], env=install_env, check=True)
+        pip_cmd = [
+            str(uv_exe),
+            "pip",
+            "install",
+            "--python",
+            str(py_bin),
+            "--offline",
+            "--no-index",
+            "--find-links",
+            str(wheels_dir),
+        ]
+        subprocess.run([*pip_cmd, "-r", str(wheelhouse_lock)], env=install_env, check=True)
+        if not vllm_bin.exists():
+            subprocess.run([*pip_cmd, "--reinstall", "--no-deps", str(vllm_whls[0])], env=install_env, check=True)
+        marker.write_text("ok\n")
+        _log(f"Installed vLLM 0.34.0 environment in {time.time() - t_inst:.1f}s -> {venv_dir}")
+
+    nv_lib_dirs = sorted({p for p in venv_dir.glob("lib/python*/site-packages/nvidia/*/lib") if p.is_dir()})
+    nvcc_cands = sorted(p for p in venv_dir.glob("lib/python*/site-packages/nvidia/*/bin/nvcc") if p.is_file())
+    cuda_home = nvcc_cands[0].parents[1] if nvcc_cands else None
+    if cuda_home is not None:
+        _link_cuda_dir(cuda_home, py_bin, install_env, required=False)
+
+    cxx = next((c for c in ("g++-15", "g++-14", "g++-13", "g++-12", "g++-11", "g++") if shutil.which(c)), None)
+    cache_root = prefix / "cache"
+    for sub in ("huggingface", "torch", "torchinductor", "triton", "flashinfer", "cuda", "vllm"):
+        (cache_root / sub).mkdir(parents=True, exist_ok=True)
+    srv_env = dict(os.environ)
+    srv_env.pop("PYTHONPATH", None)
+    extra_bins = ([str(cuda_home / "bin")] if cuda_home is not None else []) + [str(venv_dir / "bin")]
+    extra_libs = (
+        [str(cuda_home / "lib64"), str(cuda_home / "lib")] if cuda_home is not None else []
+    ) + [str(p) for p in nv_lib_dirs]
+    srv_env.update(
+        {
+            "PYTHONNOUSERSITE": "1",
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "HF_DATASETS_OFFLINE": "1",
+            "UV_OFFLINE": "1",
+            "UV_PYTHON_DOWNLOADS": "never",
+            "VLLM_NO_USAGE_STATS": "1",
+            "DO_NOT_TRACK": "1",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "PATH": ":".join([*extra_bins, srv_env.get("PATH", "")]),
+            "LD_LIBRARY_PATH": ":".join([*extra_libs, srv_env.get("LD_LIBRARY_PATH", "")]),
+            "TORCH_CUDA_ARCH_LIST": "12.0",
+            "HF_HOME": str(cache_root / "huggingface"),
+            "XDG_CACHE_HOME": str(cache_root),
+            "TORCH_HOME": str(cache_root / "torch"),
+            "CUDA_CACHE_PATH": str(cache_root / "cuda"),
+            "TORCHINDUCTOR_CACHE_DIR": str(cache_root / "torchinductor"),
+            "TRITON_CACHE_DIR": str(cache_root / "triton"),
+            "FLASHINFER_WORKSPACE_BASE": str(cache_root / "flashinfer"),
+            "VLLM_CACHE_ROOT": str(cache_root / "vllm"),
+            "OMP_NUM_THREADS": "8",
+            "MKL_NUM_THREADS": "8",
+            "TOKENIZERS_PARALLELISM": "false",
+            "MAX_JOBS": "8",
+            "CMAKE_BUILD_PARALLEL_LEVEL": "8",
+            "FLASHINFER_NINJA_JOBS": "8",
+            "TORCHINDUCTOR_COMPILE_THREADS": "8",
+        }
+    )
+    if cuda_home is not None:
+        srv_env["CUDA_HOME"] = str(cuda_home)
+        srv_env["CUDACXX"] = str(cuda_home / "bin/nvcc")
+    if cxx is not None:
+        srv_env["CC"] = cxx.replace("g++", "gcc")
+        srv_env["CXX"] = cxx
+        srv_env["CUDAHOSTCXX"] = cxx
+
+    port = 8001
+    model_name = "nemotron-3.5-super-vl"
+    cmd = [
+        str(vllm_bin),
+        "serve",
+        str(model_dir),
+        "--served-model-name",
+        model_name,
+        "--trust-remote-code",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--tensor-parallel-size",
+        "1",
+        "--gpu-memory-utilization",
+        "0.90",
+        "--max-model-len",
+        "65536",
+        "--max-num-seqs",
+        "4",
+        "--max-num-batched-tokens",
+        "8192",
+        "--max-cudagraph-capture-size",
+        "16",
+        "--kv-cache-dtype",
+        "fp8",
+        "--block-size",
+        "64",
+        "--prefix-match-unit",
+        "64",
+        "--enable-prefix-caching",
+        "--mamba-backend",
+        "flashinfer",
+        "--mamba-ssm-cache-dtype",
+        "float16",
+        "--enable-mamba-cache-stochastic-rounding",
+        "--mamba-cache-philox-rounds",
+        "5",
+        "--enable-mamba-shared-prefix-checkpoint",
+        "--async-scheduling",
+        "--limit-mm-per-prompt",
+        '{"image":8,"video":0,"audio":0}',
+        "--reasoning-parser",
+        "nemotron_v3",
+        "--tool-call-parser",
+        "qwen3_coder",
+        "--enable-auto-tool-choice",
+        "--default-chat-template-kwargs",
+        '{"truncate_history_thinking":false}',
+        "--speculative-config",
+        '{"method":"mtp","num_speculative_tokens":3}',
+    ]
+
+    if os.environ.get("GGA_VLLM_PRECACHE_WEIGHTS", "1") == "1":
+        paths_to_warm = _collect_shard_files(model_dir)
+        if paths_to_warm:
+            threading.Thread(
+                target=_precache_paths,
+                args=tuple(paths_to_warm),
+                kwargs={"threads": 12, "chunk_mb": 32},
+                daemon=True,
+            ).start()
+
+    global _SGLANG_LAUNCH_SPEC
+    log_path = WORKING_DIR / "vllm_serve.log"
+    log_fh = log_path.open("w")
+    _SGLANG_LAUNCH_SPEC = {"cmd": cmd, "env": srv_env, "log_path": log_path}
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(WORKING_DIR),
+        env=srv_env,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    _set_agent_vlm_env(port, model_name, engine="vllm", actor_timeout_s="12.0", coach_timeout_s="30.0")
+    _log(f"Launched vLLM 0.34.0 Nemotron PID={proc.pid} -> {log_path}")
     return proc, log_path
 
 
@@ -778,13 +1038,19 @@ def _warmup_vlm(url: str, model: str) -> None:
         )
         t0 = time.time()
         with urllib.request.urlopen(req, timeout=60) as resp:
-            txt = json.loads(resp.read())["choices"][0]["message"].get("content", "")
+            msg = json.loads(resp.read())["choices"][0]["message"]
+            txt = msg.get("content") or msg.get("reasoning_content") or msg.get("reasoning") or ""
         _log(f"Actor HTTP warmup ({tag}) OK in {time.time() - t0:.2f}s -> {txt.strip()[:60]}")
     if int(os.environ.get("GGA_COACH_THINK_TOKENS", "0") or 0) > 0:
         try:
             t0 = time.time()
             c_imgs = [{"type": "image_url", "image_url": {"url": b64_16_10}} for _ in range(3)]
             c_imgs.append({"type": "text", "text": "Say ok."})
+            coach_kw = (
+                {"enable_thinking": True, "truncate_history_thinking": False}
+                if os.environ.get("GGA_VLM_ENGINE") == "vllm"
+                else {"enable_thinking": True, "preserve_thinking": True}
+            )
             body = {
                 "model": model,
                 "messages": [
@@ -795,7 +1061,7 @@ def _warmup_vlm(url: str, model: str) -> None:
                 "temperature": 0.6,
                 "top_p": 0.95,
                 "top_k": 20,
-                "chat_template_kwargs": {"enable_thinking": True, "preserve_thinking": True},
+                "chat_template_kwargs": coach_kw,
             }
             req = urllib.request.Request(
                 url + "/chat/completions",
@@ -1183,7 +1449,9 @@ def main() -> None:
     os.environ.setdefault("GGA_DEFAULT_HOLD_MS", "1400")
 
     _stage_agent_code()
-    srv_proc, srv_log = _maybe_start_sglang_pennyroyal()
+    srv_proc, srv_log = _maybe_start_vllm_nemotron()
+    if srv_proc is None:
+        srv_proc, srv_log = _maybe_start_sglang_pennyroyal()
     if srv_proc is None:
         srv_proc, srv_log = _maybe_start_gemma_server(harness_root)
     proc_box: list[subprocess.Popen | None] = [srv_proc]
