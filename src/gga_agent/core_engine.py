@@ -22,6 +22,9 @@ SERVED_MODEL_NAME = os.environ.get("GGA_VLM_MODEL", "flashnext").strip() or "fla
 SERVED_MODEL_PORT = 8001
 _raw_vlm_url = os.environ.get("GGA_VLM_URL", f"http://127.0.0.1:{SERVED_MODEL_PORT}/v1").strip().rstrip("/")
 FLASH_URL = _raw_vlm_url[:-3] if _raw_vlm_url.endswith("/v1") else _raw_vlm_url
+COACH_MODEL_NAME = os.environ.get("GGA_COACH_MODEL", SERVED_MODEL_NAME).strip() or SERVED_MODEL_NAME
+_raw_coach_url = os.environ.get("GGA_COACH_URL", "").strip().rstrip("/")
+COACH_URL = (_raw_coach_url[:-3] if _raw_coach_url.endswith("/v1") else _raw_coach_url) if _raw_coach_url else None
 LOG = "/kaggle/working/sglang_serve.log"
 FLASH_PROC = None
 FLASH_ARGS = None
@@ -30,6 +33,16 @@ FLASH_ARGS = None
 def _flash_healthy(timeout=2.0):
     try:
         with urllib.request.urlopen(f"{FLASH_URL}/health", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _coach_healthy(timeout=1.5):
+    if not COACH_URL or COACH_URL == FLASH_URL:
+        return _flash_healthy(timeout)
+    try:
+        with urllib.request.urlopen(f"{COACH_URL}/health", timeout=timeout) as r:
             return r.status == 200
     except Exception:
         return False
@@ -86,18 +99,33 @@ class FlashNextBackend:
     timing = dict(ACT_SECONDS=0.0, PLAN_SECONDS=2.5, PLAN_EVERY_S=15.0, PLAN_MIN_GAP_S=6.0,
                   ACT_MAX_TOKENS=56, PLAN_MAX_TOKENS=1000)
 
-    def __init__(self, url, model):
+    def __init__(self, url, model, coach_url=None, coach_model=None):
         self.url, self.model = url.rstrip('/'), model
+        self.coach_url = (coach_url or url).rstrip('/')
+        self.coach_model = coach_model or model
+        self._tls = threading.local()
+
+    def _endpoint(self):
+        return (getattr(self._tls, 'url', None) or self.url).rstrip('/')
+
+    @contextlib.contextmanager
+    def _use_coach(self):
+        prev = getattr(self._tls, 'url', None)
+        self._tls.url = self.coach_url
+        try:
+            yield
+        finally:
+            self._tls.url = prev
 
     @staticmethod
     def _extract_thought(msg):
         return (msg.get('reasoning_content') or msg.get('reasoning') or '').strip()
 
-    @staticmethod
-    def _coach_chat_kwargs(enable_thinking, preserve=True):
+    def _coach_chat_kwargs(self, enable_thinking, preserve=True):
         kwargs = {'enable_thinking': bool(enable_thinking)}
-        if os.environ.get('GGA_VLM_ENGINE', 'sglang').strip().lower() == 'vllm':
-            # Keep prior-turn <think> blocks intact so vLLM prefix cache holds across Coach turns.
+        cmodel = (getattr(self, 'coach_model', None) or self.model or '').lower()
+        if os.environ.get('GGA_VLM_ENGINE', 'sglang').strip().lower() == 'vllm' and 'nemotron' in cmodel:
+            # Keep prior-turn <think> blocks intact so vLLM prefix cache holds across Nemotron Coach turns.
             kwargs['truncate_history_thinking'] = False
         elif preserve:
             kwargs['preserve_thinking'] = True
@@ -124,6 +152,7 @@ class FlashNextBackend:
         if mode == 'line':
             body['stop'] = ['\n']
         if mode == 'plan' and COACH_THINK > 0:
+            body['model'] = self.coach_model
             return self._think_plan(body, prefill, max_new, budget=budget)
         req = urllib.request.Request(f'{self.url}/v1/chat/completions', data=json.dumps(body).encode(),
                                      headers={'Content-Type': 'application/json'})
@@ -136,7 +165,7 @@ class FlashNextBackend:
         return out
 
     def _post(self, body, timeout):
-        req = urllib.request.Request(f'{self.url}/v1/chat/completions', data=json.dumps(body).encode(),
+        req = urllib.request.Request(f'{self._endpoint()}/v1/chat/completions', data=json.dumps(body).encode(),
                                      headers={'Content-Type': 'application/json'})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read())['choices'][0]
@@ -148,9 +177,11 @@ class FlashNextBackend:
     def _think_plan(self, body, prefill, max_new, budget=None):
         t0 = time.time()
         think_toks = COACH_THINK if budget is None else int(budget)
-        tb = dict(body, temperature=0.6, top_p=0.95, top_k=20, max_tokens=think_toks + int(max_new),
+        tb = dict(body, model=self.coach_model, temperature=0.6, top_p=0.95, top_k=20,
+                  max_tokens=think_toks + int(max_new),
                   chat_template_kwargs=self._coach_chat_kwargs(True, preserve=False))
-        ch = self._post(tb, 150)
+        with self._use_coach():
+            ch = self._post(tb, 150)
         msg = ch.get('message') or {}
         out = self._strip_think(msg.get('content'))
         thought = self._extract_thought(msg)
@@ -159,12 +190,13 @@ class FlashNextBackend:
         if not out or ch.get('finish_reason') == 'length' or 'SCREEN' not in out.upper():
             COACH_STATS['fallbacks'] += 1
             fb = json.loads(json.dumps(body))
-            fb.update(temperature=0.0, top_p=1.0, top_k=1, max_tokens=int(max_new),
+            fb.update(model=self.coach_model, temperature=0.0, top_p=1.0, top_k=1, max_tokens=int(max_new),
                       chat_template_kwargs=self._coach_chat_kwargs(False, preserve=False))
             last = fb['messages'][1]['content'][-1]
             last['text'] = (last['text'] + '\n\nYOUR ANALYSIS SO FAR (unfinished):\n' + thought[-3000:]
                             + '\n\nNow reply in exactly the required format.')
-            out2 = self._strip_think((self._post(fb, 60).get('message') or {}).get('content'))
+            with self._use_coach():
+                out2 = self._strip_think((self._post(fb, 60).get('message') or {}).get('content'))
             if out2:
                 out = out2
         COACH_STATS['seconds'] += time.time() - t0
@@ -173,7 +205,7 @@ class FlashNextBackend:
         return out
 
     def _post_full(self, body, timeout):
-        req = urllib.request.Request(f'{self.url}/v1/chat/completions', data=json.dumps(body).encode(),
+        req = urllib.request.Request(f'{self._endpoint()}/v1/chat/completions', data=json.dumps(body).encode(),
                                      headers={'Content-Type': 'application/json'})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             d = json.loads(r.read())
@@ -181,12 +213,13 @@ class FlashNextBackend:
 
     def _legacy_fallback_post(self, body, thought, max_new):
         fb = json.loads(json.dumps(body))
-        fb.update(temperature=0.0, top_p=1.0, top_k=1, max_tokens=int(max_new),
+        fb.update(model=self.coach_model, temperature=0.0, top_p=1.0, top_k=1, max_tokens=int(max_new),
                   chat_template_kwargs=self._coach_chat_kwargs(False, preserve=True))
         last = fb['messages'][-1]['content'][-1]
         last['text'] = (last['text'] + '\n\nYOUR ANALYSIS SO FAR (unfinished):\n' + thought[-3000:]
                         + '\n\nNow reply in exactly the required format.')
-        return self._post_full(fb, 60)
+        with self._use_coach():
+            return self._post_full(fb, 60)
 
     def _converse(self, convo, system, images, text, prefill, max_new, budget=None):
         """A coach call inside the game's conversation (STATEFUL); the turn and reply are appended to it."""
@@ -194,66 +227,67 @@ class FlashNextBackend:
         think_toks = COACH_THINK if budget is None else int(budget)
         user = {'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': self._data_url(im)}}
                                             for im in images] + [{'type': 'text', 'text': text}]}
-        body = {'model': self.model, 'messages': [{'role': 'system', 'content': system}] + convo.messages + [user],
+        body = {'model': self.coach_model, 'messages': [{'role': 'system', 'content': system}] + convo.messages + [user],
                 'temperature': 0.6, 'top_p': 0.95, 'top_k': 20, 'max_tokens': think_toks + int(max_new),
                 'skip_special_tokens': True,
                 'chat_template_kwargs': self._coach_chat_kwargs(True, preserve=True)}
         global CONVO_THINK_IN_CONTENT
-        try:
-            ch, usage = self._post_full(body, 150)
-        except urllib.error.HTTPError as e:
-            COACH_STATS['errors'] += 1
-            if e.code in (400, 422) and not CONVO_THINK_IN_CONTENT and any('reasoning_content' in m for m in convo.messages):
-                # the server refused the separate reasoning field: carry the reasoning inside the content
-                CONVO_THINK_IN_CONTENT = True
-                COACH_STATS['think_in_content'] = 1
-                for m in convo.messages:
-                    r = m.pop('reasoning_content', None)
-                    if r:
-                        m['content'] = '<think>\n' + r + '\n</think>\n\n' + m['content']
-                body['messages'] = [{'role': 'system', 'content': system}] + convo.messages + [user]
+        with self._use_coach():
+            try:
                 ch, usage = self._post_full(body, 150)
-            else:
-                convo.tokens = 10 ** 9  # a too-long conversation must not fail every call: trim before the next
+            except urllib.error.HTTPError as e:
+                COACH_STATS['errors'] += 1
+                if e.code in (400, 422) and not CONVO_THINK_IN_CONTENT and any('reasoning_content' in m for m in convo.messages):
+                    # the server refused the separate reasoning field: carry the reasoning inside the content
+                    CONVO_THINK_IN_CONTENT = True
+                    COACH_STATS['think_in_content'] = 1
+                    for m in convo.messages:
+                        r = m.pop('reasoning_content', None)
+                        if r:
+                            m['content'] = '<think>\n' + r + '\n</think>\n\n' + m['content']
+                    body['messages'] = [{'role': 'system', 'content': system}] + convo.messages + [user]
+                    ch, usage = self._post_full(body, 150)
+                else:
+                    convo.tokens = 10 ** 9  # a too-long conversation must not fail every call: trim before the next
+                    raise
+            except Exception:
+                COACH_STATS['errors'] += 1
+                convo.tokens = 10 ** 9
                 raise
-        except Exception:
-            COACH_STATS['errors'] += 1
-            convo.tokens = 10 ** 9
-            raise
-        msg = ch.get('message') or {}
-        out = self._strip_think(msg.get('content'))
-        thought = self._extract_thought(msg)
-        COACH_STATS['calls'] += 1
-        COACH_STATS['think_chars'] += len(thought)
-        COACH_STATS['prompt_tokens'] += int(usage.get('prompt_tokens') or 0)
-        COACH_STATS['cached_tokens'] += int((usage.get('prompt_tokens_details') or {}).get('cached_tokens') or 0)
-        size = int(usage.get('prompt_tokens') or 0) + int(usage.get('completion_tokens') or 0)
-        if not out or ch.get('finish_reason') == 'length' or 'SCREEN' not in out.upper():
-            COACH_STATS['fallbacks'] += 1
-            if V34_COACH_CACHE_FB:
-                partial = {'role': 'assistant', 'content': out or '(thinking truncated)'}
-                if thought:
-                    if CONVO_THINK_IN_CONTENT:
-                        partial['content'] = '<think>\n' + thought[-2800:] + '\n</think>\n\n' + partial['content']
-                    else:
-                        partial['reasoning_content'] = thought[-2800:]
-                follow = {'role': 'user', 'content': 'Stop thinking and output ONLY the final formatted fields now '
-                          '(SCREEN, SCORE, LEARNED, PLAN, MODE, ACT, CODE).'}
-                fb = {'model': self.model,
-                      'messages': [{'role': 'system', 'content': system}] + convo.messages + [user, partial, follow],
-                      'temperature': 0.0, 'top_p': 1.0, 'top_k': 1, 'max_tokens': int(max_new),
-                      'skip_special_tokens': True,
-                      'chat_template_kwargs': self._coach_chat_kwargs(False, preserve=True)}
-                try:
-                    ch2, usage2 = self._post_full(fb, 60)
-                except Exception:
+            msg = ch.get('message') or {}
+            out = self._strip_think(msg.get('content'))
+            thought = self._extract_thought(msg)
+            COACH_STATS['calls'] += 1
+            COACH_STATS['think_chars'] += len(thought)
+            COACH_STATS['prompt_tokens'] += int(usage.get('prompt_tokens') or 0)
+            COACH_STATS['cached_tokens'] += int((usage.get('prompt_tokens_details') or {}).get('cached_tokens') or 0)
+            size = int(usage.get('prompt_tokens') or 0) + int(usage.get('completion_tokens') or 0)
+            if not out or ch.get('finish_reason') == 'length' or 'SCREEN' not in out.upper():
+                COACH_STATS['fallbacks'] += 1
+                if V34_COACH_CACHE_FB:
+                    partial = {'role': 'assistant', 'content': out or '(thinking truncated)'}
+                    if thought:
+                        if CONVO_THINK_IN_CONTENT:
+                            partial['content'] = '<think>\n' + thought[-2800:] + '\n</think>\n\n' + partial['content']
+                        else:
+                            partial['reasoning_content'] = thought[-2800:]
+                    follow = {'role': 'user', 'content': 'Stop thinking and output ONLY the final formatted fields now '
+                              '(SCREEN, SCORE, LEARNED, PLAN, MODE, ACT, CODE).'}
+                    fb = {'model': self.coach_model,
+                          'messages': [{'role': 'system', 'content': system}] + convo.messages + [user, partial, follow],
+                          'temperature': 0.0, 'top_p': 1.0, 'top_k': 1, 'max_tokens': int(max_new),
+                          'skip_special_tokens': True,
+                          'chat_template_kwargs': self._coach_chat_kwargs(False, preserve=True)}
+                    try:
+                        ch2, usage2 = self._post_full(fb, 60)
+                    except Exception:
+                        ch2, usage2 = self._legacy_fallback_post(body, thought, max_new)
+                else:
                     ch2, usage2 = self._legacy_fallback_post(body, thought, max_new)
-            else:
-                ch2, usage2 = self._legacy_fallback_post(body, thought, max_new)
-            out2 = self._strip_think((ch2.get('message') or {}).get('content'))
-            if out2:
-                out = out2
-            size = max(size, int(usage2.get('prompt_tokens') or 0) + int(usage2.get('completion_tokens') or 0))
+                out2 = self._strip_think((ch2.get('message') or {}).get('content'))
+                if out2:
+                    out = out2
+                size = max(size, int(usage2.get('prompt_tokens') or 0) + int(usage2.get('completion_tokens') or 0))
         COACH_STATS['seconds'] += time.time() - t0
         if prefill and not out.lstrip().upper().startswith(prefill.rstrip(':').upper()):
             out = prefill + ' ' + out
@@ -261,20 +295,36 @@ class FlashNextBackend:
         return out
 
     def warmup(self):
-        # Pre-compile SGLang ViT/prefill kernels for 1024px and cropped 800px 16:10 / 16:9 Actor frames
+        # Pre-compile Actor ViT/prefill kernels for 1024px/640px and cropped 800px 16:10 / 16:9 shapes
         for w, h in ((1024, 640), (1024, 576), (800, 500), (800, 450)):
             img = Image.new('RGB', (w, h), (40, 44, 52))
             self.generate('Reply with one word.', [img], 'Say ok.', '', 4, 'line')
 
 
 class BackendManager:
-    """Waits for the SGLang server; relaunches it (once per crash, up to 2 times) if it dies mid-run."""
+    """Waits for the VLM servers; relaunches Actor (once per crash, up to 2 times) if it dies mid-run."""
 
     def __init__(self):
-        self.flash = FlashNextBackend(FLASH_URL, SERVED_MODEL_NAME)
+        self.flash = FlashNextBackend(FLASH_URL, SERVED_MODEL_NAME, COACH_URL, COACH_MODEL_NAME)
         self.backend, self.state, self.errors, self.relaunches = None, 'starting', 0, 0
         self._last_poll = 0.0
+        self._coach_ok = self.flash.coach_url == self.flash.url
+        self._coach_poll = 0.0
         self.timing = FlashNextBackend.timing
+
+    def coach_ready(self):
+        if self.flash.coach_url == self.flash.url:
+            return self.ready()
+        if self._coach_ok:
+            return True
+        now = time.time()
+        if now - self._coach_poll < 3.0:
+            return False
+        self._coach_poll = now
+        if _coach_healthy(1.5):
+            self._coach_ok = True
+            return True
+        return False
 
     def _relaunch(self, why):
         print(f'SGLang problem: {why}')
@@ -2094,7 +2144,7 @@ class QwenAgent:
             # turns: ask again once the coach's move has played and the screen has settled
             need_plan = (self.turn_ops is None and self.turn_until is not None and el >= self.turn_until
                          and (self.turn_still >= 3 or el >= self.turn_until + TURN_SETTLE_MAX_S))
-        if need_plan and self.pending_plan is None and BACKGROUND_COACH.available():
+        if need_plan and self.pending_plan is None and BACKGROUND_COACH.available() and MANAGER.coach_ready():
             self.coach_reply_can_act = True
             self.pending_plan = (BACKGROUND_COACH.start(self._plan_request(info, el, refused)), self.game_epoch)
             self.plan_t = el
@@ -2166,10 +2216,10 @@ class QwenAgent:
             self.unstick_i += 1
         else:
             self.mode = 'act'
-            img = self._view(frame)
+            act_imgs = self._actor_views(frame, el)
             try:
-                text = MANAGER.generate(SYSTEM_ACT, [img], self._act_prompt(info, el, refused, skey), '',
-                                        T('ACT_MAX_TOKENS'), 'line')
+                text = MANAGER.generate(SYSTEM_ACT, act_imgs, self._act_prompt(info, el, refused, skey, len(act_imgs)),
+                                        '', T('ACT_MAX_TOKENS'), 'line')
             except Exception as e:
                 print('actor error:', repr(e)[:160])
                 text = ''
@@ -2230,16 +2280,42 @@ class QwenAgent:
         sx, sy = W / fw, H / fh
         self.box = (int(round(x0 * sx)), int(round(y0 * sy)), int(round(x1 * sx)), int(round(y1 * sy)))
 
-    def _view(self, frame):
-        """What the model sees: the game area (or the whole frame), at least UPSCALE_TO px, grid on top."""
+    def _view(self, frame, max_side=None):
+        """What the model sees: the game area (or the whole frame), scaled cleanly with optional grid."""
         im = frame.crop(self.fbox) if self.fbox else frame.copy()
         side = max(im.size)
         if side < UPSCALE_TO:
             k = min(3, -(-UPSCALE_TO // side))
             im = im.resize((im.size[0] * k, im.size[1] * k), Image.NEAREST)
-        im.thumbnail((IMG_SIDE, IMG_SIDE))
+        limit = int(max_side) if max_side else IMG_SIDE
+        im.thumbnail((limit, limit))
         self.view_box = self.box
         return grid_overlay(im) if GRID_OVERLAY else im
+
+    def _actor_views(self, frame, el):
+        """Return 1 or up to GGA_ACTOR_FRAMES recent cropped frames at GGA_ACTOR_IMG_SIDE for fast reflexes."""
+        side = int(os.environ.get('GGA_ACTOR_IMG_SIDE', '0') or 0) or IMG_SIDE
+        n_frames = max(1, min(3, int(os.environ.get('GGA_ACTOR_FRAMES', '1') or 1)))
+        now_im = self._view(frame, max_side=side)
+        if n_frames <= 1 or len(self.frames) < 2:
+            return [now_im]
+        older_candidates = [f for f in list(self.frames)[:-1] if el - f[0] >= 0.12]
+        if not older_candidates:
+            return [now_im]
+        picked = []
+        target_ages = [0.25 * (n_frames - 1 - i) for i in range(n_frames - 1)]
+        for age in target_ages:
+            best = min(older_candidates, key=lambda f: abs((el - f[0]) - age))
+            if all(abs(best[0] - p[0]) >= 0.08 for p in picked):
+                picked.append(best)
+        out = []
+        for _, jpg in picked:
+            try:
+                out.append(self._view(Image.open(io.BytesIO(jpg)).convert('RGB'), max_side=side))
+            except Exception:
+                pass
+        out.append(now_im)
+        return out
 
     def _looping(self):
         if len(self.log) < 4:
@@ -2284,7 +2360,7 @@ class QwenAgent:
         rem = info.get('remaining_s')
         return f'Game time: {el:.0f} s played' + (f', {float(rem):.0f} s left.' if rem is not None else '.')
 
-    def _act_prompt(self, info, el, refused, skey):
+    def _act_prompt(self, info, el, refused, skey, n_imgs=1):
         text = [self._brief(info), self._time(info, el)]
         if self.notes:
             text.append('NOTES from your coach:\n' + self.notes)
@@ -2292,7 +2368,10 @@ class QwenAgent:
         w = self._warnings(refused, skey)
         if w:
             text.append('WARNING: ' + w)
-        text.append('The screenshot is NOW. Your commands:')
+        if n_imgs >= 2:
+            text.append(f'Screenshots: {n_imgs} recent frames in order (oldest to NOW). Your commands:')
+        else:
+            text.append('The screenshot is NOW. Your commands:')
         return '\n'.join(text)
 
     def _plan_request(self, info, el, refused):

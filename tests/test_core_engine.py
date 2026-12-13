@@ -721,3 +721,82 @@ def test_v103_vllm_nemotron_support(monkeypatch):
     assert "ozertuu/gga-sglang-cache-builder" in base_meta["kernel_sources"]
 
 
+def test_v104_dual_model_routing_and_actor_frames(monkeypatch):
+    import importlib.util
+    import json
+    from pathlib import Path
+    from PIL import Image
+    from gga_agent import core_engine as oc
+
+    backend = oc.FlashNextBackend(
+        "http://127.0.0.1:8001",
+        "actor",
+        coach_url="http://127.0.0.1:8002",
+        coach_model="coach",
+    )
+    assert backend._coach_chat_kwargs(True) == {"enable_thinking": True, "preserve_thinking": True}
+
+    calls = []
+
+    def _fake_post_full(body, timeout):
+        calls.append((backend._endpoint(), body))
+        return (
+            {
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "SCREEN: Active\nSCORE: 1\nLEARNED: - ok\nPLAN: - go\nMODE: coach\nACT: tap Space\nCODE:\n",
+                    "reasoning": "checked dual coach",
+                },
+            },
+            {"prompt_tokens": 500, "completion_tokens": 30},
+        )
+
+    monkeypatch.setattr(backend, "_post_full", _fake_post_full)
+    convo = oc.CoachConvo()
+    im = Image.new("RGB", (64, 40), (30, 40, 50))
+    backend._converse(convo, "sys", [im], "obs", "", 700)
+    assert calls[0][0] == "http://127.0.0.1:8002"
+    assert calls[0][1]["model"] == "coach"
+    assert calls[0][1]["chat_template_kwargs"] == {"enable_thinking": True, "preserve_thinking": True}
+
+    # Actor frame downscaling + 2-frame motion views
+    monkeypatch.setenv("GGA_ACTOR_IMG_SIDE", "640")
+    monkeypatch.setenv("GGA_ACTOR_FRAMES", "2")
+    ag = oc.Agent()
+    tools = _tools()
+    f0 = _solid_jpeg((40, 80, 120), (100, 100, 220, 180, (255, 220, 60)))
+    f1 = _solid_jpeg((40, 80, 120), (140, 100, 260, 180, (255, 220, 60)))
+    ag.step(_obs(0.2, f0), tools)
+    ag.step(_obs(0.5, f1), tools)
+    big_frame = Image.new("RGB", (1280, 720), (40, 40, 40))
+    views = ag.gemma._actor_views(big_frame, 0.5)
+    assert len(views) == 2
+    assert all(max(v.size) <= 640 for v in views)
+    prompt2 = ag.gemma._act_prompt({"description": "demo", "controls": "arrows"}, 0.5, None, None, len(views))
+    assert "2 recent frames" in prompt2
+
+    # deploy_kaggle _build_kernel_metadata supports dual cleanly
+    root = Path(__file__).resolve().parents[1]
+    base_meta = json.loads((root / "kaggle" / "kernel-metadata.json").read_text())
+    spec = importlib.util.spec_from_file_location("deploy_kaggle", root / "scripts" / "deploy_kaggle.py")
+    dk = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dk)
+    dual_meta = dk._build_kernel_metadata(
+        base_meta,
+        slot="a",
+        dataset_id="cyberwinner/gga-agent-code",
+        title="GGA Agent Runner",
+        kernel_id="cyberwinner/gga-agent-runner",
+        vlm="dual",
+    )
+    assert "debmalya84/vllm-0-34-0-wheels-py313" in dual_meta["dataset_sources"]
+    assert dual_meta["kernel_sources"] == []
+    assert dual_meta["model_sources"] == [
+        "mikedan7/qwen3-8-27b-fp8-official/PyTorch/hf-fp8/1",
+        "limamateus/qwen3-5-4b/PyTorch/default/1",
+    ]
+    assert "ozertuu/gga-sglang-cache-builder" in base_meta["kernel_sources"]
+
+
+

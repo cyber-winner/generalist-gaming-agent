@@ -96,13 +96,19 @@ def _build_kernel_metadata(base_meta: dict, slot: str, dataset_id: str, title: s
     kmeta["id"] = kernel_id
     kmeta["title"] = title
     ds_sources = [dataset_id if ds == str(SLOTS["a"]["dataset_id"]) else ds for ds in kmeta.get("dataset_sources", [])]
-    if vlm == "nemotron":
+    if vlm in ("nemotron", "dual"):
         ds_sources = [
             "debmalya84/vllm-0-34-0-wheels-py313" if ds == "dfranzen/pennyroyal-v253" else ds
             for ds in ds_sources
         ]
         kmeta["kernel_sources"] = []
-        kmeta["model_sources"] = ["hcfighting/nemotron-3-5-super-vl-120b-a12b-nvfp4/Transformers/original/1"]
+        if vlm == "nemotron":
+            kmeta["model_sources"] = ["hcfighting/nemotron-3-5-super-vl-120b-a12b-nvfp4/Transformers/original/1"]
+        else:
+            kmeta["model_sources"] = [
+                "mikedan7/qwen3-8-27b-fp8-official/PyTorch/hf-fp8/1",
+                "limamateus/qwen3-5-4b/PyTorch/default/1",
+            ]
     kmeta["dataset_sources"] = ds_sources
     return kmeta
 
@@ -205,7 +211,7 @@ def pull_output(args: argparse.Namespace) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--slot", choices=sorted(SLOTS), default="a", help="Concurrent Kaggle runner slot (default: a)")
-    ap.add_argument("--vlm", choices=("qwen", "nemotron"), default="qwen", help="VLM model profile to attach on push-kernel")
+    ap.add_argument("--vlm", choices=("qwen", "nemotron", "dual"), default="qwen", help="VLM model profile to attach on push-kernel")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_sync = sub.add_parser("sync-code", help="Upload src/ to private Kaggle dataset")

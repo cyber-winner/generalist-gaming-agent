@@ -30,6 +30,7 @@ WORKING_DIR = Path("/kaggle/working")
 INPUT_ROOT = Path("/kaggle/input")
 RERUN = os.getenv("KAGGLE_IS_COMPETITION_RERUN") is not None
 _SGLANG_LAUNCH_SPEC: dict[str, object] | None = None
+_EXTRA_VLM_SPECS: list[dict[str, object]] = []
 # On competition rerun, hand off to GGAInferenceServer inside Kaggle's 15-min startup cap;
 # off-rerun benchmarks wait for full model warmup before running holdout + sample suites.
 SERVE_DEADLINE_S = (13.5 if RERUN else 20.0) * 60.0
@@ -728,8 +729,8 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
     return proc, log_path
 
 
-def _maybe_start_vllm_nemotron() -> tuple[subprocess.Popen | None, Path | None]:
-    """Launch offline vLLM 0.34.0 serving Nemotron-3.5-Super-VL-120B-A12B-NVFP4 when attached."""
+def _ensure_vllm_env() -> tuple[Path, Path, dict[str, str]] | None:
+    """Install offline vLLM 0.34.0 wheelhouse once (when attached) and return (wheelhouse, vllm_bin, srv_env)."""
     wheelhouse_lock = _find_first(
         [
             INPUT_ROOT / "datasets/debmalya84/vllm-0-34-0-wheels-py313/requirements.lock",
@@ -742,35 +743,13 @@ def _maybe_start_vllm_nemotron() -> tuple[subprocess.Popen | None, Path | None]:
     if wheelhouse_lock is None:
         wheelhouse_lock = _find_first([], "*vllm-0-34-0*/requirements.lock", parent_levels=0)
     if wheelhouse_lock is None:
-        return None, None
+        return None
     wheelhouse_dir = wheelhouse_lock.parent
     wheels_dir = wheelhouse_dir / "wheels" if (wheelhouse_dir / "wheels").is_dir() else wheelhouse_dir
-
-    nemotron_idx = _find_first(
-        [
-            INPUT_ROOT / "models/hcfighting/nemotron-3-5-super-vl-120b-a12b-nvfp4/transformers/original/1/model.safetensors.index.json",
-            INPUT_ROOT / "models/hcfighting/nemotron-3-5-super-vl-120b-a12b-nvfp4/Transformers/original/1/model.safetensors.index.json",
-            INPUT_ROOT / "hcfighting/nemotron-3-5-super-vl-120b-a12b-nvfp4/transformers/original/1/model.safetensors.index.json",
-            INPUT_ROOT / "hcfighting/nemotron-3-5-super-vl-120b-a12b-nvfp4/Transformers/original/1/model.safetensors.index.json",
-            INPUT_ROOT / "nemotron-3-5-super-vl-120b-a12b-nvfp4/transformers/original/1/model.safetensors.index.json",
-            INPUT_ROOT / "nemotron-3-5-super-vl-120b-a12b-nvfp4/Transformers/original/1/model.safetensors.index.json",
-        ],
-        "*/*/*nemotron-3-5*/*/*/*/model.safetensors.index.json",
-        parent_levels=0,
-    )
-    if nemotron_idx is None:
-        nemotron_idx = _find_first([], "*/*nemotron-3-5*/*/*/*/model.safetensors.index.json", parent_levels=0)
-    if nemotron_idx is None:
-        nemotron_idx = _find_first([], "*nemotron-3-5*/*/*/*/model.safetensors.index.json", parent_levels=0)
-    if nemotron_idx is None:
-        return None, None
-
-    model_dir = nemotron_idx.parent
     vllm_whls = sorted(wheels_dir.glob("vllm-*.whl"))
     uv_whls = sorted(wheels_dir.glob("uv-*.whl"))
     if not vllm_whls or not uv_whls:
         raise RuntimeError(f"Incomplete vLLM 0.34.0 wheelhouse under {wheels_dir}")
-    _log(f"Found Nemotron vLLM bundle: wheelhouse={wheelhouse_dir} model={model_dir}")
 
     prefix = Path("/tmp/vllm-env")
     prefix.mkdir(parents=True, exist_ok=True)
@@ -860,6 +839,230 @@ def _maybe_start_vllm_nemotron() -> tuple[subprocess.Popen | None, Path | None]:
         srv_env["CC"] = cxx.replace("g++", "gcc")
         srv_env["CXX"] = cxx
         srv_env["CUDAHOSTCXX"] = cxx
+    return wheelhouse_dir, vllm_bin, srv_env
+
+
+def _spawn_vllm_server(cmd: list[str], env: dict[str, str], log_path: Path) -> subprocess.Popen:
+    log_fh = log_path.open("w")
+    return subprocess.Popen(
+        cmd,
+        cwd=str(WORKING_DIR),
+        env=env,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+
+
+def _wait_http_models(proc: subprocess.Popen, url: str, log_p: Path | None, deadline: float, label: str) -> bool:
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            _log(f"WARNING: {label} exited early with code {proc.returncode}")
+            if log_p and log_p.is_file():
+                print(log_p.read_text(errors="replace")[-4000:], flush=True)
+            return False
+        try:
+            with urllib.request.urlopen(url + "/models", timeout=1.5) as resp:
+                if resp.status == 200:
+                    if log_p and log_p.is_file():
+                        _log(f"{log_p.name} summary:\n" + log_p.read_text(errors="replace")[-1200:].strip())
+                    return True
+        except Exception:
+            pass
+        time.sleep(2.0)
+    return False
+
+
+def _maybe_start_vllm_dual() -> tuple[subprocess.Popen | None, Path | None]:
+    """Launch dual-model System 1 (Qwen3.5-4B @ 8001) + System 2 (Qwen3.8-27B-FP8 @ 8002) via vLLM 0.34.0."""
+    actor_idx = _find_first(
+        [
+            INPUT_ROOT / "models/limamateus/qwen3-5-4b/pytorch/default/1/Qwen3.5-4B/model.safetensors.index.json",
+            INPUT_ROOT / "models/limamateus/qwen3-5-4b/PyTorch/default/1/Qwen3.5-4B/model.safetensors.index.json",
+            INPUT_ROOT / "models/limamateus/qwen3-5-4b/pytorch/default/1/model.safetensors.index.json",
+            INPUT_ROOT / "models/limamateus/qwen3-5-4b/PyTorch/default/1/model.safetensors.index.json",
+            INPUT_ROOT / "limamateus/qwen3-5-4b/PyTorch/default/1/Qwen3.5-4B/model.safetensors.index.json",
+        ],
+        "*/*/*qwen3-5-4b*/*/*/*/*/model.safetensors.index.json",
+        parent_levels=0,
+    )
+    if actor_idx is None:
+        actor_idx = _find_first([], "*/*/*qwen3-5-4b*/*/*/*/model.safetensors.index.json", parent_levels=0)
+    if actor_idx is None:
+        actor_idx = _find_first([], "*qwen3-5-4b*/**/*model.safetensors.index.json", parent_levels=0)
+
+    coach_idx = _find_first(
+        [
+            INPUT_ROOT / "models/mikedan7/qwen3-8-27b-fp8-official/pytorch/hf-fp8/1/model.safetensors.index.json",
+            INPUT_ROOT / "models/mikedan7/qwen3-8-27b-fp8-official/PyTorch/hf-fp8/1/model.safetensors.index.json",
+            INPUT_ROOT / "mikedan7/qwen3-8-27b-fp8-official/PyTorch/hf-fp8/1/model.safetensors.index.json",
+            INPUT_ROOT / "models/foysalemonshanto/qwen3-8-27b-fp8-repacked-v1/PyTorch/hf-fp8/1/model.safetensors.index.json",
+        ],
+        "*/*/*qwen3-8-27b*/*/*/*/model.safetensors.index.json",
+        parent_levels=0,
+    )
+    if coach_idx is None:
+        coach_idx = _find_first([], "*/*qwen3-8-27b*/*/*/*/model.safetensors.index.json", parent_levels=0)
+
+    if actor_idx is None or coach_idx is None:
+        return None, None
+
+    env_bundle = _ensure_vllm_env()
+    if env_bundle is None:
+        return None, None
+    wheelhouse_dir, vllm_bin, srv_env = env_bundle
+    actor_dir = actor_idx.parent
+    coach_dir = coach_idx.parent
+    _log(f"Found Dual vLLM bundle: wheelhouse={wheelhouse_dir} actor={actor_dir} coach={coach_dir}")
+
+    actor_port, coach_port = 8001, 8002
+    actor_model, coach_model = "actor", "coach"
+    actor_cmd = [
+        str(vllm_bin),
+        "serve",
+        str(actor_dir),
+        "--served-model-name",
+        actor_model,
+        "--trust-remote-code",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(actor_port),
+        "--tensor-parallel-size",
+        "1",
+        "--gpu-memory-utilization",
+        "0.24",
+        "--max-model-len",
+        "16384",
+        "--max-num-seqs",
+        "4",
+        "--max-num-batched-tokens",
+        "4096",
+        "--max-cudagraph-capture-size",
+        "8",
+        "--enable-prefix-caching",
+        "--async-scheduling",
+        "--limit-mm-per-prompt",
+        '{"image":4,"video":0,"audio":0}',
+        "--reasoning-parser",
+        "qwen3",
+    ]
+    coach_cmd = [
+        str(vllm_bin),
+        "serve",
+        str(coach_dir),
+        "--served-model-name",
+        coach_model,
+        "--trust-remote-code",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(coach_port),
+        "--tensor-parallel-size",
+        "1",
+        "--gpu-memory-utilization",
+        "0.60",
+        "--max-model-len",
+        "65536",
+        "--max-num-seqs",
+        "2",
+        "--max-num-batched-tokens",
+        "8192",
+        "--max-cudagraph-capture-size",
+        "8",
+        "--kv-cache-dtype",
+        "fp8",
+        "--enable-prefix-caching",
+        "--async-scheduling",
+        "--limit-mm-per-prompt",
+        '{"image":8,"video":0,"audio":0}',
+        "--reasoning-parser",
+        "qwen3",
+        "--tool-call-parser",
+        "qwen3_coder",
+        "--enable-auto-tool-choice",
+    ]
+
+    if os.environ.get("GGA_VLLM_PRECACHE_WEIGHTS", "1") == "1":
+        _precache_paths(*_collect_shard_files(actor_dir), threads=8, chunk_mb=16)
+
+    global _SGLANG_LAUNCH_SPEC
+    actor_log = WORKING_DIR / "vllm_actor.log"
+    _SGLANG_LAUNCH_SPEC = {"cmd": actor_cmd, "env": srv_env, "log_path": actor_log}
+    actor_proc = _spawn_vllm_server(actor_cmd, srv_env, actor_log)
+    _log(f"Launched Dual Actor (Qwen3.5-4B) PID={actor_proc.pid} -> {actor_log}")
+
+    # Stagger Coach startup until Actor reserves its CUDA pool cleanly so VRAM profiling cannot collide.
+    actor_deadline = min(time.time() + 240.0, START_T + SERVE_DEADLINE_S)
+    _wait_http_models(actor_proc, f"http://127.0.0.1:{actor_port}/v1", actor_log, actor_deadline, "Dual Actor")
+
+    if os.environ.get("GGA_VLLM_PRECACHE_WEIGHTS", "1") == "1":
+        coach_shards = _collect_shard_files(coach_dir)
+        if coach_shards:
+            threading.Thread(
+                target=_precache_paths,
+                args=tuple(coach_shards),
+                kwargs={"threads": 12, "chunk_mb": 32},
+                daemon=True,
+            ).start()
+
+    coach_log = WORKING_DIR / "vllm_coach.log"
+    coach_proc = _spawn_vllm_server(coach_cmd, srv_env, coach_log)
+    _EXTRA_VLM_SPECS.clear()
+    _EXTRA_VLM_SPECS.append(
+        {
+            "name": "Dual Coach",
+            "cmd": coach_cmd,
+            "env": srv_env,
+            "log_path": coach_log,
+            "url": f"http://127.0.0.1:{coach_port}/v1",
+            "model": coach_model,
+            "proc": coach_proc,
+        }
+    )
+
+    _set_agent_vlm_env(actor_port, actor_model, engine="vllm", actor_timeout_s="8.0", coach_timeout_s="36.0")
+    os.environ["GGA_COACH_URL"] = f"http://127.0.0.1:{coach_port}/v1"
+    os.environ["GGA_COACH_MODEL"] = coach_model
+    os.environ["GGA_ACTOR_IMG_SIDE"] = "640"
+    os.environ["GGA_ACTOR_FRAMES"] = "2"
+    os.environ["GGA_ACTOR_MAX_TOKENS"] = "28"
+    os.environ["GGA_ACTOR_WAIT_S"] = "0.35"
+    os.environ["GGA_ACTOR_MOVING_WAIT_S"] = "0.22"
+    os.environ["GGA_COACH_THINK_TOKENS"] = "1000"
+    os.environ["GGA_COACH_INTERVAL_S"] = "12.0"
+    os.environ["GGA_COACH_MIN_GAP_S"] = "5.0"
+    _log(f"Launched Dual Coach (Qwen3.8-27B-FP8) PID={coach_proc.pid} -> {coach_log}")
+    return actor_proc, actor_log
+
+
+def _maybe_start_vllm_nemotron() -> tuple[subprocess.Popen | None, Path | None]:
+    """Launch offline vLLM 0.34.0 serving Nemotron-3.5-Super-VL-120B-A12B-NVFP4 when attached."""
+    nemotron_idx = _find_first(
+        [
+            INPUT_ROOT / "models/hcfighting/nemotron-3-5-super-vl-120b-a12b-nvfp4/transformers/original/1/model.safetensors.index.json",
+            INPUT_ROOT / "models/hcfighting/nemotron-3-5-super-vl-120b-a12b-nvfp4/Transformers/original/1/model.safetensors.index.json",
+            INPUT_ROOT / "hcfighting/nemotron-3-5-super-vl-120b-a12b-nvfp4/transformers/original/1/model.safetensors.index.json",
+            INPUT_ROOT / "hcfighting/nemotron-3-5-super-vl-120b-a12b-nvfp4/Transformers/original/1/model.safetensors.index.json",
+            INPUT_ROOT / "nemotron-3-5-super-vl-120b-a12b-nvfp4/transformers/original/1/model.safetensors.index.json",
+            INPUT_ROOT / "nemotron-3-5-super-vl-120b-a12b-nvfp4/Transformers/original/1/model.safetensors.index.json",
+        ],
+        "*/*/*nemotron-3-5*/*/*/*/model.safetensors.index.json",
+        parent_levels=0,
+    )
+    if nemotron_idx is None:
+        nemotron_idx = _find_first([], "*/*nemotron-3-5*/*/*/*/model.safetensors.index.json", parent_levels=0)
+    if nemotron_idx is None:
+        nemotron_idx = _find_first([], "*nemotron-3-5*/*/*/*/model.safetensors.index.json", parent_levels=0)
+    if nemotron_idx is None:
+        return None, None
+
+    env_bundle = _ensure_vllm_env()
+    if env_bundle is None:
+        return None, None
+    wheelhouse_dir, vllm_bin, srv_env = env_bundle
+    model_dir = nemotron_idx.parent
+    _log(f"Found Nemotron vLLM bundle: wheelhouse={wheelhouse_dir} model={model_dir}")
 
     port = 8001
     model_name = "nemotron-3.5-super-vl"
@@ -894,12 +1097,9 @@ def _maybe_start_vllm_nemotron() -> tuple[subprocess.Popen | None, Path | None]:
         "64",
         "--enable-prefix-caching",
         "--mamba-backend",
-        "flashinfer",
+        "triton",
         "--mamba-ssm-cache-dtype",
         "float16",
-        "--enable-mamba-cache-stochastic-rounding",
-        "--mamba-cache-philox-rounds",
-        "5",
         "--enable-mamba-shared-prefix-checkpoint",
         "--async-scheduling",
         "--limit-mm-per-prompt",
@@ -911,8 +1111,6 @@ def _maybe_start_vllm_nemotron() -> tuple[subprocess.Popen | None, Path | None]:
         "--enable-auto-tool-choice",
         "--default-chat-template-kwargs",
         '{"truncate_history_thinking":false}',
-        "--speculative-config",
-        '{"method":"mtp","num_speculative_tokens":3}',
     ]
 
     if os.environ.get("GGA_VLLM_PRECACHE_WEIGHTS", "1") == "1":
@@ -927,16 +1125,8 @@ def _maybe_start_vllm_nemotron() -> tuple[subprocess.Popen | None, Path | None]:
 
     global _SGLANG_LAUNCH_SPEC
     log_path = WORKING_DIR / "vllm_serve.log"
-    log_fh = log_path.open("w")
     _SGLANG_LAUNCH_SPEC = {"cmd": cmd, "env": srv_env, "log_path": log_path}
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(WORKING_DIR),
-        env=srv_env,
-        stdout=log_fh,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
+    proc = _spawn_vllm_server(cmd, srv_env, log_path)
     _set_agent_vlm_env(port, model_name, engine="vllm", actor_timeout_s="12.0", coach_timeout_s="30.0")
     _log(f"Launched vLLM 0.34.0 Nemotron PID={proc.pid} -> {log_path}")
     return proc, log_path
@@ -1017,8 +1207,16 @@ def _warmup_vlm(url: str, model: str) -> None:
     b64_16_9 = _b64_rect(1024, 576, (36, 42, 48))
     b64_act_10 = _b64_rect(800, 500, (40, 44, 52))
     b64_act_9 = _b64_rect(800, 450, (36, 42, 48))
-    # Pre-compile SGLang vision + prefill kernels at real Actor (800px) and Coach (1024px) shapes.
-    for tag, imgs in (("act-16:10", [b64_act_10]), ("act-16:9", [b64_act_9]), ("16:10", [b64_16_10]), ("16:9", [b64_16_9])):
+    b64_fast_10 = _b64_rect(640, 400, (40, 44, 52))
+    b64_fast_9 = _b64_rect(640, 360, (36, 42, 48))
+    is_dual = bool(os.environ.get("GGA_COACH_URL") and os.environ.get("GGA_COACH_URL") != url)
+    # Pre-compile Actor vision + prefill kernels at configured resolution shapes.
+    shapes = (
+        (("fast-16:10", [b64_fast_10, b64_fast_10]), ("fast-16:9", [b64_fast_9, b64_fast_9]))
+        if is_dual
+        else (("act-16:10", [b64_act_10]), ("act-16:9", [b64_act_9]), ("16:10", [b64_16_10]), ("16:9", [b64_16_9]))
+    )
+    for tag, imgs in shapes:
         content = [{"type": "image_url", "image_url": {"url": u}} for u in imgs]
         content.append({"type": "text", "text": "Reply: tap Space"})
         body = {
@@ -1043,18 +1241,26 @@ def _warmup_vlm(url: str, model: str) -> None:
             msg = json.loads(resp.read())["choices"][0]["message"]
             txt = msg.get("content") or msg.get("reasoning_content") or msg.get("reasoning") or ""
         _log(f"Actor HTTP warmup ({tag}) OK in {time.time() - t0:.2f}s -> {txt.strip()[:60]}")
+
+    coach_url = os.environ.get("GGA_COACH_URL") or url
+    coach_model = os.environ.get("GGA_COACH_MODEL") or model
     if int(os.environ.get("GGA_COACH_THINK_TOKENS", "0") or 0) > 0:
+        if is_dual and _EXTRA_VLM_SPECS and not _wait_http_models(
+            _EXTRA_VLM_SPECS[0]["proc"], coach_url, _EXTRA_VLM_SPECS[0]["log_path"], START_T + SERVE_DEADLINE_S, "Dual Coach"  # type: ignore[arg-type]
+        ):
+            _log("Coach not ready within SERVE_DEADLINE_S; skipping Coach warmup so Actor plays immediately.")
+            return
         try:
             t0 = time.time()
             c_imgs = [{"type": "image_url", "image_url": {"url": b64_16_10}} for _ in range(3)]
             c_imgs.append({"type": "text", "text": "Say ok."})
             coach_kw = (
                 {"enable_thinking": True, "truncate_history_thinking": False}
-                if os.environ.get("GGA_VLM_ENGINE") == "vllm"
+                if "nemotron" in coach_model.lower()
                 else {"enable_thinking": True, "preserve_thinking": True}
             )
             body = {
-                "model": model,
+                "model": coach_model,
                 "messages": [
                     {"role": "system", "content": "Reply with one word."},
                     {"role": "user", "content": c_imgs},
@@ -1066,7 +1272,7 @@ def _warmup_vlm(url: str, model: str) -> None:
                 "chat_template_kwargs": coach_kw,
             }
             req = urllib.request.Request(
-                url + "/chat/completions",
+                coach_url + "/chat/completions",
                 data=json.dumps(body).encode(),
                 headers={"Content-Type": "application/json"},
                 method="POST",
@@ -1086,22 +1292,9 @@ def _wait_for_vlm(proc: subprocess.Popen | None, log_p: Path | None) -> None:
     if not url:
         return
     deadline = START_T + SERVE_DEADLINE_S
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            _log(f"WARNING: VLM server exited early with code {proc.returncode}")
-            if log_p and log_p.is_file():
-                print(log_p.read_text(errors="replace")[-4000:], flush=True)
-            return
-        try:
-            with urllib.request.urlopen(url + "/models", timeout=1.5) as resp:
-                if resp.status == 200:
-                    if log_p and log_p.is_file():
-                        _log(f"{log_p.name} summary:\n" + log_p.read_text(errors="replace")[-1500:].strip())
-                    _warmup_vlm(url, model)
-                    return
-        except Exception:
-            pass
-        time.sleep(2.0)
+    if _wait_http_models(proc, url, log_p, deadline, "VLM server"):
+        _warmup_vlm(url, model)
+        return
     _log(f"WARNING: VLM readiness hit SERVE_DEADLINE_S={SERVE_DEADLINE_S:.0f}s; continuing non-blockingly so server finishes during Game 1")
     if log_p and log_p.is_file():
         print(log_p.read_text(errors="replace")[-2500:], flush=True)
@@ -1451,7 +1644,9 @@ def main() -> None:
     os.environ.setdefault("GGA_DEFAULT_HOLD_MS", "1400")
 
     _stage_agent_code()
-    srv_proc, srv_log = _maybe_start_vllm_nemotron()
+    srv_proc, srv_log = _maybe_start_vllm_dual()
+    if srv_proc is None:
+        srv_proc, srv_log = _maybe_start_vllm_nemotron()
     if srv_proc is None:
         srv_proc, srv_log = _maybe_start_sglang_pennyroyal()
     if srv_proc is None:
@@ -1473,14 +1668,18 @@ def main() -> None:
         _log("Done.")
     finally:
         stop_watch.set()
-        cur = proc_box[0]
-        if cur is not None and cur.poll() is None:
-            _log("Stopping VLM server subprocess...")
-            cur.terminate()
-            try:
-                cur.wait(timeout=10)
-            except Exception:
-                cur.kill()
+        procs_to_stop: list[subprocess.Popen | None] = [proc_box[0]] + [
+            spec.get("proc")  # type: ignore[arg-type]
+            for spec in _EXTRA_VLM_SPECS
+        ]
+        for cur in procs_to_stop:
+            if cur is not None and cur.poll() is None:
+                _log("Stopping VLM server subprocess...")
+                cur.terminate()
+                try:
+                    cur.wait(timeout=10)
+                except Exception:
+                    cur.kill()
 
 
 if __name__ == "__main__":
