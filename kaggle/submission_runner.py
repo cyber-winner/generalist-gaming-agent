@@ -795,12 +795,14 @@ def _maybe_start_vllm_nemotron() -> tuple[subprocess.Popen | None, Path | None]:
             str(py_bin),
             "--offline",
             "--no-index",
+            "--no-deps",
             "--find-links",
             str(wheels_dir),
         ]
-        subprocess.run([*pip_cmd, "-r", str(wheelhouse_lock)], env=install_env, check=True)
+        all_whls = [str(w) for w in sorted(wheels_dir.glob("*.whl")) if not w.name.startswith("uv-")]
+        subprocess.run([*pip_cmd, *all_whls], env=install_env, check=True)
         if not vllm_bin.exists():
-            subprocess.run([*pip_cmd, "--reinstall", "--no-deps", str(vllm_whls[0])], env=install_env, check=True)
+            subprocess.run([*pip_cmd, "--reinstall", str(vllm_whls[0])], env=install_env, check=True)
         marker.write_text("ok\n")
         _log(f"Installed vLLM 0.34.0 environment in {time.time() - t_inst:.1f}s -> {venv_dir}")
 
