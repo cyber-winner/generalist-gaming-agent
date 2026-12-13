@@ -1026,10 +1026,10 @@ def _maybe_start_vllm_dual() -> tuple[subprocess.Popen | None, Path | None]:
     os.environ["GGA_COACH_MODEL"] = coach_model
     os.environ["GGA_ACTOR_IMG_SIDE"] = "640"
     os.environ["GGA_ACTOR_FRAMES"] = "2"
-    os.environ["GGA_ACTOR_MAX_TOKENS"] = "28"
+    os.environ["GGA_ACTOR_MAX_TOKENS"] = "40"
     os.environ["GGA_ACTOR_WAIT_S"] = "0.35"
     os.environ["GGA_ACTOR_MOVING_WAIT_S"] = "0.22"
-    os.environ["GGA_COACH_THINK_TOKENS"] = "1000"
+    os.environ["GGA_COACH_THINK_TOKENS"] = "800"
     os.environ["GGA_COACH_INTERVAL_S"] = "12.0"
     os.environ["GGA_COACH_MIN_GAP_S"] = "5.0"
     _log(f"Launched Dual Coach (Qwen3.8-27B-FP8) PID={coach_proc.pid} -> {coach_log}")

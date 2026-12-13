@@ -62,7 +62,7 @@ import base64, contextlib, io, json, os, re, signal, threading, time, urllib.req
 from PIL import Image
 
 
-COACH_THINK = 2000   # tokens of coach reasoning per call (0: thinking off; full headroom prevents length fallback double-calls)
+COACH_THINK = int(os.environ.get('GGA_COACH_THINK_TOKENS', '2000') or 2000) if COACH_URL else 2000   # Coach reasoning budget per call (dual mode can cap lower for dense Coach)
 V34_COACH_CACHE_FB = False   # v94/v82 fallback path (faster & higher-scoring than assistant-prefill fallback)
 V34_DRAG_FIX = True
 COACH_STATS = {'calls': 0, 'fallbacks': 0, 'think_chars': 0, 'seconds': 0.0}
@@ -1916,7 +1916,7 @@ class BackgroundCoach:
         return self.current
 
 
-BACKGROUND_COACH = BackgroundCoach(FlashNextBackend(FLASH_URL, SERVED_MODEL_NAME))
+BACKGROUND_COACH = BackgroundCoach(FlashNextBackend(FLASH_URL, SERVED_MODEL_NAME, COACH_URL, COACH_MODEL_NAME))
 
 
 # ---- v2 additions: game-area crop, program commit window, correct effect attribution -------------------

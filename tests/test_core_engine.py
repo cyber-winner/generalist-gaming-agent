@@ -776,6 +776,27 @@ def test_v104_dual_model_routing_and_actor_frames(monkeypatch):
     prompt2 = ag.gemma._act_prompt({"description": "demo", "controls": "arrows"}, 0.5, None, None, len(views))
     assert "2 recent frames" in prompt2
 
+    # Verify BACKGROUND_COACH inherits COACH_URL / COACH_MODEL_NAME cleanly
+    import importlib
+    monkeypatch.setenv("GGA_VLM_URL", "http://127.0.0.1:8001/v1")
+    monkeypatch.setenv("GGA_VLM_MODEL", "actor")
+    monkeypatch.setenv("GGA_COACH_URL", "http://127.0.0.1:8002/v1")
+    monkeypatch.setenv("GGA_COACH_MODEL", "coach")
+    monkeypatch.setenv("GGA_COACH_THINK_TOKENS", "800")
+    reloaded = importlib.reload(oc)
+    try:
+        assert reloaded.COACH_THINK == 800
+        assert reloaded.BACKGROUND_COACH.client.url == "http://127.0.0.1:8001"
+        assert reloaded.BACKGROUND_COACH.client.coach_url == "http://127.0.0.1:8002"
+        assert reloaded.BACKGROUND_COACH.client.coach_model == "coach"
+    finally:
+        monkeypatch.delenv("GGA_VLM_URL", raising=False)
+        monkeypatch.delenv("GGA_VLM_MODEL", raising=False)
+        monkeypatch.delenv("GGA_COACH_URL", raising=False)
+        monkeypatch.delenv("GGA_COACH_MODEL", raising=False)
+        monkeypatch.delenv("GGA_COACH_THINK_TOKENS", raising=False)
+        importlib.reload(oc)
+
     # deploy_kaggle _build_kernel_metadata supports dual cleanly
     root = Path(__file__).resolve().parents[1]
     base_meta = json.loads((root / "kaggle" / "kernel-metadata.json").read_text())
