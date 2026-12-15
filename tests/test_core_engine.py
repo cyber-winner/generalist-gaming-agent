@@ -820,4 +820,67 @@ def test_v104_dual_model_routing_and_actor_frames(monkeypatch):
     assert "ozertuu/gga-sglang-cache-builder" in base_meta["kernel_sources"]
 
 
+def test_v105_ctl_stagnation_and_max_tokens(monkeypatch):
+    import pytest
+    from gga_agent import core_engine as oc
+    from gga.protocol import tools as proto_tools
+
+    # 1) Dynamic token budget overrides via env without mutating FlashNextBackend.timing defaults
+    assert oc.FlashNextBackend.timing["PLAN_MAX_TOKENS"] == 1000
+    assert oc.FlashNextBackend.timing["ACT_MAX_TOKENS"] == 56
+    monkeypatch.setenv("GGA_ACTOR_MAX_TOKENS", "40")
+    monkeypatch.setenv("GGA_COACH_MAX_TOKENS", "450")
+    assert oc.T("ACT_MAX_TOKENS") == 40
+    assert oc.T("PLAN_MAX_TOKENS") == 450
+    monkeypatch.delenv("GGA_ACTOR_MAX_TOKENS")
+    monkeypatch.delenv("GGA_COACH_MAX_TOKENS")
+    assert oc.T("ACT_MAX_TOKENS") == 56
+    assert oc.T("PLAN_MAX_TOKENS") == 1000
+
+    # 2) CtlState._xy and s.lead tolerate a non-empty list[Blob] and reject []
+    arr = np.zeros((16, 16, 3), dtype=np.uint8)
+    tr = oc.CtlTracker()
+    b1 = oc.Blob(250, 400, 20, 20, 40, 240, 390, 260, 410, 240, 50, 50, False)
+    b2 = oc.Blob(280, 440, 20, 20, 40, 270, 430, 290, 450, 10, 200, 50, False)
+    tr.tracks = [{"seen": 2.0, "x": 250, "y": 400, "rgb": (240, 50, 50), "velocity": (50.0, 0.0), "blob": b1, "n": 40, "hist": []}]
+    tr.t = 2.0
+    tr.view = arr
+    st = oc.CtlState(arr, None, {}, 2.0, 1, None, tracker=tr)
+    assert st.dist(b1, [b2]) == pytest.approx(50.0)
+    lead_pt = st.lead([b1], 0.2)
+    assert (lead_pt.x, lead_pt.y) == (260, 400)
+    with pytest.raises(ValueError):
+        st._xy([])
+
+    # 3) _ctl_step stagnates dead unchanged hold when delta < CTL_STAG_EPS, but stays alive when visual delta >= CTL_STAG_EPS
+    ag = oc.StartStepAgent().gemma
+    ag._new_game()
+    ag.table = oc.ToolTable(proto_tools(640, 400))
+    fn, err = oc.ctl_compile("def control(s):\n    return 'hold ArrowUp'\n")
+    assert err == ""
+    ag.ctl = oc.Controller(fn, "def control(s):\n    return 'hold ArrowUp'\n", 0.0)
+    frame_a = np.zeros((128, 128, 3), dtype=np.uint8)
+    frame_b = frame_a.copy()
+    frame_b[10:20, 10:20] = 255
+    for i in range(oc.CTL_STAG_CALLS + 3):
+        ag.ctl_vnow = (frame_a if i % 2 == 0 else frame_b)
+        act = ag._ctl_step(ag.ctl_vnow, 0.2 * (i + 1), 0.01, "", 640, 400, None)
+        assert act is not None
+        assert ag.ctl.low_motion == 0
+    # Now delta < CTL_STAG_EPS even with >=CTL_STILL_PX subtle flicker (so ctl_still stays 0) -> trips stagnation guard cleanly
+    stopped_res = None
+    for j in range(oc.CTL_STAG_CALLS + 2):
+        f = frame_a.copy()
+        f[0, 0:6] = 255 if (j % 2 == 0) else 0  # 6px flicker (>= CTL_STILL_PX=4), so still==0
+        ag.ctl_vnow = f
+        res = ag._ctl_step(f, 0.2 * (oc.CTL_STAG_CALLS + 4 + j), 0.001, "", 640, 400, None)
+        if res is None:
+            stopped_res = res
+            break
+    assert stopped_res is None
+    assert not ag.ctl.on
+    assert ag.ctl.stopped == "no screen progress"
+
+
+
 

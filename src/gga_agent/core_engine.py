@@ -464,6 +464,8 @@ CTL_RESEND_S = 1.0      # an unchanged command is re-sent after this long (open-
 CTL_SRC_MAX = 3000      # longest controller source accepted (characters, without comment lines)
 CTL_STILL = 8           # calls (0.2 s each) without a changed pixel in the game area before handing back
 CTL_STILL_PX = 4        # fewer changed pixels (|diff| > CTL_TOL) than this between two calls = no change
+CTL_STAG_CALLS = 25     # consecutive calls (~5 s) with unchanged command and near-zero screen delta before handing back
+CTL_STAG_EPS = 0.003    # mean |diff| threshold below which a repeated unchanged command counts as stagnant
 CTL_TRACE = 50          # recent calls summarised for the coach (what each query found, what was sent)
 CTL_STATIC_S = 5.0      # pixels unchanged this long are static (HUD text, labels, walls): blob.static
 CTL_TRACK_R = 120       # largest move (0-999 grid) of one object between two observations that is still tracked
@@ -1062,6 +1064,10 @@ class CtlState:
 
     @staticmethod
     def _xy(a):
+        if isinstance(a, (list, tuple)) and a and isinstance(a[0], Blob):
+            a = a[0]
+        if isinstance(a, (list, tuple)) and not a:
+            raise ValueError('expected Blob or (x, y), got empty sequence')
         return (a.x, a.y) if isinstance(a, Blob) else (float(a[0]), float(a[1]))
 
     def dist(self, *args):
@@ -1214,6 +1220,8 @@ def update_motion(track, blob, t, ambiguous):
 
 def lead(state, blob, seconds=0.2):
     """Aim at predicted future position for moving targets as a Blob/Point (supports .x/.y and unpacking)."""
+    if isinstance(blob, (list, tuple)) and blob and isinstance(blob[0], Blob):
+        blob = blob[0]
     point = state._xy(blob)
     tracker = state._tracker
     if not tracker or not isinstance(blob, Blob):
@@ -1253,7 +1261,7 @@ class Controller:
     def __init__(self, fn, src, el):
         self.fn, self.src = fn, src
         self.t0 = self.renewed = el
-        self.mem, self.n, self.errors, self.still = {}, 0, 0, 0
+        self.mem, self.n, self.errors, self.still, self.low_motion = {}, 0, 0, 0, 0
         self.last, self.last_t, self.err, self.on, self.stopped, self.stop_t = '', -1e9, '', True, '', -1e9
         self.trace = _collections.deque(maxlen=CTL_TRACE)   # (command or '(error)', {query: blobs found})
         self.last_seen = {}
@@ -1345,8 +1353,24 @@ def _open_probe_limit(candidates):
 CTL_COACH = "\nFast real-time games (shooters, dodging, racing / steering, paddle and ball, runners, flyers): your replies come every few seconds and the player's every half second, too slow to react. There, write CODE: a Python controller that runs every 0.2 s between replies and plays from the pixels. control(s) returns one line of commands (as above, 0-999 grid), '' to keep the current input, or 'DONE' to hand back. Return the whole input state every call, keys, pointer and fire together (hold ArrowLeft+Space; hold w+Mouse 610 340; wait 100 releases everything).\n  s.me() -> the player once its motion has followed your movement keys (COLOURS says so); None while unsure (often): then find it by colour\n  s.find((r, g, b), tol=30) -> blobs of that colour, largest first; blob.x, blob.y = centre, blob.w, blob.h = size, blob.n = pixels, blob.rgb = mean colour, blob.static = unchanged for 5 s (HUD text, labels, walls)\n  s.moving() -> blobs that changed since the last call;  s.nearest(blobs, x, y) -> the closest blob or None;  s.lead(blob, 0.2) -> predicted (x, y) ahead of moving blob\n  s.dist(a, b) -> distance of blobs or (x, y) points;  s.mem -> dict kept between calls;  s.t -> seconds running;  math, random\nUse s.me() when COLOURS names the player, else its colour; if you cannot find it, fire or keep still rather than hold one direction (that pins it in a corner). Skip static blobs when looking for enemies or targets. Take colours from COLOURS (approximate: tol 30-60). No imports, no while loops, no comments; keep it short. CONTROLLER shows what each s.find / s.moving found in the recent calls and the commands sent: fix a colour that finds nothing or the wrong objects. Example (aim at the nearest red enemy and fire, keep a distance):\ndef control(s):\n    p = s.me() or s.nearest(s.find((240, 240, 240)), 500, 500)\n    foes = [f for f in s.find((200, 40, 40), tol=50) if not f.static]\n    if not p or not foes:\n        return 'hold Mouse 500 500'\n    f = s.nearest(foes, p.x, p.y)\n    away = 'a' if f.x > p.x else 'd'\n    return f'hold {away}+Mouse {f.x} {f.y}'\nPaddle / catcher / steering: move toward the target's x (or the track's centre): 'hold ArrowLeft' when it is left of you, 'hold ArrowRight' when right, '' when close.\nCODE: keep keeps the running controller (and resumes it after a pause), CODE: none stops it. Menus, puzzles that need thought, idle / clicker and management games: CODE: none (2048-like merge puzzles are the exception: a controller cycling the keys plays them fast).\n"
 
 # ---- timing / budget knobs ---------------------------------------------------------------------------
-# reply timing and token limits live with the backend (MANAGER.timing)
+# reply timing and token limits live with the backend (MANAGER.timing), with env overrides for per-slot tuning
+_TIMING_ENV = {
+    'ACT_MAX_TOKENS': 'GGA_ACTOR_MAX_TOKENS',
+    'PLAN_MAX_TOKENS': 'GGA_COACH_MAX_TOKENS',
+}
+
+
 def T(key):
+    env_name = _TIMING_ENV.get(key)
+    if env_name:
+        raw = os.environ.get(env_name, '').strip()
+        if raw:
+            try:
+                val = int(raw)
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
     return MANAGER.timing[key]
 
 
@@ -2546,6 +2570,11 @@ class QwenAgent:
         if not why:
             text, fail = c.call(self.ctl_cur, self.ctl_prev, el, self.ctl_track)
             self.mode = 'ctl'
+            if not fail and not text.upper().startswith('DONE'):
+                eff_cmd = c.last if not text else text
+                c.low_motion = (c.low_motion + 1) if (eff_cmd == c.last and delta < CTL_STAG_EPS) else 0
+            else:
+                c.low_motion = 0
             if fail:
                 if c.errors < CTL_MAX_ERR:
                     self.last_action = '[ctl] error: ' + fail[:100]
@@ -2553,6 +2582,8 @@ class QwenAgent:
                 why = 'error: ' + fail
             elif text.upper().startswith('DONE'):
                 why = 'it returned DONE'
+            elif c.low_motion >= CTL_STAG_CALLS:
+                why = 'no screen progress'
             elif not text or (text == c.last and el - c.last_t < CTL_RESEND_S
                               and text.lower().startswith(('hold ', 'keys ', 'move '))
                               and len(parse_program(text)) == 1
@@ -2618,6 +2649,7 @@ class QwenAgent:
                 if not self.ctl.on:
                     self.ctl_events.append(f'resume {el:.1f}s')
                     self.ctl.still = 0
+                    self.ctl.low_motion = 0
                 self.ctl.on, self.ctl.renewed, self.ctl.errors = True, el, 0
             return
         if scr_menu:
@@ -2639,6 +2671,7 @@ class QwenAgent:
             if not self.ctl.on:
                 self.ctl_events.append(f'resume {el:.1f}s (same code)')
                 self.ctl.still = 0
+                self.ctl.low_motion = 0
             self.ctl.on, self.ctl.renewed, self.ctl.errors = True, el, 0
             return
         self.ctl = Controller(fn, code, el)
