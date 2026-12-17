@@ -30,9 +30,9 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v105_dual` (`4B+27B` `300+450`) | `0.2835` (`17/24`) | `0.2522` (`10/14`) | `0.3274` (`7/10`) | Not submitted |
 | `v105` (SGLang `640px 2f`) | `0.4222` (`18/24`) | `0.3516` (`11/14`) | **`0.5211`** (`7/10`) | `0.361` (`#59999871`) |
 | `v106b` (SGLang `640px 1f`) | `0.3224` (`17/24`) | `0.3279` (`11/14`) | `0.3147` (`6/10`) | Not submitted |
-| `v106a` (SGLang `1024px 1f`) | `0.4550` (`20/24`) | `0.4520` (`12/14`) | `0.4591` (`8/10`) | Pending (`#60005105`) |
+| `v106a` (SGLang `1024px 1f`) | `0.4550` (`20/24`) | `0.4520` (`12/14`) | `0.4591` (`8/10`) | `0.366` (`#60005105`) |
 | `v107b` (`1024px` motion-gated) | `0.4055` (`19/24`) | `0.4019` (`12/14`) | `0.4104` (`7/10`) | Not submitted |
-| **`v107a`** (SGLang `800px 2f`) | `0.4397` (`19/24`) | `0.3641` (`11/14`) | **`0.5454`** (`8/10`, **best**) | Ready (`v86`) |
+| **`v107a`** (SGLang `800px 2f`) | `0.4397` (`19/24`) | `0.3641` (`11/14`) | **`0.5454`** (`8/10`, **best**) | Pending (`#60019876`) |
 | **`v108`** (`800px 2f` + cache) | **`0.4612`** (`19/24`) | `0.4492` (`12/14`) | `0.4779` (`7/10`) | Pending (`#60014556`) |
 
 ---
@@ -120,8 +120,8 @@ Measured on the 14-game offline holdout suite (`v4`–`v54`) and 24-game suite (
 | `v102` | `v101` + candidate-scaled `_open_probe_limit(candidates)` (`min(15.0, max(4.0, 0.7*n))`, letting Coach/Actor enter at `4.0s` instead of `15.0s` on `1-3`-key openings) + one-shot `known_retry` (when `on_menu` returns with proven `self.worked` and `static_steps >= 2`, click `self.worked` once in `0.4..3.0s` without looping) | `0.4068` norm / `0.4268` json (`20/24`) | — |
 | `v103`–`v104.1` | Offline vLLM `0.34.0` experiments: `Nemotron-3.5-Super-VL` (`--mamba-backend triton`) and Dual `Qwen3.5-4B` (`148.6 tok/s` Actor) + `Qwen3.8-27B-FP8` Coach (`32–43.5 tok/s` without MTP -> `20–29s` Coach turns, `0.3192` in `v104.1`, `0.2835` in `v105_dual`) | `0.3192` (`17/24`) | — |
 | `v105` | Controller `low_motion` stagnation guard (`25` calls at `< 0.003` delta), `CtlState._xy` / `lead` `list[Blob]` unwrapping, dynamic `GGA_ACTOR_MAX_TOKENS` / `GGA_COACH_MAX_TOKENS` in `T()`, and `640px` `2`-frame SGLang Actor (`Slot B v24`: **`0.5211`** `10g`, `COACH=25`, `CTL_START=12`, `CTL_REJECT=0`) | `0.4222` json (`18/24`) / **`0.5211`** (`10g`) | **`0.361`** (`#59999871`) |
-| `v106` | `Turn-0` Coach think cap (`GGA_COACH_TURN0_THINK=1000` -> `Coach p50=7.8s`, `coach_n=63`), `coach_stuck_menu` recovery, and `1024px 1f` vs `640px 1f` A/B (`v106b` `640px 1f` scored `0.3224`; `v106a` `1024px 1f` scored **`0.4550`** json / `0.4403` norm / `0.4520` `14g`, `20/24` nz, `COACH=21`, `CTL_START=13`, `CTL_REJECT=0`) | **`0.4550`** json (`20/24`) / `0.4520` (`14g`) | Pending (`#60005105`) |
-| `v107` | Raise `GGA_ACTOR_MAX_TOKENS=76`, `[LOADING ...]` `coach_stuck_menu` guard, and `800px 2f` (`v107a`) vs `1024px` motion-gated `1f/2f` (`v107b`) A/B (`v107b` `0.4055`; `v107a` hit **`0.5454`** all-time `10g` record, `COACH=27`, `CTL_START=16`, `CTL_REJECT=0`, `terraform=0.036`, `falling_down=1.000` json) | `0.4397` json (`19/24`) / **`0.5454`** (`10g`) | — |
+| `v106` | `Turn-0` Coach think cap (`GGA_COACH_TURN0_THINK=1000` -> `Coach p50=7.8s`, `coach_n=63`), `coach_stuck_menu` recovery, and `1024px 1f` vs `640px 1f` A/B (`v106b` `640px 1f` scored `0.3224`; `v106a` `1024px 1f` scored **`0.4550`** json / `0.4403` norm / `0.4520` `14g`, `20/24` nz, `COACH=21`, `CTL_START=13`, `CTL_REJECT=0`) | **`0.4550`** json (`20/24`) / `0.4520` (`14g`) | **`0.366`** (`#60005105`) |
+| `v107` | Raise `GGA_ACTOR_MAX_TOKENS=76`, `[LOADING ...]` `coach_stuck_menu` guard, and `800px 2f` (`v107a`) vs `1024px` motion-gated `1f/2f` (`v107b`) A/B (`v107b` `0.4055`; `v107a` hit **`0.5454`** all-time `10g` record, `COACH=27`, `CTL_START=16`, `CTL_REJECT=0`, `terraform=0.036`, `falling_down=1.000` json) | `0.4397` json (`19/24`) / **`0.5454`** (`10g`) | Pending (`#60019876`) |
 | `v108` | Zero-copy `_cached_view` + `im.info['_gga_url']` JPEG base64 caching on `800px 2f` Actor, `GGA_COACH_TURN0_THINK=800`, and bounded `while` support inside `_limited(CTL_MAX_LINES=20000)` (`Slot A v87`: **`0.4612`** json / `0.4492` `14g` / `0.4779` `10g`, `COACH=31`, `CTL_START=16`, `sopwith_back` exited menu to flight; `lovely_drive` `CtlState.img` reject fixed cleanly after pull) | **`0.4612`** json (`19/24`) | Pending (`#60014556`) |
 
 ## Version History Note
