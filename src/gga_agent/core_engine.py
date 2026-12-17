@@ -1099,6 +1099,10 @@ class CtlState:
     def lead(self, blob, seconds=0.2):
         return lead(self, blob, seconds)
 
+    @property
+    def img(self):
+        return self._cur
+
     def pixel(self, x, y):
         h, w, _ = self._cur.shape
         px = int(min(w - 1, max(0, x * w / 1000.0)))

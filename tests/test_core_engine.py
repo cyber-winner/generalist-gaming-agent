@@ -998,6 +998,8 @@ def test_v108_view_data_url_cache_and_bounded_while(monkeypatch):
     c = oc.Controller(inf_fn, "while True", 0.0)
     out, fail = c.call(np.zeros((16, 16, 3), dtype=np.uint8), None, 0.2)
     assert out is None and "_Budget" in fail
+    st = oc.CtlState(np.zeros((16, 16, 3), dtype=np.uint8), None, {}, 0.2, 1, None)
+    assert st.img.shape == (16, 16, 3)
 
 
 
