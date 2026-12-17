@@ -2179,7 +2179,7 @@ class QwenAgent:
                 and self.scene_pre_small is not None and 0.4 <= el - self.ctl.stop_t <= 10.0
                 and not self.turn_hold and not coach_reads_menu(self.notes)
                 and float(np.abs(small - self.scene_pre_small).mean()) < 0.5 * BIG_CHANGE):
-            self.ctl.on, self.ctl.still = True, 0
+            self.ctl.on, self.ctl.still, self.ctl.low_motion = True, 0, 0
             self.ctl.renewed = max(self.ctl.renewed, el - CTL_MAX_S + 10.0)
             self.ctl_cur = self.ctl_prev = None
             self.scene_pre_small = None
@@ -2445,8 +2445,10 @@ class QwenAgent:
             text.append(f'Screenshots: {ages + ", " if ages else ""}and NOW (last).'
                         + (' Nothing changed between the last two.' if len(imgs) >= 2 else ''))
         self._convo_trim(info, el)
+        turn0_think = int(os.environ.get('GGA_COACH_TURN0_THINK', '1000') or 1000)
+        budget = min(COACH_THINK, turn0_think) if (self.convo.turns == 0 and turn0_think > 0) else None
         return (SYSTEM_PLAN, [im for _, im in imgs], '\n'.join(text), 'SCREEN:', T('PLAN_MAX_TOKENS'), 'plan',
-                None, self.convo)
+                budget, self.convo)
 
     def _turn_advice(self, fields):
         """MODE: turns -> the coach's ACT is the only input until its next reply (turn-based games)."""
@@ -2790,7 +2792,13 @@ class Agent(TwoTierAgent):
         else:
             wants_menu = False
 
-        on_start_gate = self.on_menu or (
+        coach_stuck_menu = (
+            coach_menu
+            and getattr(self.gemma, 'coach_menu_ops', None) is None
+            and getattr(self.gemma, 'frozen', 0) >= 4
+            and bool(self.candidates)
+        )
+        on_start_gate = self.on_menu or coach_stuck_menu or (
             not self.menus
             and obs.elapsed_s <= open_probe_s
             and (self.static_steps >= 4 or coach_menu)

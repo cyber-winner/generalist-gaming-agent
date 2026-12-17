@@ -113,18 +113,41 @@ def _build_kernel_metadata(base_meta: dict, slot: str, dataset_id: str, title: s
     return kmeta
 
 
+def _inject_env_overrides(runner_path: Path, pairs: list[str]) -> None:
+    """Prepend os.environ.setdefault(...) overrides into a staged submission_runner.py copy."""
+    if not pairs:
+        return
+    import re
+    lines = []
+    for item in pairs:
+        if "=" not in item:
+            raise ValueError(f"Expected KEY=VALUE for --env, got: {item!r}")
+        k, v = item.split("=", 1)
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            raise ValueError(f"Invalid env var name: {k!r}")
+        lines.append(f"os.environ.setdefault({k!r}, {v!r})")
+    txt = runner_path.read_text()
+    anchor = "from pathlib import Path\n"
+    if anchor not in txt:
+        raise RuntimeError("Missing import anchor in submission_runner.py")
+    runner_path.write_text(txt.replace(anchor, anchor + "\n".join(lines) + "\n", 1))
+
+
 def push_kernel(args: argparse.Namespace) -> int:
     """Push runner script targeting NvidiaRtxPro6000 for the chosen deployment slot and VLM profile."""
     cfg = _slot_cfg(args.slot)
     vlm = getattr(args, "vlm", "qwen")
-    if args.slot == "a" and vlm == "qwen":
+    env_pairs = list(getattr(args, "env", None) or [])
+    if args.slot == "a" and vlm == "qwen" and not env_pairs:
         kernel_dir = Path(cfg["dist_kernel"])
     else:
         kernel_dir = ROOT / "dist" / f"kaggle_kernel_{args.slot}"
         if kernel_dir.exists():
             shutil.rmtree(kernel_dir)
         kernel_dir.mkdir(parents=True)
-        shutil.copy2(KAGGLE_DIR / "submission_runner.py", kernel_dir / "submission_runner.py")
+        dst_runner = kernel_dir / "submission_runner.py"
+        shutil.copy2(KAGGLE_DIR / "submission_runner.py", dst_runner)
+        _inject_env_overrides(dst_runner, env_pairs)
         base_meta = json.loads((KAGGLE_DIR / "kernel-metadata.json").read_text())
         kmeta = _build_kernel_metadata(
             base_meta,
@@ -219,6 +242,7 @@ def main() -> int:
 
     p_push = sub.add_parser("push-kernel", help="Push runner script to Kaggle RTX Pro 6000")
     p_push.add_argument("--no-run", action="store_true")
+    p_push.add_argument("--env", action="append", default=[], help="Stage KEY=VALUE override into pushed submission_runner.py")
 
     sub.add_parser("status", help="Check remote Kaggle kernel status")
     p_pull = sub.add_parser("pull-output", help="Download, clean, summarize, and optionally archive remote outputs")

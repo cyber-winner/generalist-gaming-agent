@@ -726,7 +726,7 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
     )
     _set_agent_vlm_env(port, model_name, engine="sglang", actor_timeout_s="10.0", coach_timeout_s="24.0")
     os.environ.setdefault("GGA_ACTOR_IMG_SIDE", "640")
-    os.environ.setdefault("GGA_ACTOR_FRAMES", "2")
+    os.environ.setdefault("GGA_ACTOR_FRAMES", "1")
     _log(f"Launched SGLang Pennyroyal PID={proc.pid} (draft={draft_view is not None}) -> {log_path}")
     return proc, log_path
 

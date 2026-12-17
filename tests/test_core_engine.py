@@ -882,5 +882,41 @@ def test_v105_ctl_stagnation_and_max_tokens(monkeypatch):
     assert ag.ctl.stopped == "no screen progress"
 
 
+def test_v106_turn0_budget_and_coach_stuck_menu(monkeypatch):
+    from gga_agent import core_engine as oc
+    from gga.protocol import tools as proto_tools
+
+    # 1) _plan_request caps Turn-0 thinking at GGA_COACH_TURN0_THINK (1000 default), restores None on turns >= 1
+    ag = oc.QwenAgent()
+    ag._new_game()
+    tools = proto_tools(640, 400)
+    ag.table = oc.ToolTable(tools)
+    ag.prev_small = np.zeros((48, 48, 3), dtype=np.float32)
+    play_jpg = _solid_jpeg((20, 40, 60), (80, 120, 160, 200, (240, 200, 40)))
+    ag.frames.append((1.0, play_jpg))
+    req0 = ag._plan_request({"description": "Test game", "controls": "Arrows"}, 2.0, "")
+    assert req0[6] == 1000
+    ag.convo.add({"role": "user", "content": "u"}, "SCREEN: Live", "thought", 100)
+    req1 = ag._plan_request({"description": "Test game", "controls": "Arrows"}, 16.0, "")
+    assert req1[6] is None
+
+    # 2) StartStepAgent recovers from coach-identified menu when frozen >= 4 even after initial menu exited
+    sa = oc.StartStepAgent()
+    obs0 = _obs(0.2, play_jpg)
+    sa.step(obs0, tools)
+    assert sa.menus  # initial menu recorded
+    sa.on_menu = False
+    sa.gemma.notes = "SCREEN: Title/menu screen waiting for click\nLEARNED: none\nPLAN: click play"
+    sa.gemma.coach_menu_ops = None
+    sa.gemma.frozen = 5
+    called = []
+    sa._start_candidate = lambda obs: (called.append(obs.elapsed_s) or sa.candidates[0])
+    sa.gemma.step = lambda obs, t: oc.Action("click", {"x": 1, "y": 1})
+    act = sa.step(_obs(20.0, play_jpg), tools)
+    assert called == [20.0]
+    assert act is not None
+
+
+
 
 
