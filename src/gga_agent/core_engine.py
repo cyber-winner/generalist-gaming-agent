@@ -2489,7 +2489,13 @@ class QwenAgent:
                         + (' Nothing changed between the last two.' if len(imgs) >= 2 else ''))
         self._convo_trim(info, el)
         turn0_think = int(os.environ.get('GGA_COACH_TURN0_THINK', '800') or 800)
-        budget = min(COACH_THINK, turn0_think) if (self.convo.turns == 0 and turn0_think > 0) else None
+        turn1_think = int(os.environ.get('GGA_COACH_TURN1_THINK', '1200') or 1200)
+        if self.convo.turns == 0 and turn0_think > 0:
+            budget = min(COACH_THINK, turn0_think)
+        elif self.convo.turns == 1 and turn1_think > 0:
+            budget = min(COACH_THINK, turn1_think)
+        else:
+            budget = None
         return (SYSTEM_PLAN, [im for _, im in imgs], '\n'.join(text), 'SCREEN:', T('PLAN_MAX_TOKENS'), 'plan',
                 budget, self.convo)
 
@@ -2620,7 +2626,8 @@ class QwenAgent:
             self.mode = 'ctl'
             if not fail and not text.upper().startswith('DONE'):
                 eff_cmd = c.last if not text else text
-                c.low_motion = (c.low_motion + 1) if (eff_cmd == c.last and delta < CTL_STAG_EPS) else 0
+                stag_eps = float(os.environ.get('GGA_CTL_STAG_EPS', '') or CTL_STAG_EPS)
+                c.low_motion = (c.low_motion + 1) if (eff_cmd == c.last and delta < stag_eps) else 0
             else:
                 c.low_motion = 0
             if fail:

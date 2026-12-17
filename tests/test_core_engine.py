@@ -901,7 +901,13 @@ def test_v106_turn0_budget_and_coach_stuck_menu(monkeypatch):
     monkeypatch.delenv("GGA_COACH_TURN0_THINK")
     ag.convo.add({"role": "user", "content": "u"}, "SCREEN: Live", "thought", 100)
     req1 = ag._plan_request({"description": "Test game", "controls": "Arrows"}, 16.0, "")
-    assert req1[6] is None
+    assert req1[6] == 1200
+    monkeypatch.setenv("GGA_COACH_TURN1_THINK", "1000")
+    assert ag._plan_request({"description": "Test game", "controls": "Arrows"}, 16.0, "")[6] == 1000
+    monkeypatch.delenv("GGA_COACH_TURN1_THINK")
+    ag.convo.add({"role": "user", "content": "u2"}, "SCREEN: Live2", "thought2", 200)
+    req2 = ag._plan_request({"description": "Test game", "controls": "Arrows"}, 24.0, "")
+    assert req2[6] is None
 
     # 2) StartStepAgent recovers from coach-identified menu when frozen >= 4 even after initial menu exited
     sa = oc.StartStepAgent()
