@@ -2320,7 +2320,10 @@ class QwenAgent:
         """Return 1 or up to GGA_ACTOR_FRAMES recent cropped frames at GGA_ACTOR_IMG_SIDE for fast reflexes."""
         side = int(os.environ.get('GGA_ACTOR_IMG_SIDE', '0') or 0) or IMG_SIDE
         n_frames = max(1, min(3, int(os.environ.get('GGA_ACTOR_FRAMES', '1') or 1)))
+        motion_gate = os.environ.get('GGA_ACTOR_MOTION_GATE', '').strip().lower() in ('1', 'true', 'yes', 'on')
         now_im = self._view(frame, max_side=side)
+        if motion_gate and (self.frozen >= 1 or coach_reads_menu(self.notes) or self.turn_hold):
+            return [now_im]
         if n_frames <= 1 or len(self.frames) < 2:
             return [now_im]
         older_candidates = [f for f in list(self.frames)[:-1] if el - f[0] >= 0.12]
@@ -2794,6 +2797,7 @@ class Agent(TwoTierAgent):
 
         coach_stuck_menu = (
             coach_menu
+            and not re.search(r'\bloading\b', notes, re.I)
             and getattr(self.gemma, 'coach_menu_ops', None) is None
             and getattr(self.gemma, 'frozen', 0) >= 4
             and bool(self.candidates)

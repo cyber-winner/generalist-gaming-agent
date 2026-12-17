@@ -917,6 +917,48 @@ def test_v106_turn0_budget_and_coach_stuck_menu(monkeypatch):
     assert act is not None
 
 
+def test_v107_motion_gate_and_loading_menu_guard(monkeypatch):
+    from gga_agent import core_engine as oc
+    from gga.protocol import tools as proto_tools
+
+    play_jpg = _solid_jpeg((20, 40, 60), (80, 120, 160, 200, (240, 200, 40)))
+    frame = Image.new("RGB", (640, 400), (20, 40, 60))
+    ag = oc.QwenAgent()
+    ag._new_game()
+    ag.frames.append((0.7, play_jpg))
+    ag.frames.append((1.0, play_jpg))
+    monkeypatch.setenv("GGA_ACTOR_IMG_SIDE", "1024")
+    monkeypatch.setenv("GGA_ACTOR_FRAMES", "2")
+    monkeypatch.setenv("GGA_ACTOR_MOTION_GATE", "1")
+    ag.frozen = 0
+    ag.turn_hold = False
+    ag.notes = "SCREEN: Live arena"
+    assert len(ag._actor_views(frame, 1.0)) == 2
+    ag.frozen = 1
+    assert len(ag._actor_views(frame, 1.0)) == 1
+    ag.frozen = 0
+    ag.notes = "SCREEN: Title screen"
+    assert len(ag._actor_views(frame, 1.0)) == 1
+    ag.notes = "SCREEN: Live arena"
+    ag.turn_hold = True
+    assert len(ag._actor_views(frame, 1.0)) == 1
+
+    # "loading" screen does not trigger coach_stuck_menu candidate probing
+    sa = oc.StartStepAgent()
+    tools = proto_tools(640, 400)
+    sa.step(_obs(0.2, play_jpg), tools)
+    sa.on_menu = False
+    sa.gemma.notes = 'SCREEN: Black screen showing "[LOADING ...]"'
+    sa.gemma.coach_menu_ops = None
+    sa.gemma.frozen = 5
+    probed = []
+    sa._start_candidate = lambda obs: (probed.append(1) or sa.candidates[0])
+    sa.gemma.step = lambda obs, t: oc.Action("skip")
+    loading_jpg = _solid_jpeg((1, 1, 1))
+    sa.step(_obs(20.0, loading_jpg), tools)
+    assert probed == []
+
+
 
 
 

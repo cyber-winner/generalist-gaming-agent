@@ -393,7 +393,7 @@ def _set_agent_vlm_env(
     os.environ["GGA_DISABLE_THINKING"] = "1"
     os.environ.setdefault("GGA_ACTOR_WAIT_S", "0.52")
     os.environ.setdefault("GGA_ACTOR_MOVING_WAIT_S", "0.33")
-    os.environ.setdefault("GGA_ACTOR_MAX_TOKENS", "56")
+    os.environ.setdefault("GGA_ACTOR_MAX_TOKENS", "76")
     os.environ.setdefault("GGA_COACH_MAX_TOKENS", "1000")
     os.environ.setdefault("GGA_COACH_THINK_TOKENS", "950")
     os.environ.setdefault("GGA_COACH_TRIM_TOKENS", "14000")
@@ -725,8 +725,8 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
         start_new_session=True,
     )
     _set_agent_vlm_env(port, model_name, engine="sglang", actor_timeout_s="10.0", coach_timeout_s="24.0")
-    os.environ.setdefault("GGA_ACTOR_IMG_SIDE", "640")
-    os.environ.setdefault("GGA_ACTOR_FRAMES", "1")
+    os.environ.setdefault("GGA_ACTOR_IMG_SIDE", "800")
+    os.environ.setdefault("GGA_ACTOR_FRAMES", "2")
     _log(f"Launched SGLang Pennyroyal PID={proc.pid} (draft={draft_view is not None}) -> {log_path}")
     return proc, log_path
 
@@ -1222,6 +1222,20 @@ def _warmup_vlm(url: str, model: str) -> None:
         shapes = (
             ("fast-16:10", [b64_fast_10] * actor_frames),
             ("fast-16:9", [b64_fast_9] * actor_frames),
+            ("16:10", [b64_16_10]),
+            ("16:9", [b64_16_9]),
+        )
+    elif actor_side == 800:
+        shapes = (
+            ("act-16:10", [b64_act_10] * actor_frames),
+            ("act-16:9", [b64_act_9] * actor_frames),
+            ("16:10", [b64_16_10]),
+            ("16:9", [b64_16_9]),
+        )
+    elif actor_frames >= 2:
+        shapes = (
+            ("16:10-f", [b64_16_10] * actor_frames),
+            ("16:9-f", [b64_16_9] * actor_frames),
             ("16:10", [b64_16_10]),
             ("16:9", [b64_16_9]),
         )
