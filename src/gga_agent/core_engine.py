@@ -133,9 +133,15 @@ class FlashNextBackend:
 
     @staticmethod
     def _data_url(im):
+        cached = getattr(im, 'info', None)
+        if isinstance(cached, dict) and '_gga_url' in cached:
+            return cached['_gga_url']
         buf = io.BytesIO()
         im.save(buf, format='JPEG', quality=90)
-        return 'data:image/jpeg;base64,' + base64.b64encode(buf.getvalue()).decode()
+        url = 'data:image/jpeg;base64,' + base64.b64encode(buf.getvalue()).decode()
+        if isinstance(cached, dict):
+            cached['_gga_url'] = url
+        return url
 
     def generate(self, system, images, text, prefill, max_new, mode, budget=None, convo=None):
         if mode == 'plan' and convo is not None:
@@ -482,7 +488,7 @@ _SAFE_BUILTINS = {k: getattr(_builtins, k) for k in (
 _SAFE_BUILTINS['print'] = lambda *a, **k: None
 _BAD_NAMES = {'eval', 'exec', 'compile', 'open', 'input', 'globals', 'locals', 'vars', 'getattr', 'setattr',
               'delattr', 'breakpoint', 'exit', 'quit', 'help', 'memoryview', 'type', 'object', 'super', 'dir'}
-_BAD_NODES = (_ast.Import, _ast.ImportFrom, _ast.While, _ast.AsyncFunctionDef, _ast.Await, _ast.Yield,
+_BAD_NODES = (_ast.Import, _ast.ImportFrom, _ast.AsyncFunctionDef, _ast.Await, _ast.Yield,
               _ast.YieldFrom, _ast.Global, _ast.Nonlocal, _ast.ClassDef, _ast.With, _ast.AsyncWith, _ast.AsyncFor)
 _MATH_NAMES = {k: getattr(_math, k) for k in dir(_math) if not k.startswith('_')}
 _IMPORT_OK = _re.compile(r'^\s*(import\s+(math|random)(\s+as\s+\w+)?|from\s+(math|random)\s+import\s+[\w\s,*]+)\s*$')
@@ -2024,6 +2030,7 @@ class QwenAgent:
         self.scene_pre_small = None
         self.log = deque(maxlen=8)          # {'t', 'cmd', 'change', 'active', 'key', 'ops', 'commit'}
         self.frames = deque(maxlen=48)      # (elapsed, jpeg bytes)
+        self._view_cache = {}               # (elapsed, side, fbox) -> rendered PIL Image with cached JPEG data URL
         self.prev_small = None
         self.frozen = 0
         self.scores = deque(maxlen=6)
@@ -2316,12 +2323,27 @@ class QwenAgent:
         self.view_box = self.box
         return grid_overlay(im) if GRID_OVERLAY else im
 
+    def _cached_view(self, key, frame_or_jpg, side):
+        """Return cached cropped/grid-overlaid view for (elapsed, side, fbox), keeping <=12 recent frames."""
+        cache = getattr(self, '_view_cache', None)
+        if cache is None:
+            cache = self._view_cache = {}
+        im = cache.get(key)
+        if im is not None:
+            return im
+        src_im = frame_or_jpg if isinstance(frame_or_jpg, Image.Image) else Image.open(io.BytesIO(frame_or_jpg)).convert('RGB')
+        im = self._view(src_im, max_side=side)
+        cache[key] = im
+        while len(cache) > 12:
+            cache.pop(next(iter(cache)))
+        return im
+
     def _actor_views(self, frame, el):
         """Return 1 or up to GGA_ACTOR_FRAMES recent cropped frames at GGA_ACTOR_IMG_SIDE for fast reflexes."""
         side = int(os.environ.get('GGA_ACTOR_IMG_SIDE', '0') or 0) or IMG_SIDE
         n_frames = max(1, min(3, int(os.environ.get('GGA_ACTOR_FRAMES', '1') or 1)))
         motion_gate = os.environ.get('GGA_ACTOR_MOTION_GATE', '').strip().lower() in ('1', 'true', 'yes', 'on')
-        now_im = self._view(frame, max_side=side)
+        now_im = self._cached_view((round(el, 3), side, self.fbox), frame, side)
         if motion_gate and (self.frozen >= 1 or coach_reads_menu(self.notes) or self.turn_hold):
             return [now_im]
         if n_frames <= 1 or len(self.frames) < 2:
@@ -2336,9 +2358,9 @@ class QwenAgent:
             if all(abs(best[0] - p[0]) >= 0.08 for p in picked):
                 picked.append(best)
         out = []
-        for _, jpg in picked:
+        for t_old, jpg in picked:
             try:
-                out.append(self._view(Image.open(io.BytesIO(jpg)).convert('RGB'), max_side=side))
+                out.append(self._cached_view((round(t_old, 3), side, self.fbox), jpg, side))
             except Exception:
                 pass
         out.append(now_im)
@@ -2448,7 +2470,7 @@ class QwenAgent:
             text.append(f'Screenshots: {ages + ", " if ages else ""}and NOW (last).'
                         + (' Nothing changed between the last two.' if len(imgs) >= 2 else ''))
         self._convo_trim(info, el)
-        turn0_think = int(os.environ.get('GGA_COACH_TURN0_THINK', '1000') or 1000)
+        turn0_think = int(os.environ.get('GGA_COACH_TURN0_THINK', '800') or 800)
         budget = min(COACH_THINK, turn0_think) if (self.convo.turns == 0 and turn0_think > 0) else None
         return (SYSTEM_PLAN, [im for _, im in imgs], '\n'.join(text), 'SCREEN:', T('PLAN_MAX_TOKENS'), 'plan',
                 budget, self.convo)

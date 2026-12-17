@@ -895,7 +895,10 @@ def test_v106_turn0_budget_and_coach_stuck_menu(monkeypatch):
     play_jpg = _solid_jpeg((20, 40, 60), (80, 120, 160, 200, (240, 200, 40)))
     ag.frames.append((1.0, play_jpg))
     req0 = ag._plan_request({"description": "Test game", "controls": "Arrows"}, 2.0, "")
-    assert req0[6] == 1000
+    assert req0[6] == 800
+    monkeypatch.setenv("GGA_COACH_TURN0_THINK", "1000")
+    assert ag._plan_request({"description": "Test game", "controls": "Arrows"}, 2.0, "")[6] == 1000
+    monkeypatch.delenv("GGA_COACH_TURN0_THINK")
     ag.convo.add({"role": "user", "content": "u"}, "SCREEN: Live", "thought", 100)
     req1 = ag._plan_request({"description": "Test game", "controls": "Arrows"}, 16.0, "")
     assert req1[6] is None
@@ -957,6 +960,44 @@ def test_v107_motion_gate_and_loading_menu_guard(monkeypatch):
     loading_jpg = _solid_jpeg((1, 1, 1))
     sa.step(_obs(20.0, loading_jpg), tools)
     assert probed == []
+
+
+def test_v108_view_data_url_cache_and_bounded_while(monkeypatch):
+    from gga_agent import core_engine as oc
+
+    # 1) FlashNextBackend._data_url caches encoded JPEG URL onto im.info
+    im = Image.new("RGB", (64, 48), (12, 34, 56))
+    u1 = oc.FlashNextBackend._data_url(im)
+    assert u1.startswith("data:image/jpeg;base64,") and "_gga_url" in im.info
+    im.save = lambda *a, **k: (_ for _ in ()).throw(AssertionError("should use cached URL"))
+    assert oc.FlashNextBackend._data_url(im) == u1
+
+    # 2) QwenAgent._actor_views reuses cached PIL Image for historical frames (0ms re-render)
+    ag = oc.QwenAgent()
+    ag._new_game()
+    jpg0 = _solid_jpeg((10, 20, 30), (20, 20, 60, 60, (250, 100, 10)))
+    jpg1 = _solid_jpeg((10, 20, 30), (40, 20, 80, 60, (250, 100, 10)))
+    monkeypatch.setenv("GGA_ACTOR_IMG_SIDE", "800")
+    monkeypatch.setenv("GGA_ACTOR_FRAMES", "2")
+    monkeypatch.delenv("GGA_ACTOR_MOTION_GATE", raising=False)
+    ag.frames.append((1.0, jpg0))
+    v0 = ag._actor_views(Image.open(io.BytesIO(jpg0)).convert("RGB"), 1.0)
+    assert len(v0) == 1
+    ag.frames.append((1.25, jpg1))
+    v1 = ag._actor_views(Image.open(io.BytesIO(jpg1)).convert("RGB"), 1.25)
+    assert len(v1) == 2 and v1[0] is v0[0]
+
+    # 3) Bounded while loop compiles & stops cleanly inside _limited(CTL_MAX_LINES)
+    fn, err = oc.ctl_compile(
+        "def control(s):\n    i = 0\n    while i < 3:\n        i += 1\n    return 'tap Space'\n"
+    )
+    assert err == "" and fn is not None
+    assert fn(None) == "tap Space"
+    inf_fn, inf_err = oc.ctl_compile("def control(s):\n    while True:\n        pass\n")
+    assert inf_err == ""
+    c = oc.Controller(inf_fn, "while True", 0.0)
+    out, fail = c.call(np.zeros((16, 16, 3), dtype=np.uint8), None, 0.2)
+    assert out is None and "_Budget" in fail
 
 
 
