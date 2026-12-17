@@ -1002,6 +1002,45 @@ def test_v108_view_data_url_cache_and_bounded_while(monkeypatch):
     assert st.img.shape == (16, 16, 3)
 
 
+def test_v109_coach_act_hint_and_noop_fallback(monkeypatch):
+    from gga_agent import core_engine as oc
+    from gga.protocol import tools as proto_tools
+
+    ag = oc.QwenAgent()
+    ag._new_game()
+    tools = proto_tools(640, 400)
+    play_jpg = _solid_jpeg((30, 60, 90), (80, 120, 160, 200, (240, 200, 40)))
+    ag._read_advice(
+        "SCREEN: Live bridge crossing\nSCORE: 0\nLEARNED: hold Mouse builds bridge\nPLAN: hold Mouse 400 540\nMODE: live\nACT: hold Mouse 400 540 500",
+        5.0,
+        allow_actions=True,
+    )
+    assert "hold Mouse 400 540" in ag.coach_act
+    assert ag.coach_act_ops is not None and ag.coach_menu_ops is None
+
+    ag.prev_small = np.zeros((48, 48, 3), dtype=np.float32)
+    prompt = ag._act_prompt({"description": "Test", "controls": "Mouse"}, 5.2, "", (0,))
+    assert "Coach suggested ACT: hold Mouse 400 540" in prompt
+
+    # If Actor outputs a command already proven noop while frozen >= 3, step() substitutes Coach ACT
+    mgr = oc.BackendManager()
+    mgr.flash = oc.FlashNextBackend("http://127.0.0.1:1", "flashnext")
+    monkeypatch.setattr(oc, "MANAGER", mgr)
+    monkeypatch.setattr(mgr, "ready", lambda: True)
+    monkeypatch.setattr(mgr, "generate", lambda *a, **k: "click 499 486")
+    monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
+    small_play = oc._small(Image.open(io.BytesIO(play_jpg)).convert("RGB"))
+    ag.prev_small = small_play
+    ag.last_elapsed = 5.2
+    ag.frozen = 4
+    ag.win_active = 0.0
+    skey = oc._screen_key(small_play)
+    ag.noop[skey] = {"click 499 486"}
+    act = ag.step(_obs(5.4, play_jpg), tools)
+    assert ag.mode == "coach-act"
+    assert act.tool == "sequence"
+
+
 
 
 

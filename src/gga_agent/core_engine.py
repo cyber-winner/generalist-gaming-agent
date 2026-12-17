@@ -2023,6 +2023,8 @@ class QwenAgent:
         self.journal = []
         self.turn_hold, self.turn_ops, self.turn_until, self.turn_t = False, None, None, 0.0
         self.coach_menu_ops = None
+        self.coach_act = ''
+        self.coach_act_ops = None
         self.turn_live, self.turn_live_prev, self.turn_moves, self.turn_still = 0.0, 0.0, 0, 0
         self.turn_live_streak = 0
         self.notes_asked_t = -1.0
@@ -2138,6 +2140,8 @@ class QwenAgent:
             self.scene_pre_small = pre_small
         if scene_delta > BIG_CHANGE:
             self.coach_reply_can_act = False
+            self.coach_act = ''
+            self.coach_act_ops = None
             if self.frames and self.steps > 2:
                 self.big_before = (self.frames[-1][0], self.frames[-1][1], el)   # the screen just before a scene change
         self.frames.append((el, obs.image))
@@ -2260,6 +2264,14 @@ class QwenAgent:
                 text = ''
 
         ops = parse_program(text)
+        if self.mode == 'act' and ops and self.frozen >= 3:
+            cmd = fmt_program(ops)
+            dead_cmds = self.noop.get(skey, ())
+            c_ops = getattr(self, 'coach_act_ops', None)
+            if cmd in dead_cmds and c_ops:
+                c_cmd = fmt_program(c_ops)
+                if c_cmd and c_cmd not in dead_cmds:
+                    ops, self.mode = c_ops, 'coach-act'
         if self.mode == 'act' and not ops and self.frozen < 3:
             good = self._last_good()
             if good:
@@ -2417,6 +2429,8 @@ class QwenAgent:
         text = [self._brief(info), self._time(info, el)]
         if self.notes:
             text.append('NOTES from your coach:\n' + self.notes)
+        if getattr(self, 'coach_act', ''):
+            text.append('Coach suggested ACT: ' + self.coach_act)
         text.append('Recent inputs (oldest first):\n' + self._log_text(4))
         w = self._warnings(refused, skey)
         if w:
@@ -2570,11 +2584,14 @@ class QwenAgent:
             if asked_t is not None:
                 self.notes_asked_t = float(asked_t)
         if allow_actions:
+            c_act_ops = (parse_program('ACT: ' + fields['ACT']) or None) if fields.get('ACT') else None
+            self.coach_act_ops = c_act_ops
+            self.coach_act = fmt_program(c_act_ops)[:160] if c_act_ops else ''
             self._ctl_advice(out, fields=fields)
             self._turn_advice(fields)
-            if (coach_reads_menu(self.notes) and fields.get('ACT')
+            if (coach_reads_menu(self.notes) and c_act_ops
                     and not (self.ctl is not None and self.ctl.on) and not self.turn_hold):
-                self.coach_menu_ops = parse_program('ACT: ' + fields['ACT']) or None
+                self.coach_menu_ops = c_act_ops
             else:
                 self.coach_menu_ops = None
         _tlog(f"t={self.last_elapsed:.1f}s COACH scr={fields.get('SCREEN', '?')[:45]!r} "
