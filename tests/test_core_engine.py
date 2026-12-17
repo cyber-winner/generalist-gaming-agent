@@ -1047,6 +1047,35 @@ def test_v109_coach_act_hint_and_noop_fallback(monkeypatch):
     assert act.tool == "sequence"
 
 
+def test_v111_plan_interval_env_and_looping_stuck_menu(monkeypatch):
+    from gga_agent import core_engine as oc
+    from gga.protocol import tools as proto_tools
+
+    assert oc.CTL_STAG_EPS == 0.006
+    assert oc.T("PLAN_EVERY_S") == 15.0
+    monkeypatch.setenv("GGA_COACH_INTERVAL_S", "11.0")
+    assert oc.T("PLAN_EVERY_S") == 11.0
+    monkeypatch.delenv("GGA_COACH_INTERVAL_S")
+
+    # coach_stuck_menu fires even with frozen == 0 when _looping() detects 4x low-effect repetition on a menu
+    sa = oc.StartStepAgent()
+    tools = proto_tools(640, 400)
+    play_jpg = _solid_jpeg((20, 40, 60), (80, 120, 160, 200, (240, 200, 40)))
+    alt_jpg = _solid_jpeg((25, 45, 65), (80, 120, 160, 200, (240, 200, 40)))
+    sa.step(_obs(0.2, play_jpg), tools)
+    sa.on_menu = False
+    sa.gemma.notes = "SCREEN: Title screen\nLEARNED: none\nPLAN: click play"
+    sa.gemma.coach_menu_ops = None
+    sa.gemma.frozen = 0
+    for k in range(4):
+        sa.gemma.log.append({"t": 10.0 + k, "cmd": "click 500 300", "change": 0.01})
+    probed = []
+    sa._start_candidate = lambda obs: (probed.append(obs.elapsed_s) or sa.candidates[0])
+    sa.gemma.step = lambda obs, t: oc.Action("skip")
+    sa.step(_obs(20.0, alt_jpg), tools)
+    assert probed == [20.0]
+
+
 
 
 

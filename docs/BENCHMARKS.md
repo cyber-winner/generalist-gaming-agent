@@ -33,9 +33,11 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v106a` (SGLang `1024px 1f`) | `0.4550` (`20/24`) | `0.4520` (`12/14`) | `0.4591` (`8/10`) | `0.366` (`#60005105`) |
 | `v107b` (`1024px` motion-gated) | `0.4055` (`19/24`) | `0.4019` (`12/14`) | `0.4104` (`7/10`) | Not submitted |
 | **`v107a`** (SGLang `800px 2f`) | `0.4397` (`19/24`) | `0.3641` (`11/14`) | **`0.5454`** (`8/10`, **best**) | Pending (`#60019876`) |
-| **`v108`** (`800px 2f` + cache) | `0.4612` (`19/24`) | `0.4492` (`12/14`) | `0.4779` (`7/10`) | Pending (`#60014556`) |
+| **`v108`** (`800px 2f` + cache) | `0.4612` (`19/24`) | `0.4492` (`12/14`) | `0.4779` (`7/10`) | **`0.375`** (`#60014556`) |
 | `v109b` (`1024px 2f`) | `0.3511` (`18/24`) | `0.2883` (`10/14`) | `0.4389` (`8/10`) | Not submitted |
 | **`v109a`** (`800px 2f` + `img`/`coach_act`) | **`0.4777`** (**`20/24`**, **#1 all-time 24g**) | **`0.4790`** (`12/14`) | `0.4759` (`8/10`) | Ready (`v88`) |
+| `v110b` (`650/1000` + `stag=0.006`) | `0.4375` (`19/24`) | `0.3744` (`12/14`) | `0.5260` (`7/10`) | Not submitted |
+| **`v110a`** (`800/1200/2000` ramp) | `0.4692` (**`0.4692` norm best**, `20/24`) | `0.4326` (`12/14`) | `0.5206` (`8/10`) | Pending (`#60027320`) |
 
 ---
 
@@ -124,8 +126,9 @@ Measured on the 14-game offline holdout suite (`v4`–`v54`) and 24-game suite (
 | `v105` | Controller `low_motion` stagnation guard (`25` calls at `< 0.003` delta), `CtlState._xy` / `lead` `list[Blob]` unwrapping, dynamic `GGA_ACTOR_MAX_TOKENS` / `GGA_COACH_MAX_TOKENS` in `T()`, and `640px` `2`-frame SGLang Actor (`Slot B v24`: **`0.5211`** `10g`, `COACH=25`, `CTL_START=12`, `CTL_REJECT=0`) | `0.4222` json (`18/24`) / **`0.5211`** (`10g`) | **`0.361`** (`#59999871`) |
 | `v106` | `Turn-0` Coach think cap (`GGA_COACH_TURN0_THINK=1000` -> `Coach p50=7.8s`, `coach_n=63`), `coach_stuck_menu` recovery, and `1024px 1f` vs `640px 1f` A/B (`v106b` `640px 1f` scored `0.3224`; `v106a` `1024px 1f` scored **`0.4550`** json / `0.4403` norm / `0.4520` `14g`, `20/24` nz, `COACH=21`, `CTL_START=13`, `CTL_REJECT=0`) | **`0.4550`** json (`20/24`) / `0.4520` (`14g`) | **`0.366`** (`#60005105`) |
 | `v107` | Raise `GGA_ACTOR_MAX_TOKENS=76`, `[LOADING ...]` `coach_stuck_menu` guard, and `800px 2f` (`v107a`) vs `1024px` motion-gated `1f/2f` (`v107b`) A/B (`v107b` `0.4055`; `v107a` hit **`0.5454`** all-time `10g` record, `COACH=27`, `CTL_START=16`, `CTL_REJECT=0`, `terraform=0.036`, `falling_down=1.000` json) | `0.4397` json (`19/24`) / **`0.5454`** (`10g`) | Pending (`#60019876`) |
-| `v108` | Zero-copy `_cached_view` + `im.info['_gga_url']` JPEG base64 caching on `800px 2f` Actor, `GGA_COACH_TURN0_THINK=800`, and bounded `while` support inside `_limited(CTL_MAX_LINES=20000)` (`Slot A v87`: `0.4612` json / `0.4492` `14g` / `0.4779` `10g`, `COACH=31`, `CTL_START=16`, `sopwith_back` exited menu to flight; `lovely_drive` `CtlState.img` reject fixed cleanly after pull) | `0.4612` json (`19/24`) | Pending (`#60014556`) |
+| `v108` | Zero-copy `_cached_view` + `im.info['_gga_url']` JPEG base64 caching on `800px 2f` Actor, `GGA_COACH_TURN0_THINK=800`, and bounded `while` support inside `_limited(CTL_MAX_LINES=20000)` (`Slot A v87`: `0.4612` json / `0.4492` `14g` / `0.4779` `10g`, `COACH=31`, `CTL_START=16`, `sopwith_back` exited menu to flight; `lovely_drive` `CtlState.img` reject fixed cleanly after pull) | `0.4612` json (`19/24`) | **`0.375`** (`#60014556`) |
 | `v109` | `CtlState.img` property + `coach_act` hint inside `_act_prompt` + `coach-act` fallback when `frozen >= 3` repeats `noop` (`v109b` `1024px 2f` `0.3511`; **`v109a` `800px 2f` `Slot A v88` hit ALL-TIME #1 `0.4777` json / `0.4630` norm (`20/24` nz), `0.4790` `14g`, `0.4759` `10g`, `COACH=29`, `CTL_START=18`, `CTL_REJECT=0` (`lovely_drive=0.980`, `dive_and_pick=1.000`, `rainbow_dash=1.000`, `roads=1.000`, `stay_off_the_line=1.000`, `boing_kat=0.903`, `reverse=0.316`, `hyperspace raw=5`)**) | **`0.4777`** json (**`20/24`**, **best**) | Ready (`v88`) |
+| `v110` | `800 -> 1200 -> 2000` Turn-1 Coach ramp (`GGA_COACH_TURN1_THINK=1200`) + `GGA_CTL_STAG_EPS` env (`v110b` `650/1000` + `0.006` broke `gauntlet_13c` `ArrowUp` hold cleanly, `0.5260` `10g`, `COACH=32`; **`v110a` `Slot A v89` hit ALL-TIME BEST `0.4692` norm (`0.5206` `10g`, `20/24` nz, `Platformer=1.0000` across all 3, `COACH=26`, `CTL_START=15`, `CTL_REJECT=0`)**) | **`0.4692`** norm (`20/24`) | Pending (`#60027320`) |
 
 ## Version History Note
 

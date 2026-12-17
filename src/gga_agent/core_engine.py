@@ -471,7 +471,7 @@ CTL_SRC_MAX = 3000      # longest controller source accepted (characters, withou
 CTL_STILL = 8           # calls (0.2 s each) without a changed pixel in the game area before handing back
 CTL_STILL_PX = 4        # fewer changed pixels (|diff| > CTL_TOL) than this between two calls = no change
 CTL_STAG_CALLS = 25     # consecutive calls (~5 s) with unchanged command and near-zero screen delta before handing back
-CTL_STAG_EPS = 0.003    # mean |diff| threshold below which a repeated unchanged command counts as stagnant
+CTL_STAG_EPS = 0.006    # mean |diff| threshold below which a repeated unchanged command counts as stagnant
 CTL_TRACE = 50          # recent calls summarised for the coach (what each query found, what was sent)
 CTL_STATIC_S = 5.0      # pixels unchanged this long are static (HUD text, labels, walls): blob.static
 CTL_TRACK_R = 120       # largest move (0-999 grid) of one object between two observations that is still tracked
@@ -1365,18 +1365,20 @@ CTL_COACH = "\nFast real-time games (shooters, dodging, racing / steering, paddl
 # ---- timing / budget knobs ---------------------------------------------------------------------------
 # reply timing and token limits live with the backend (MANAGER.timing), with env overrides for per-slot tuning
 _TIMING_ENV = {
-    'ACT_MAX_TOKENS': 'GGA_ACTOR_MAX_TOKENS',
-    'PLAN_MAX_TOKENS': 'GGA_COACH_MAX_TOKENS',
+    'ACT_MAX_TOKENS': ('GGA_ACTOR_MAX_TOKENS', int),
+    'PLAN_MAX_TOKENS': ('GGA_COACH_MAX_TOKENS', int),
+    'PLAN_EVERY_S': ('GGA_COACH_INTERVAL_S', float),
 }
 
 
 def T(key):
-    env_name = _TIMING_ENV.get(key)
-    if env_name:
+    spec = _TIMING_ENV.get(key)
+    if spec:
+        env_name, cast = spec
         raw = os.environ.get(env_name, '').strip()
         if raw:
             try:
-                val = int(raw)
+                val = cast(raw)
                 if val > 0:
                     return val
             except ValueError:
@@ -2845,11 +2847,15 @@ class Agent(TwoTierAgent):
         else:
             wants_menu = False
 
+        stuck_on_screen = (
+            getattr(self.gemma, 'frozen', 0) >= 2
+            or bool(getattr(self.gemma, '_looping', None) and self.gemma._looping())
+        )
         coach_stuck_menu = (
             coach_menu
             and not re.search(r'\bloading\b', notes, re.I)
             and getattr(self.gemma, 'coach_menu_ops', None) is None
-            and getattr(self.gemma, 'frozen', 0) >= 4
+            and stuck_on_screen
             and bool(self.candidates)
         )
         on_start_gate = self.on_menu or coach_stuck_menu or (
