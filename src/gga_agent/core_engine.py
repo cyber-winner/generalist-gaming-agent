@@ -2475,7 +2475,8 @@ class QwenAgent:
         if bb is not None and (self.plan_t is None or bb[2] > self.plan_t):
             if all(abs(t - bb[0]) > 0.5 for t, _ in imgs):
                 try:
-                    imgs = [(bb[0], self._view(Image.open(io.BytesIO(bb[1])).convert('RGB')))] + imgs
+                    cside = self._coach_side()
+                    imgs = [(bb[0], self._cached_view((round(bb[0], 3), cside, self.fbox), bb[1], cside))] + imgs
                     text.append(f'The screen changed completely at t={bb[2]:.0f}s (a game over, a new level or a '
                                 f'menu?). The FIRST image is the screen just before that, at t={bb[0]:.0f}s: '
                                 'check it for what happened - what ended the run, or what was completed.')
@@ -2763,6 +2764,10 @@ class QwenAgent:
             parts.append('CONTROLLER: none' + (f' ({self.ctl_note})' if self.ctl_note else ''))
         return '\n'.join(parts)
 
+    @staticmethod
+    def _coach_side():
+        return int(os.environ.get('GGA_COACH_IMG_SIDE', '0') or 0) or IMG_SIDE
+
     def _plan_images(self, el):
         """Frames ~8 s and ~3 s ago and now, all cut to the CURRENT game area, so every image (and the
         coordinates in the coach's notes) share one frame of reference with the actor's screenshot."""
@@ -2773,7 +2778,8 @@ class QwenAgent:
             older = [f for f in frames[:-1] if f[0] <= el - age + 0.6]
             if older and all(older[-1][0] != c[0] for c in chosen):
                 chosen.append(older[-1])
-        return [(t, self._view(Image.open(io.BytesIO(j)).convert('RGB'))) for t, j in chosen + [now]]
+        cside = self._coach_side()
+        return [(t, self._cached_view((round(t, 3), cside, self.fbox), j, cside)) for t, j in chosen + [now]]
 
 
 

@@ -1085,6 +1085,21 @@ def test_v113_overlay_menu_and_fading_live_regex():
     assert not oc._screen_is_menu("Gameplay running; difficulty overlay gone")
 
 
+def test_v114_coach_img_side_reuses_actor_cache(monkeypatch):
+    from gga_agent import core_engine as oc
+
+    ag = oc.QwenAgent()
+    ag._new_game()
+    jpg0 = _solid_jpeg((10, 20, 30), (20, 20, 60, 60, (250, 100, 10)))
+    ag.frames.append((1.0, jpg0))
+    monkeypatch.setenv("GGA_ACTOR_IMG_SIDE", "800")
+    monkeypatch.setenv("GGA_COACH_IMG_SIDE", "800")
+    plan_imgs = ag._plan_images(1.0)
+    assert len(plan_imgs) == 1 and max(plan_imgs[0][1].size) <= 800
+    act_imgs = ag._actor_views(Image.open(io.BytesIO(jpg0)).convert("RGB"), 1.0)
+    assert act_imgs[-1] is plan_imgs[-1][1]
+
+
 
 
 
