@@ -1343,7 +1343,8 @@ MENU_SCREEN_RE = re.compile(r'title|main menu|start menu|pause menu|game menu|di
                             r'continue\?|paused|level (complete|cleared|select)|stage clear|victory|'
                             r'you win|dialog|pop-?up|modal|enter (your )?name|loading', re.I)
 LIVE_SCREEN_RE = re.compile(r'already\s+(?:passed|started|in play|left|exited)|gameplay\s+running|'
-                            r'no longer\s+(?:on|in)\b|not a menu|left the menu', re.I)
+                            r'no longer\s+(?:on|in)\b|not a menu|left the menu|'
+                            r'fading\s+out|disappear(?:ed|ing)?|cleared|gone', re.I)
 
 
 def _screen_is_menu(screen):
@@ -2083,8 +2084,7 @@ class QwenAgent:
         return action
 
     # -- core --------------------------------------------------------------------------------------------
-    def _observe_common(self, obs, tools, *, count_step=True):
-        """Record an observation, compute screen deltas/crop/tracker updates, and return step context."""
+    def _step(self, obs, tools):
         el = float(getattr(obs, 'elapsed_s', 0.0) or 0.0)
         info = getattr(obs, 'info', None) or {}
         desc = str(info.get('description', ''))
@@ -2158,47 +2158,7 @@ class QwenAgent:
         except Exception as e:
             print('ctl tracker error:', repr(e)[:160])
             self.ctl_vnow = None
-        if count_step:
-            self.steps += 1
-        return el, info, frame, W, H, small, scene_delta, active, skey, refused
-
-    def _harvest_plan(self, el):
-        """Consume a completed background coach future if it matches the active game and freshness window."""
-        if self.pending_plan is None:
-            return
-        fut, fut_epoch = self.pending_plan
-        if not fut.done():
-            return
-        try:
-            advice = fut.result()
-        except Exception as e:
-            print('coach error:', repr(e)[:200])
-            advice = ''
-        self.pending_plan = None
-        if fut_epoch == self.game_epoch and advice and self.plan_t is not None and el - self.plan_t <= COACH_STALE_S:
-            self._read_advice(advice, self.plan_t, allow_actions=self.coach_reply_can_act, asked_t=self.plan_t)
-
-    def probe_observe(self, obs, tools, label=None):
-        """Feed StartStepAgent frames into history and start Coach early once menu probing passes delay."""
-        el, info, _, _, _, _, _, _, skey, refused = self._observe_common(obs, tools, count_step=False)
-        if label:
-            entry = {'t': el, 'cmd': f'[start] {label}', 'change': None, 'active': 0.0, 'key': skey,
-                     'ops': None, 'commit': 0.0}
-            self.log.append(entry)
-            self.next_entry = entry
-        if not MANAGER.ready():
-            return
-        self._harvest_plan(el)
-        delay_s = float(os.environ.get('GGA_PROBE_COACH_DELAY_S', '5.0') or 5.0)
-        if (el >= delay_s and self.pending_plan is None
-                and (self.plan_t is None or el - self.plan_t >= T('PLAN_EVERY_S'))
-                and BACKGROUND_COACH.available() and MANAGER.coach_ready()):
-            self.coach_reply_can_act = True
-            self.pending_plan = (BACKGROUND_COACH.start(self._plan_request(info, el, refused)), self.game_epoch)
-            self.plan_t = el
-
-    def _step(self, obs, tools):
-        el, info, frame, W, H, small, scene_delta, active, skey, refused = self._observe_common(obs, tools)
+        self.steps += 1
 
         if not MANAGER.ready():   # model server still loading or restarting: cheap probes, no model
             self.mode = 'no-model'
@@ -2213,7 +2173,17 @@ class QwenAgent:
                      or (scene_delta > BIG_CHANGE and since >= T('PLAN_MIN_GAP_S'))
                      or (self._looping() and since >= T('PLAN_MIN_GAP_S')))
 
-        self._harvest_plan(el)
+        if self.pending_plan is not None:
+            fut, fut_epoch = self.pending_plan
+            if fut.done():
+                try:
+                    advice = fut.result()
+                except Exception as e:
+                    print('coach error:', repr(e)[:200])
+                    advice = ''
+                self.pending_plan = None
+                if fut_epoch == self.game_epoch and advice and self.plan_t is not None and el - self.plan_t <= COACH_STALE_S:
+                    self._read_advice(advice, self.plan_t, allow_actions=self.coach_reply_can_act, asked_t=self.plan_t)
         if self.turn_hold and not (self.ctl is not None and self.ctl.on):
             # turns: ask again once the coach's move has played and the screen has settled
             need_plan = (self.turn_ops is None and self.turn_until is not None and el >= self.turn_until
@@ -2901,16 +2871,12 @@ class Agent(TwoTierAgent):
         if (on_start_gate and wants_menu and not getattr(self.gemma, 'turn_hold', False)):
             option = self._start_candidate(obs)
             if option is not None:
-                if hasattr(self.gemma, 'probe_observe'):
-                    self.gemma.probe_observe(obs, tools, label=option.label)
                 self.previous = option.label
                 self.step_s = time.time() - began
                 if self.steps <= 10 or self.steps % 10 == 0:
                     _tlog(f"t={obs.elapsed_s:.1f}s st={self.steps} mode='start' act={option.label!r}")
                 return self.inputs.play(option, int((obs.info or {}).get('width') or 640), int((obs.info or {}).get('height') or 640), scene, self.world)
             if obs.elapsed_s - self.menu_since < START_PATIENCE_S:
-                if hasattr(self.gemma, 'probe_observe'):
-                    self.gemma.probe_observe(obs, tools, label=None)
                 self.step_s = time.time() - began
                 return Action('skip')            # between two candidates: let the last one take effect
         action = self.gemma.step(obs, tools)

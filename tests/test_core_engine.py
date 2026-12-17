@@ -1076,38 +1076,13 @@ def test_v111_plan_interval_env_and_looping_stuck_menu(monkeypatch):
     assert probed == [20.0]
 
 
-def test_v112_overlay_menu_regex_and_probe_observe(monkeypatch):
+def test_v113_overlay_menu_and_fading_live_regex():
     from gga_agent import core_engine as oc
-    from gga.protocol import tools as proto_tools
 
     assert oc._screen_is_menu("SCREEN: Difficulty menu overlay on the planet: Easy")
     assert oc._screen_is_menu("Instruction overlay before play")
+    assert not oc._screen_is_menu("SCREEN: Menu overlay is fading out; game world visible")
     assert not oc._screen_is_menu("Gameplay running; difficulty overlay gone")
-
-    sa = oc.StartStepAgent()
-    tools = proto_tools(640, 400)
-    menu_jpg = _solid_jpeg((15, 15, 35), (80, 70, 240, 110, (240, 220, 60)))
-    monkeypatch.setenv("GGA_PROBE_COACH_DELAY_S", "3.5")
-    monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
-    monkeypatch.setattr(oc.MANAGER, "coach_ready", lambda: True)
-    monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: True)
-    started = []
-
-    class _FakeFut:
-        def done(self):
-            return False
-
-    monkeypatch.setattr(oc.BACKGROUND_COACH, "start", lambda req: (started.append(req[2]), _FakeFut())[1])
-    sa.step(_obs(0.2, menu_jpg), tools)
-    sa.step(_obs(0.4, menu_jpg), tools)
-    assert len(sa.gemma.frames) == 2
-    assert sa.gemma.steps == 0
-    assert started == []
-    assert any(e["cmd"].startswith("[start]") for e in sa.gemma.log)
-    sa.step(_obs(3.8, menu_jpg), tools)
-    assert len(sa.gemma.frames) == 3
-    assert len(started) == 1
-    assert sa.gemma.plan_t == 3.8
 
 
 

@@ -40,6 +40,8 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | **`v110a`** (`800/1200/2000` ramp) | `0.4692` (**`0.4692` norm best**, `20/24`) | `0.4326` (`12/14`) | `0.5206` (`8/10`) | Pending (`#60027320`) |
 | `v111a` (`stag=0.006` + `coach_stuck_menu`) | `0.3564` (`18/24`) | `0.3196` (`11/14`) | `0.4078` (`7/10`) | Not submitted (`0.006` false stops) |
 | `v111b` (`11s` Coach + `stag=0.006`) | `0.4427` (`0.4011` norm, `20/24`) | `0.4421` (`12/14`) | `0.4436` (`8/10`) | Not submitted (`0.006` false stops) |
+| `v112a` (`probe_observe` `5s`, `Turn0=800`) | `0.3230` (`0.3029` norm, `18/24`) | `0.2437` (`10/14`) | `0.4340` (`8/10`) | Not submitted (`probe_observe` regressed) |
+| `v112b` (`probe_observe` `4s`, `Turn0=600`) | `0.3905` (`19/24`) | `0.3407` (`12/14`) | `0.4602` (`7/10`) | Not submitted (`probe_observe` regressed) |
 
 ---
 
