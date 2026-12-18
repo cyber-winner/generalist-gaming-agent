@@ -1360,8 +1360,8 @@ def coach_reads_menu(notes):
 
 
 def _open_probe_limit(candidates):
-    """Cap initial menu probing proportionally to candidate count (4.0s min for keys, 0.5s/cand covers all once)."""
-    step_s = float(os.environ.get('GGA_PROBE_OPEN_STEP_S', '0.5') or 0.5)
+    """Cap initial menu probing proportionally to candidate count (4.0s min for keys, up to PROBE_OPEN_S)."""
+    step_s = float(os.environ.get('GGA_PROBE_OPEN_STEP_S', '0.7') or 0.7)
     return min(PROBE_OPEN_S, max(4.0, step_s * max(1, len(candidates or ()))))
 
 
@@ -2708,7 +2708,9 @@ class QwenAgent:
                 self._ctl_stop('the coach said none', el)
                 self.ctl = None
             elif head.startswith('keep') and self.ctl is not None:
-                if scr_menu and not self.ctl.on:
+                if scr_menu:
+                    if self.ctl.on:
+                        self._ctl_stop('menu screen', el)
                     return
                 if not self.ctl.on:
                     self.ctl_events.append(f'resume {el:.1f}s')

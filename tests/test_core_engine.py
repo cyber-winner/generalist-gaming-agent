@@ -610,10 +610,10 @@ def test_v101_convo_44k_screen_is_menu_and_flash_ctl_resume(monkeypatch):
 def test_v102_open_probe_limit_and_known_retry(monkeypatch):
     from gga_agent import core_engine as oc
 
-    # 1) Candidate-scaled opening limit frees small-candidate games at 4.0s while covering 13 click candidates once (~6.5s)
+    # 1) Candidate-scaled opening limit frees small-candidate games at 4.0s while covering 13 click candidates (~9.1s)
     assert oc._open_probe_limit([]) == 4.0
     assert oc._open_probe_limit(["a", "b"]) == 4.0
-    assert abs(oc._open_probe_limit(list(range(13))) - 6.5) < 1e-6
+    assert abs(oc._open_probe_limit(list(range(13))) - 9.1) < 1e-6
 
     # 2) Known-menu Game Over past open_probe_s: clicks proven self.worked ONCE after static_steps>=2, then stops blocking VLM
     ag = oc.Agent()
@@ -1155,6 +1155,29 @@ def test_v117_coach_act_fallback_on_looping(monkeypatch):
     act = ag.step(_obs(5.4, play_jpg), tools)
     assert ag.mode == "coach-act"
     assert act.tool == "sequence"
+
+
+def test_v118_keep_controller_stops_on_menu_screen():
+    from gga_agent import core_engine as oc
+
+    ag = oc.QwenAgent()
+    ag._new_game()
+    ag.last_elapsed = 12.0
+    ag._read_advice(
+        "SCREEN: Live play\nSCORE: 0\nLEARNED: steer\nPLAN: steer\nMODE: live\nACT: hold ArrowLeft\nCODE:\n```python\ndef control(s):\n    return 'hold ArrowLeft'\n```",
+        10.0,
+        allow_actions=True,
+    )
+    assert ag.ctl is not None and ag.ctl.on
+    # If Coach next sees a title/difficulty menu alongside CODE: keep, stop ctl so coach_menu_ops runs immediately
+    ag.last_elapsed = 25.0
+    ag._read_advice(
+        "SCREEN: Title screen with three difficulty buttons\nSCORE: 0\nLEARNED: click Easy\nPLAN: click 499 503\nMODE: live\nACT: click 499 503\nCODE: keep",
+        25.0,
+        allow_actions=True,
+    )
+    assert ag.ctl is not None and not ag.ctl.on and ag.ctl.stopped == "menu screen"
+    assert ag.coach_menu_ops is not None
 
 
 
