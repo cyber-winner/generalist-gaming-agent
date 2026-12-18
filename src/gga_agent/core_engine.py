@@ -1349,6 +1349,7 @@ MENU_SCREEN_RE = re.compile(r'title|main menu|start menu|pause menu|game menu|di
                             r'continue\?|paused|level (complete|cleared|select)|stage clear|victory|'
                             r'you win|dialog|pop-?up|modal|enter (your )?name|loading', re.I)
 LIVE_SCREEN_RE = re.compile(r'already\s+(?:passed|started|in play|left|exited)|just\s+started|'
+                            r'restarted\s+after|game\s+restarted|previous\s+run|'
                             r'actively\s+(?:playing|running)|live\s+game|in\s+progress|gameplay\s+running|'
                             r'no longer\s+(?:on|in)\b|not a menu|left the menu|'
                             r'fading\s+out|disappear(?:ed|ing)?|cleared|gone', re.I)
@@ -2323,11 +2324,18 @@ class QwenAgent:
 
         ops = parse_program(text)
         looping = self._looping()
-        if self.mode == 'act' and ops and (self.frozen >= 3 or looping):
+        c_act = getattr(self, 'coach_act', '')
+        stuck_shimmer = (
+            not looping
+            and self._looping(n=6, max_change=0.06)
+            and bool(c_act)
+            and c_act not in {e['cmd'] for e in list(self.log)[-6:]}
+        )
+        if self.mode == 'act' and ops and (self.frozen >= 3 or looping or stuck_shimmer):
             cmd = fmt_program(ops)
             dead_cmds = self.noop.get(skey, ())
             c_ops = getattr(self, 'coach_act_ops', None)
-            if (cmd in dead_cmds or looping) and c_ops:
+            if (cmd in dead_cmds or looping or stuck_shimmer) and c_ops:
                 c_cmd = fmt_program(c_ops)
                 if c_cmd and c_cmd != cmd and c_cmd not in dead_cmds:
                     ops, self.mode = c_ops, 'coach-act'
@@ -2449,12 +2457,12 @@ class QwenAgent:
         out.append(now_im)
         return out
 
-    def _looping(self):
-        if len(self.log) < 4:
+    def _looping(self, n=4, max_change=0.02):
+        if len(self.log) < n:
             return False
-        last = list(self.log)[-4:]
+        last = list(self.log)[-n:]
         changes = [e['change'] for e in last if e['change'] is not None]
-        return bool(changes) and max(changes) < 0.02 and _cmds_looping(last)
+        return bool(changes) and max(changes) < max_change and _cmds_looping(last)
 
     # -- prompts ---------------------------------------------------------------------------------------
     def _brief(self, info):

@@ -1316,6 +1316,38 @@ def test_v125_unparseable_actor_recovers_without_skip(monkeypatch):
     assert ag.mode == "act" and "wait 300" in ag.last_action
 
 
+def test_v126_restarted_after_game_over_is_live():
+    from gga_agent import core_engine as oc
+
+    assert not oc._screen_is_menu("Game restarted after GAME OVER (score was 0).")
+    assert oc._screen_is_menu("GAME OVER screen — click Retry.")
+
+
+def test_v126_stuck_repeat_triggers_coach_act_with_ambient_motion(monkeypatch):
+    from gga_agent import core_engine as oc
+
+    ag = oc.QwenAgent()
+    ag._new_game()
+    play_jpg = _solid_jpeg((30, 80, 140), (140, 140, 180, 180, (255, 220, 60)))
+    tools = _tools()
+    ag.prev_small = oc._small(Image.open(io.BytesIO(play_jpg)).convert("RGB"))
+    ag.last_elapsed = 8.0
+    ag.coach_act_ops = oc.parse_program("hold Mouse 580 540 400")
+    ag.coach_act = oc.fmt_program(ag.coach_act_ops)
+    monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
+    monkeypatch.setattr(oc.MANAGER, "coach_ready", lambda: False)
+    monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
+    monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "click 499 485")
+    ag.frozen = 0
+    # 6 repeated stuck clicks with 0.035 ambient shimmer (above _looping's 0.02, below 0.06) trigger coach-act once
+    for k in range(6):
+        ag.log.append({"t": 4.0 + k * 0.4, "cmd": "click 499 485", "ops": oc.parse_program("click 499 485"), "change": 0.035})
+    ag.step(_obs(8.2, play_jpg), tools)
+    assert ag.mode == "coach-act"
+    assert "hold Mouse 580 540 400" in ag.last_action
+
+
+
 
 
 

@@ -66,6 +66,8 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v123b` (`Think=1250 / Turn0=950` + `coach_menu_t`) | `0.4026` (`0.3879` norm, `18/24`) | `0.3551` (`11/14`) | `0.4690` (`7/10`) | Not submitted (`CTL_START=13` slower Coach) |
 | `v124a` (`15s` Coach + capped `coach_menu_t`) | `0.4012` (`0.3595` norm, `19/24`) | `0.4082` (`13/14`) | `0.3914` (`6/10`) | Not submitted |
 | **`v124b`** (`10s` Coach + capped `coach_menu_t`) | **`0.5035`** (`0.4835` norm, `19/24`) | **`0.4853`** (`11/14`) | **`0.5289`** (`8/10`) | `lovely_drive=1.0, roads=1.0, katamov=0.375` |
+| `v125a` (`10s` Coach + `gap=6s` + `not ops` recovery) | `0.4138` (`0.3721` norm, `18/24`) | `0.4537` (`12/14`) | `0.3579` (`6/10`) | Not submitted (`super_section` flake + `rainbow_dash` restarted stop) |
+| `v125b` (`10s` Coach + `gap=4s` + `not ops` recovery) | `0.4488` (`0.4072` norm, `18/24`) | `0.4099` (`10/14`) | `0.5033` (`8/10`) | Not submitted (`roads=1.0, rainbow=1.0, juno=0.842`) |
 
 ---
 
