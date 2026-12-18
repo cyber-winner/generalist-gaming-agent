@@ -1342,7 +1342,8 @@ MENU_SCREEN_RE = re.compile(r'title|main menu|start menu|pause menu|game menu|di
                             r'play button|start button|game ?over|you (died|lose|lost)|try again|retry|'
                             r'continue\?|paused|level (complete|cleared|select)|stage clear|victory|'
                             r'you win|dialog|pop-?up|modal|enter (your )?name|loading', re.I)
-LIVE_SCREEN_RE = re.compile(r'already\s+(?:passed|started|in play|left|exited)|gameplay\s+running|'
+LIVE_SCREEN_RE = re.compile(r'already\s+(?:passed|started|in play|left|exited)|just\s+started|'
+                            r'actively\s+(?:playing|running)|live\s+game|in\s+progress|gameplay\s+running|'
                             r'no longer\s+(?:on|in)\b|not a menu|left the menu|'
                             r'fading\s+out|disappear(?:ed|ing)?|cleared|gone', re.I)
 
@@ -2857,7 +2858,7 @@ class Agent(TwoTierAgent):
             wants_menu = False
 
         stuck_on_screen = (
-            getattr(self.gemma, 'frozen', 0) >= 2
+            getattr(self.gemma, 'frozen', 0) >= 4
             or bool(getattr(self.gemma, '_looping', None) and self.gemma._looping())
         )
         coach_stuck_menu = (

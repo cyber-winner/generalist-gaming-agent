@@ -44,6 +44,8 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v112b` (`probe_observe` `4s`, `Turn0=600`) | `0.3905` (`19/24`) | `0.3407` (`12/14`) | `0.4602` (`7/10`) | Not submitted (`probe_observe` regressed) |
 | `v113a` (`800/1200/2000` + overlay/fade fix) | `0.4176` (`0.4029` norm, `19/24`) | `0.3581` (`11/14`) | `0.5009` (`8/10`) | Not submitted |
 | **`v113b`** (`600->2000` Coach + overlay/fade) | **`0.4660`** (`0.4243` norm, `20/24`) | `0.4214` (`12/14`) | **`0.5284`** (`8/10`) | Ready (`Slot B v31`) |
+| `v114a` (`Turn0=600`, `1024px` Coach) | `0.4514` (`0.4313` norm, `20/24`) | `0.3805` (`12/14`) | **`0.5506`** (`8/10`, **best**) | Not submitted |
+| **`v114b`** (`800px` Coach + cache + `Turn0=600`) | **`0.4832`** (**#1 all-time `24g`**, `21/24`) | **`0.4831`** (`14/14` **all nz**) | `0.4833` (`7/10`) | Pending (`#60033046`) |
 
 ---
 

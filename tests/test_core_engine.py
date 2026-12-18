@@ -1061,7 +1061,7 @@ def test_v111_plan_interval_env_and_looping_stuck_menu(monkeypatch):
     sa = oc.StartStepAgent()
     tools = proto_tools(640, 400)
     play_jpg = _solid_jpeg((20, 40, 60), (80, 120, 160, 200, (240, 200, 40)))
-    alt_jpg = _solid_jpeg((25, 45, 65), (80, 120, 160, 200, (240, 200, 40)))
+    alt_jpg = _solid_jpeg((180, 200, 220), (10, 10, 40, 40, (20, 220, 20)))
     sa.step(_obs(0.2, play_jpg), tools)
     sa.on_menu = False
     sa.gemma.notes = "SCREEN: Title screen\nLEARNED: none\nPLAN: click play"
@@ -1098,6 +1098,32 @@ def test_v114_coach_img_side_reuses_actor_cache(monkeypatch):
     assert len(plan_imgs) == 1 and max(plan_imgs[0][1].size) <= 800
     act_imgs = ag._actor_views(Image.open(io.BytesIO(jpg0)).convert("RGB"), 1.0)
     assert act_imgs[-1] is plan_imgs[-1][1]
+
+
+def test_v115_live_screen_just_started_and_frozen4_menu_gate():
+    from gga_agent import core_engine as oc
+    from gga.protocol import tools as proto_tools
+
+    assert not oc._screen_is_menu("SCREEN: Space shooter just started. Player ship near title.")
+    assert not oc._screen_is_menu("SCREEN: Game in progress; click to aim")
+
+    sa = oc.StartStepAgent()
+    tools = proto_tools(640, 400)
+    play_jpg = _solid_jpeg((20, 40, 60), (80, 120, 160, 200, (240, 200, 40)))
+    alt_jpg = _solid_jpeg((180, 200, 220), (10, 10, 40, 40, (20, 220, 20)))
+    sa.step(_obs(0.2, play_jpg), tools)
+    sa.on_menu = False
+    sa.gemma.notes = "SCREEN: Title screen\nLEARNED: none\nPLAN: click play"
+    sa.gemma.coach_menu_ops = None
+    sa.gemma.frozen = 2
+    probed = []
+    sa._start_candidate = lambda obs: (probed.append(obs.elapsed_s) or sa.candidates[0])
+    sa.gemma.step = lambda obs, t: oc.Action("skip")
+    sa.step(_obs(20.0, alt_jpg), tools)
+    assert probed == []
+    sa.gemma.frozen = 4
+    sa.step(_obs(20.2, alt_jpg), tools)
+    assert probed == [20.2]
 
 
 
