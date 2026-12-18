@@ -1286,6 +1286,37 @@ def test_v123_coach_menu_t_recovers_animated_menu(monkeypatch):
     assert ag.gemma.coach_menu_t is None and ag.gemma.coach_menu_tries == 0
 
 
+def test_v125_unparseable_actor_recovers_without_skip(monkeypatch):
+    from gga_agent import core_engine as oc
+
+    ag = oc.QwenAgent()
+    ag._new_game()
+    play_jpg = _solid_jpeg((30, 80, 140), (140, 140, 180, 180, (255, 220, 60)))
+    tools = _tools()
+    ag.prev_small = oc._small(Image.open(io.BytesIO(play_jpg)).convert("RGB"))
+    ag.last_elapsed = 4.0
+    monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
+    monkeypatch.setattr(oc.MANAGER, "coach_ready", lambda: False)
+    monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
+    monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "I should explore the screen now")
+
+    # 1) With no _last_good() and no coach_act_ops, empty parse falls back to UNSTICK (never dead skip)
+    ag.frozen = 1
+    act = ag.step(_obs(4.2, play_jpg), tools)
+    assert ag.mode == "unstick" and act.tool != "skip"
+
+    # 2) With coach_act_ops present and not blacklisted, empty parse falls back to coach-act
+    ag.coach_act_ops = oc.parse_program("tap Space")
+    act2 = ag.step(_obs(4.4, play_jpg), tools)
+    assert ag.mode == "coach-act" and act2.tool != "skip"
+
+    # 3) Explicit wait/skip from Actor still compiles cleanly to wait 300 in act mode
+    monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "skip")
+    ag.step(_obs(4.6, play_jpg), tools)
+    assert ag.mode == "act" and "wait 300" in ag.last_action
+
+
+
 
 
 

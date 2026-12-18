@@ -57,13 +57,15 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v119a` (`safe imports` + `ACT=76`) | `0.4636` (`0.4489` norm, `19/24`) | `0.4559` (`12/14`) | `0.4743` (`7/10`) | Not submitted (`COACH=38`, `CTL_REJECT=0`) |
 | `v119b` (`safe imports` + `ACT=56`) | `0.3779` (`0.3579` norm, `16/24`) | `0.2896` (`9/14`) | `0.5015` (`7/10`) | Hit `28m` serve cap on G1–3 (`no-model`) |
 | `v120a` (`38m` cap, `800px` Coach + `Turn0=600`) | `0.4176` (`0.3760` norm, `18/24`) | `0.3312` (`10/14`) | `0.5386` (`8/10`) | Not submitted |
-| **`v120b`** (`1024px` Coach + `800/1200` + `v117-v119`) | `0.4607` (`0.4460` norm, `21/24`) | **`0.4930`** (**`13/14`**, **#1 all-time `14g`**) | `0.4156` (`8/10`) | Pending (`#60057594`) |
+| **`v120b`** (`1024px` Coach + `800/1200` + `v117-v119`) | `0.4607` (`0.4460` norm, `21/24`) | **`0.4930`** (**`13/14`**, **#1 all-time `14g`**) | `0.4156` (`8/10`) | **`0.378`** (`#60057594`) |
 | `v121a` (`1024px` Coach + `Turn0=600` + `9.1s` probe) | `0.4563` (`0.4416` norm, `19/24`) | `0.4226` (`11/14`) | `0.5036` (`8/10`) | Not submitted |
 | `v121b` (`1024px` Coach + `Turn0=600` + `6.5s` probe) | `0.4045` (`0.3610` norm, `17/23`) | `0.3878` (`11/14`) | `0.4305` (`6/9`) | Not submitted (`lazer_car no r` crash + `super_section` load flake) |
 | `v122a` (`1024px` Coach + `Turn0=800` + `9.1s` probe + zero-drag/loop fix) | `0.4535` (`0.4388` norm, `18/24`) | `0.4036` (`10/14`) | `0.5235` (`8/10`) | Not submitted |
 | **`v122b`** (`1024px` Coach + `Turn0=800` + `6.5s` probe + zero-drag/loop fix) | **`0.5081`** (`0.4881` norm, `20/24`) | `0.4799` (`12/14`) | **`0.5477`** (`8/10`) | Pending (`#60066158`, `COACH=28`, `CTL_START=20`) |
 | `v123a` (`6.5s` probe + `coach_menu_t` animated-menu fallback) | `0.4407` (`0.4260` norm, `19/24`) | `0.4782` (`12/14`) | `0.3881` (`7/10`) | Not submitted (`COACH=33`, `lovely_drive=0.980`, `roads=1.0`, `bridge=1.0`) |
 | `v123b` (`Think=1250 / Turn0=950` + `coach_menu_t`) | `0.4026` (`0.3879` norm, `18/24`) | `0.3551` (`11/14`) | `0.4690` (`7/10`) | Not submitted (`CTL_START=13` slower Coach) |
+| `v124a` (`15s` Coach + capped `coach_menu_t`) | `0.4012` (`0.3595` norm, `19/24`) | `0.4082` (`13/14`) | `0.3914` (`6/10`) | Not submitted |
+| **`v124b`** (`10s` Coach + capped `coach_menu_t`) | **`0.5035`** (`0.4835` norm, `19/24`) | **`0.4853`** (`11/14`) | **`0.5289`** (`8/10`) | `lovely_drive=1.0, roads=1.0, katamov=0.375` |
 
 ---
 

@@ -2331,10 +2331,18 @@ class QwenAgent:
                 c_cmd = fmt_program(c_ops)
                 if c_cmd and c_cmd != cmd and c_cmd not in dead_cmds:
                     ops, self.mode = c_ops, 'coach-act'
-        if self.mode == 'act' and not ops and self.frozen < 3:
-            good = self._last_good()
+        if self.mode == 'act' and not ops:
+            dead_cmds = self.noop.get(skey, ())
+            c_ops = getattr(self, 'coach_act_ops', None)
+            good = self._last_good() if self.frozen < 3 else None
             if good:
                 ops, self.mode = good, 'repeat'   # no dead turn: keep playing what last moved the screen
+            elif c_ops and fmt_program(c_ops) not in dead_cmds:
+                ops, self.mode = c_ops, 'coach-act'
+            else:
+                ops = parse_program(UNSTICK[self.unstick_i % len(UNSTICK)])
+                self.unstick_i += 1
+                self.mode = 'unstick'
         return self._send(ops, W, H, el, skey), T('ACT_SECONDS')
 
     def _send(self, ops, W, H, el, skey):
