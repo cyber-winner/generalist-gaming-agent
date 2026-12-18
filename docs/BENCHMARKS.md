@@ -52,6 +52,8 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v116b` (`6.5s` probe + `1400` post-Turn0 think) | `0.4256` (`0.3839` norm, `19/24`) | `0.3979` (`11/14`) | `0.4644` (`8/10`) | Not submitted |
 | `v117a` (`6.5s` probe + `_looping` `coach-act`) | `0.3669` (`19/24`) | `0.3110` (`11/14`) | `0.4451` (`8/10`) | Hit `20m` serve cap on G1-3 (`no-model`) |
 | **`v117b`** (`9.1s` probe + `_looping` `coach-act`) | **`0.5412`** (`0.4996` norm, **#1 all-time `24g`**, `20/24`) | **`0.5142`** (`12/14`, **best**) | **`0.5790`** (`8/10`, **best**) | Pending (`#60041974`) |
+| `v118a` (`9.1s` probe + `keep-menu` stop) | `0.4170` (`0.3753` norm, `18/24`) | `0.3872` (`11/14`) | `0.4587` (`7/10`) | Not submitted |
+| `v118b` (`6.5s` probe + `keep-menu` stop) | `0.4468` (`0.4051` norm, `18/24`) | `0.4418` (`11/14`) | `0.4538` (`7/10`) | Not submitted (`COACH=35`, `bridge=1.0`) |
 
 ---
 

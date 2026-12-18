@@ -1163,6 +1163,12 @@ def ctl_source(text):
     body = lines[start:end]
     lead = min((len(l) - len(l.lstrip()) for l in body if l.strip()), default=0)
     body = [l[lead:] for l in body]
+    # math and random are preloaded in _CTL_GLOBALS; strip benign imports so controllers don't trip Import checks
+    body = [
+        ((l[:len(l) - len(l.lstrip())] + 'pass') if l[:len(l) - len(l.lstrip())] else '')
+        if _re.match(r'^\s*import\s+(?:math|random)(?:\s*,\s*(?:math|random))*\s*$', l) else l
+        for l in body
+    ]
     while body and not body[-1].strip():
         body.pop()
     for cut in range(min(12, len(body))):             # drop prose written after the code until it parses

@@ -1180,6 +1180,18 @@ def test_v118_keep_controller_stops_on_menu_screen():
     assert ag.coach_menu_ops is not None
 
 
+def test_v119_ctl_source_strips_safe_imports():
+    from gga_agent import core_engine as oc
+
+    code = oc.ctl_source("```python\nimport math\ndef control(s):\n    import random\n    return 'tap Space'\n```")
+    fn, err = oc.ctl_compile(code)
+    assert err == "" and fn is not None
+    # Unsafe imports must still be rejected cleanly
+    bad = oc.ctl_source("```python\ndef control(s):\n    import os\n    return 'tap Space'\n```")
+    fn2, err2 = oc.ctl_compile(bad)
+    assert fn2 is None and "Import" in err2
+
+
 
 
 
