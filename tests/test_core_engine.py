@@ -610,10 +610,10 @@ def test_v101_convo_44k_screen_is_menu_and_flash_ctl_resume(monkeypatch):
 def test_v102_open_probe_limit_and_known_retry(monkeypatch):
     from gga_agent import core_engine as oc
 
-    # 1) Candidate-scaled opening limit frees small-candidate games at 4.0s while covering 13 click candidates (~9.1s)
+    # 1) Candidate-scaled opening limit frees small-candidate games at 4.0s while covering 13 click candidates (6.5s)
     assert oc._open_probe_limit([]) == 4.0
     assert oc._open_probe_limit(["a", "b"]) == 4.0
-    assert abs(oc._open_probe_limit(list(range(13))) - 9.1) < 1e-6
+    assert abs(oc._open_probe_limit(list(range(13))) - 6.5) < 1e-6
 
     # 2) Known-menu Game Over past open_probe_s: clicks proven self.worked ONCE after static_steps>=2, then stops blocking VLM
     ag = oc.Agent()
@@ -1236,6 +1236,51 @@ def test_v122_looping_detects_wait_tail_and_pointer_jitter():
     for i, cmd in enumerate(far):
         ag.log.append({"t": 1.0 + i * 0.5, "cmd": cmd, "ops": oc.parse_program(cmd), "change": 0.01})
     assert not ag._looping()
+
+
+def test_v123_coach_menu_t_recovers_animated_menu(monkeypatch):
+    from gga_agent import core_engine as oc
+
+    ag = oc.Agent()
+    menu_im = _solid_jpeg((10, 10, 30), (80, 80, 160, 120, (240, 220, 60)))
+    alt_menu_im = _solid_jpeg((12, 12, 32), (82, 82, 162, 122, (250, 230, 70)))
+    play_im = _solid_jpeg((40, 140, 80), (20, 40, 220, 180, (255, 80, 40)))
+    tools = _tools()
+
+    # Initialize on opening menu, transition once to record candidates and worked
+    ag.step(_obs(0.2, menu_im), tools)
+    ag.step(_obs(0.4, menu_im), tools)
+    ag.step(_obs(0.6, play_im), tools)
+    ag.step(_obs(0.8, play_im), tools)
+    assert ag.worked is not None and not ag.on_menu
+    # Coach reads animated Title screen without frozen >= 4 or _looping(), tries non-working ArrowUp
+    ag.gemma.last_elapsed = 14.0
+    ag.gemma._read_advice(
+        "SCREEN: Title screen WELCOME\nSCORE: 0\nLEARNED: press start\nPLAN: start\nMODE: live\nACT: tap ArrowUp",
+        14.0,
+        allow_actions=True,
+    )
+    assert ag.gemma.coach_menu_t == 14.0
+    # After coach-menu ran (coach_menu_ops=None) and 2.5s passed without BIG_CHANGE, StartStepAgent recovers
+    ag.gemma.coach_menu_ops = None
+    ag.gemma.frozen = 0
+    ag.gemma.prev_small = oc._small(Image.open(io.BytesIO(menu_im)).convert("RGB"))
+    monkeypatch.setattr(ag.gemma, "step", lambda o, t: (_ for _ in ()).throw(AssertionError("should trigger start fallback")))
+    act = ag.step(_obs(16.6, alt_menu_im), tools)
+    assert ag.previous in {c.label for c in ag.candidates}
+    assert act is not None
+
+    # Once a BIG_CHANGE transitions to live play, coach_menu_t clears cleanly
+    monkeypatch.undo()
+    ag.gemma.coach_menu_t = 14.0
+    ag.gemma.prev_small = oc._small(Image.open(io.BytesIO(menu_im)).convert("RGB"))
+    ag.gemma.frames.append((16.0, menu_im))
+    ag.gemma.steps = 5
+    ag.on_menu = False
+    monkeypatch.setattr(oc.MANAGER, "ready", lambda: False)
+    ag.gemma.step(_obs(17.0, play_im), tools)
+    assert ag.gemma.coach_menu_t is None
+
 
 
 

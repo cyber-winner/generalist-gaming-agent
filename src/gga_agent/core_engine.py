@@ -1367,7 +1367,7 @@ def coach_reads_menu(notes):
 
 def _open_probe_limit(candidates):
     """Cap initial menu probing proportionally to candidate count (4.0s min for keys, up to PROBE_OPEN_S)."""
-    step_s = float(os.environ.get('GGA_PROBE_OPEN_STEP_S', '0.7') or 0.7)
+    step_s = float(os.environ.get('GGA_PROBE_OPEN_STEP_S', '0.5') or 0.5)
     return min(PROBE_OPEN_S, max(4.0, step_s * max(1, len(candidates or ()))))
 
 
@@ -2075,6 +2075,7 @@ class QwenAgent:
         self.journal = []
         self.turn_hold, self.turn_ops, self.turn_until, self.turn_t = False, None, None, 0.0
         self.coach_menu_ops = None
+        self.coach_menu_t = None
         self.coach_act = ''
         self.coach_act_ops = None
         self.turn_live, self.turn_live_prev, self.turn_moves, self.turn_still = 0.0, 0.0, 0, 0
@@ -2194,6 +2195,7 @@ class QwenAgent:
             self.coach_reply_can_act = False
             self.coach_act = ''
             self.coach_act_ops = None
+            self.coach_menu_t = None
             if self.frames and self.steps > 2:
                 self.big_before = (self.frames[-1][0], self.frames[-1][1], el)   # the screen just before a scene change
         self.frames.append((el, obs.image))
@@ -2287,6 +2289,8 @@ class QwenAgent:
         # One-shot menu recovery: when the coach sees a title/menu/game-over screen, play its ACT once.
         if self.coach_menu_ops:
             ops, self.coach_menu_ops = self.coach_menu_ops, None
+            if coach_reads_menu(self.notes):
+                self.coach_menu_t = el
             self.mode = 'coach-menu'
             return self._send(ops, W, H, el, skey), 0.0
 
@@ -2650,8 +2654,10 @@ class QwenAgent:
             if (coach_reads_menu(self.notes) and c_act_ops
                     and not (self.ctl is not None and self.ctl.on) and not self.turn_hold):
                 self.coach_menu_ops = c_act_ops
+                self.coach_menu_t = self.last_elapsed
             else:
                 self.coach_menu_ops = None
+                self.coach_menu_t = self.last_elapsed if (coach_reads_menu(self.notes) and not (self.ctl and self.ctl.on) and not self.turn_hold) else None
         _tlog(f"t={self.last_elapsed:.1f}s COACH scr={fields.get('SCREEN', '?')[:45]!r} "
               f"score={fields.get('SCORE', '?')[:16]!r} mode={fields.get('MODE', '')[:12]!r} "
               f"act={fields.get('ACT', '')[:45]!r} ctl={'on' if (self.ctl and self.ctl.on) else 'none'}")
@@ -2904,9 +2910,11 @@ class Agent(TwoTierAgent):
         else:
             wants_menu = False
 
+        cm_t = getattr(self.gemma, 'coach_menu_t', None)
         stuck_on_screen = (
             getattr(self.gemma, 'frozen', 0) >= 4
             or bool(getattr(self.gemma, '_looping', None) and self.gemma._looping())
+            or (cm_t is not None and obs.elapsed_s - cm_t >= 2.5)
         )
         coach_stuck_menu = (
             coach_menu
