@@ -2076,6 +2076,7 @@ class QwenAgent:
         self.turn_hold, self.turn_ops, self.turn_until, self.turn_t = False, None, None, 0.0
         self.coach_menu_ops = None
         self.coach_menu_t = None
+        self.coach_menu_tries = 0
         self.coach_act = ''
         self.coach_act_ops = None
         self.turn_live, self.turn_live_prev, self.turn_moves, self.turn_still = 0.0, 0.0, 0, 0
@@ -2196,6 +2197,7 @@ class QwenAgent:
             self.coach_act = ''
             self.coach_act_ops = None
             self.coach_menu_t = None
+            self.coach_menu_tries = 0
             if self.frames and self.steps > 2:
                 self.big_before = (self.frames[-1][0], self.frames[-1][1], el)   # the screen just before a scene change
         self.frames.append((el, obs.image))
@@ -2655,9 +2657,12 @@ class QwenAgent:
                     and not (self.ctl is not None and self.ctl.on) and not self.turn_hold):
                 self.coach_menu_ops = c_act_ops
                 self.coach_menu_t = self.last_elapsed
+                self.coach_menu_tries = 0
             else:
                 self.coach_menu_ops = None
-                self.coach_menu_t = self.last_elapsed if (coach_reads_menu(self.notes) and not (self.ctl and self.ctl.on) and not self.turn_hold) else None
+                keep_cm = coach_reads_menu(self.notes) and not (self.ctl and self.ctl.on) and not self.turn_hold
+                self.coach_menu_t = self.last_elapsed if keep_cm else None
+                self.coach_menu_tries = 0
         _tlog(f"t={self.last_elapsed:.1f}s COACH scr={fields.get('SCREEN', '?')[:45]!r} "
               f"score={fields.get('SCORE', '?')[:16]!r} mode={fields.get('MODE', '')[:12]!r} "
               f"act={fields.get('ACT', '')[:45]!r} ctl={'on' if (self.ctl and self.ctl.on) else 'none'}")
@@ -2911,11 +2916,13 @@ class Agent(TwoTierAgent):
             wants_menu = False
 
         cm_t = getattr(self.gemma, 'coach_menu_t', None)
-        stuck_on_screen = (
+        cm_tries = getattr(self.gemma, 'coach_menu_tries', 0)
+        cm_due = cm_t is not None and obs.elapsed_s - cm_t >= 2.5 and cm_tries < 2
+        base_stuck = (
             getattr(self.gemma, 'frozen', 0) >= 4
             or bool(getattr(self.gemma, '_looping', None) and self.gemma._looping())
-            or (cm_t is not None and obs.elapsed_s - cm_t >= 2.5)
         )
+        stuck_on_screen = base_stuck or cm_due
         coach_stuck_menu = (
             coach_menu
             and not re.search(r'\bloading\b', notes, re.I)
@@ -2933,6 +2940,9 @@ class Agent(TwoTierAgent):
         if (on_start_gate and wants_menu and not getattr(self.gemma, 'turn_hold', False)):
             option = self._start_candidate(obs)
             if option is not None:
+                if coach_stuck_menu and cm_due and not self.on_menu and not base_stuck:
+                    self.gemma.coach_menu_t = obs.elapsed_s
+                    self.gemma.coach_menu_tries = cm_tries + 1
                 self.previous = option.label
                 self.step_s = time.time() - began
                 if self.steps <= 10 or self.steps % 10 == 0:

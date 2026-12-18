@@ -1269,17 +1269,21 @@ def test_v123_coach_menu_t_recovers_animated_menu(monkeypatch):
     act = ag.step(_obs(16.6, alt_menu_im), tools)
     assert ag.previous in {c.label for c in ag.candidates}
     assert act is not None
+    assert ag.gemma.coach_menu_tries == 1 and ag.gemma.coach_menu_t == 16.6
 
-    # Once a BIG_CHANGE transitions to live play, coach_menu_t clears cleanly
+    # Immediately afterward, normal gameplay resumes instead of spamming start every step
     monkeypatch.undo()
-    ag.gemma.coach_menu_t = 14.0
+    monkeypatch.setattr(oc.MANAGER, "ready", lambda: False)
+    ag.step(_obs(17.0, alt_menu_im), tools)
+    assert ag.gemma.mode == "no-model"
+
+    # Once a BIG_CHANGE transitions to live play, coach_menu_t and tries clear cleanly
     ag.gemma.prev_small = oc._small(Image.open(io.BytesIO(menu_im)).convert("RGB"))
     ag.gemma.frames.append((16.0, menu_im))
     ag.gemma.steps = 5
     ag.on_menu = False
-    monkeypatch.setattr(oc.MANAGER, "ready", lambda: False)
-    ag.gemma.step(_obs(17.0, play_im), tools)
-    assert ag.gemma.coach_menu_t is None
+    ag.gemma.step(_obs(17.4, play_im), tools)
+    assert ag.gemma.coach_menu_t is None and ag.gemma.coach_menu_tries == 0
 
 
 
