@@ -2011,6 +2011,45 @@ DIFF_EPS = 24            # CHANGES image: a pixel changed when a channel moved b
 DIFF_MIN_SHARE = 0.0005  # ... and the image is left out when fewer than this share of pixels changed
 
 
+def _same_loop_op(a, b, pos_tol=15):
+    """Return True when two parsed non-wait ops execute the same intent within small pointer jitter."""
+    if a.get('op') != b.get('op'):
+        return False
+    for k in ('b', 'key', 'keys', 'buttons', 'text', 'n', 'dy', 'ms'):
+        if a.get(k) != b.get(k):
+            return False
+    for pt in ('xy', 'xy2'):
+        pa, pb = a.get(pt), b.get(pt)
+        if (pa is None) != (pb is None):
+            return False
+        if pa is not None and (abs(pa[0] - pb[0]) > pos_tol or abs(pa[1] - pb[1]) > pos_tol):
+            return False
+    return True
+
+
+def _is_turn_mouse_op(o):
+    """Return True when a parsed op performs a real mouse turn action (ignoring zero-displacement drags)."""
+    op = o.get('op')
+    if op in ('click', 'clicks'):
+        return True
+    if op == 'drag':
+        x1, y1 = o['xy']
+        x2, y2 = o['xy2']
+        return _math.hypot(x2 - x1, y2 - y1) >= 5.0
+    return op == 'hold' and bool(o.get('buttons'))
+
+
+def _cmds_looping(entries, pos_tol=15):
+    """Return True when all recent entries repeat the same non-wait action (allowing small pointer jitter)."""
+    if len({e['cmd'] for e in entries}) == 1:
+        return True
+    parsed = [[o for o in (e.get('ops') or parse_program(e['cmd'])) if o.get('op') != 'wait'] for e in entries]
+    ref = parsed[0]
+    if not ref:
+        return False
+    return all(len(ops) == len(ref) and all(_same_loop_op(a, b, pos_tol) for a, b in zip(ref, ops)) for ops in parsed[1:])
+
+
 class QwenAgent:
     def __init__(self):
         self.last_elapsed = float('inf')
@@ -2400,9 +2439,8 @@ class QwenAgent:
         if len(self.log) < 4:
             return False
         last = list(self.log)[-4:]
-        same = len({e['cmd'] for e in last}) == 1
         changes = [e['change'] for e in last if e['change'] is not None]
-        return same and bool(changes) and max(changes) < 0.02
+        return bool(changes) and max(changes) < 0.02 and _cmds_looping(last)
 
     # -- prompts ---------------------------------------------------------------------------------------
     def _brief(self, info):
@@ -2522,8 +2560,7 @@ class QwenAgent:
         self.turn_live_prev, self.turn_live = self.turn_live, 0.0
         # gwu-1: the coach took 2048 for a turn game (15 moves in 4 min, 620 points against 3268 live);
         # the actor's harm in turn games came from blind clicks and drags, so turns needs a mouse move
-        mouse = any(o.get('op') in ('click', 'clicks', 'drag') or (o.get('op') == 'hold' and o.get('buttons'))
-                    for o in ops)
+        mouse = any(_is_turn_mouse_op(o) for o in ops)
         scr_menu = _screen_is_menu(fields.get('SCREEN', ''))
         if mode and mode[0].startswith('turn') and ops and mouse and not busy and not scr_menu:
             self.turn_hold, self.turn_ops, self.turn_until = True, ops, None

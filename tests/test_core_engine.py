@@ -1192,6 +1192,53 @@ def test_v119_ctl_source_strips_safe_imports():
     assert fn2 is None and "Import" in err2
 
 
+def test_v122_turn_advice_ignores_zero_displacement_drag():
+    from gga_agent import core_engine as oc
+
+    ag = oc.QwenAgent()
+    ag._new_game()
+    ag.last_elapsed = 21.6
+    # Zero-length drag (x1==x2, y1==y2) must NOT lock turn_hold into turn-wait skip loop
+    ag._turn_advice({
+        "SCREEN": "Two platforms separated by a chasm",
+        "MODE": "turns",
+        "ACT": "drag 470 535 470 535",
+    })
+    assert not ag.turn_hold and ag.turn_ops is None
+    # Real drag (>=5 units) still enters turns mode
+    ag._turn_advice({
+        "SCREEN": "Two platforms separated by a chasm",
+        "MODE": "turns",
+        "ACT": "drag 470 535 610 535",
+    })
+    assert ag.turn_hold and ag.turn_ops is not None
+
+
+def test_v122_looping_detects_wait_tail_and_pointer_jitter():
+    from gga_agent import core_engine as oc
+
+    ag = oc.QwenAgent()
+    ag._new_game()
+    cmds = ["click 499 486", "click 497 485", "click 497 485; wait 300", "click 499 486; wait 300"]
+    for i, cmd in enumerate(cmds):
+        ag.log.append({"t": 1.0 + i * 0.5, "cmd": cmd, "ops": oc.parse_program(cmd), "change": 0.01})
+    assert ag._looping()
+
+    # Different digit keys or far clicks must NOT be flagged as looping
+    ag.log.clear()
+    distinct = ["tap 1", "tap 2", "tap 1", "tap 2"]
+    for i, cmd in enumerate(distinct):
+        ag.log.append({"t": 1.0 + i * 0.5, "cmd": cmd, "ops": oc.parse_program(cmd), "change": 0.01})
+    assert not ag._looping()
+
+    ag.log.clear()
+    far = ["click 200 200", "click 800 200", "click 200 200", "click 800 200"]
+    for i, cmd in enumerate(far):
+        ag.log.append({"t": 1.0 + i * 0.5, "cmd": cmd, "ops": oc.parse_program(cmd), "change": 0.01})
+    assert not ag._looping()
+
+
+
 
 
 

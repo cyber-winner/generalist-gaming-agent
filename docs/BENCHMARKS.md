@@ -58,6 +58,8 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v119b` (`safe imports` + `ACT=56`) | `0.3779` (`0.3579` norm, `16/24`) | `0.2896` (`9/14`) | `0.5015` (`7/10`) | Hit `28m` serve cap on G1–3 (`no-model`) |
 | `v120a` (`38m` cap, `800px` Coach + `Turn0=600`) | `0.4176` (`0.3760` norm, `18/24`) | `0.3312` (`10/14`) | `0.5386` (`8/10`) | Not submitted |
 | **`v120b`** (`1024px` Coach + `800/1200` + `v117-v119`) | `0.4607` (`0.4460` norm, `21/24`) | **`0.4930`** (**`13/14`**, **#1 all-time `14g`**) | `0.4156` (`8/10`) | Pending (`#60057594`) |
+| `v121a` (`1024px` Coach + `Turn0=600` + `9.1s` probe) | `0.4563` (`0.4416` norm, `19/24`) | `0.4226` (`11/14`) | `0.5036` (`8/10`) | Not submitted |
+| `v121b` (`1024px` Coach + `Turn0=600` + `6.5s` probe) | `0.4045` (`0.3610` norm, `17/23`) | `0.3878` (`11/14`) | `0.4305` (`6/9`) | Not submitted (`lazer_car no r` crash + `super_section` load flake) |
 
 ---
 

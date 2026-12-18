@@ -728,7 +728,7 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
     os.environ.setdefault("GGA_ACTOR_IMG_SIDE", "800")
     os.environ.setdefault("GGA_ACTOR_FRAMES", "2")
     os.environ.setdefault("GGA_COACH_IMG_SIDE", "1024")
-    os.environ.setdefault("GGA_COACH_TURN0_THINK", "600")
+    os.environ.setdefault("GGA_COACH_TURN0_THINK", "800")
     _log(f"Launched SGLang Pennyroyal PID={proc.pid} (draft={draft_view is not None}) -> {log_path}")
     return proc, log_path
 
