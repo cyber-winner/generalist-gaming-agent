@@ -610,10 +610,10 @@ def test_v101_convo_44k_screen_is_menu_and_flash_ctl_resume(monkeypatch):
 def test_v102_open_probe_limit_and_known_retry(monkeypatch):
     from gga_agent import core_engine as oc
 
-    # 1) Candidate-scaled opening limit frees small-candidate games at 4.0s while covering 13 click candidates (~9.1s)
+    # 1) Candidate-scaled opening limit frees small-candidate games at 4.0s while covering 13 click candidates once (~6.5s)
     assert oc._open_probe_limit([]) == 4.0
     assert oc._open_probe_limit(["a", "b"]) == 4.0
-    assert abs(oc._open_probe_limit(list(range(13))) - 9.1) < 1e-6
+    assert abs(oc._open_probe_limit(list(range(13))) - 6.5) < 1e-6
 
     # 2) Known-menu Game Over past open_probe_s: clicks proven self.worked ONCE after static_steps>=2, then stops blocking VLM
     ag = oc.Agent()
