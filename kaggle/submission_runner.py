@@ -33,7 +33,7 @@ _SGLANG_LAUNCH_SPEC: dict[str, object] | None = None
 _EXTRA_VLM_SPECS: list[dict[str, object]] = []
 # On competition rerun, hand off to GGAInferenceServer inside Kaggle's 15-min startup cap;
 # off-rerun benchmarks wait for full model warmup before running holdout + sample suites.
-SERVE_DEADLINE_S = (13.5 if RERUN else 28.0) * 60.0
+SERVE_DEADLINE_S = (13.5 if RERUN else 38.0) * 60.0
 
 _TOKEN_MAP_SHA = "becfa41d394b86c26c632bea8f3c6ea64bbb76d7b238d8673c06afae21269f25"
 _TOKENIZER_SHA = "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523"
