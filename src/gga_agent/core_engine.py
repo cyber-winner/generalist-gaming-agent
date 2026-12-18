@@ -2271,13 +2271,14 @@ class QwenAgent:
                 text = ''
 
         ops = parse_program(text)
-        if self.mode == 'act' and ops and self.frozen >= 3:
+        looping = self._looping()
+        if self.mode == 'act' and ops and (self.frozen >= 3 or looping):
             cmd = fmt_program(ops)
             dead_cmds = self.noop.get(skey, ())
             c_ops = getattr(self, 'coach_act_ops', None)
-            if cmd in dead_cmds and c_ops:
+            if (cmd in dead_cmds or looping) and c_ops:
                 c_cmd = fmt_program(c_ops)
-                if c_cmd and c_cmd not in dead_cmds:
+                if c_cmd and c_cmd != cmd and c_cmd not in dead_cmds:
                     ops, self.mode = c_ops, 'coach-act'
         if self.mode == 'act' and not ops and self.frozen < 3:
             good = self._last_good()

@@ -1126,6 +1126,37 @@ def test_v115_live_screen_just_started_and_frozen4_menu_gate():
     assert probed == [20.2]
 
 
+def test_v117_coach_act_fallback_on_looping(monkeypatch):
+    from gga_agent import core_engine as oc
+    from gga.protocol import tools as proto_tools
+
+    ag = oc.QwenAgent()
+    ag._new_game()
+    tools = proto_tools(640, 400)
+    play_jpg = _solid_jpeg((30, 60, 90), (80, 120, 160, 200, (240, 200, 40)))
+    ag._read_advice(
+        "SCREEN: Bridge gap\nSCORE: 0\nLEARNED: hold builds bridge\nPLAN: hold Mouse\nMODE: live\nACT: hold Mouse 500 535 300",
+        5.0,
+        allow_actions=True,
+    )
+    mgr = oc.BackendManager()
+    mgr.flash = oc.FlashNextBackend("http://127.0.0.1:1", "flashnext")
+    monkeypatch.setattr(oc, "MANAGER", mgr)
+    monkeypatch.setattr(mgr, "ready", lambda: True)
+    monkeypatch.setattr(mgr, "generate", lambda *a, **k: "click 499 485")
+    monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
+    ag.prev_small = oc._small(Image.open(io.BytesIO(play_jpg)).convert("RGB"))
+    ag.last_elapsed = 5.2
+    # Ambient motion keeps frozen == 0, while 4x low-effect repeats trigger _looping()
+    ag.frozen = 0
+    ag.win_active = 0.01
+    for k in range(4):
+        ag.log.append({"t": 4.0 + k * 0.2, "cmd": "click 499 485", "change": 0.01})
+    act = ag.step(_obs(5.4, play_jpg), tools)
+    assert ag.mode == "coach-act"
+    assert act.tool == "sequence"
+
+
 
 
 

@@ -48,6 +48,8 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | **`v114b`** (`800px` Coach + cache + `Turn0=600`) | **`0.4832`** (**#1 all-time `24g`**, `21/24`) | **`0.4831`** (`14/14` **all nz**) | `0.4833` (`7/10`) | Pending (`#60033046`) |
 | `v115a` (`800px` Coach + `just started` + `frozen>=4`) | `0.4091` (`0.3674` norm, `19/24`) | `0.3974` (`12/14`) | `0.4255` (`7/10`) | Not submitted |
 | `v115b` (`10s` Coach + `Turn0=500`) | `0.4308` (`0.3892` norm, `18/24`) | `0.4017` (`11/14`) | `0.4716` (`7/10`) | Not submitted |
+| **`v116a`** (`6.5s` `open_probe` + `800px` Coach) | `0.4310` (`0.3894` norm, `18/24`) | `0.3310` (`10/14`) | **`0.5711`** (`8/10`, **best**) | Not submitted |
+| `v116b` (`6.5s` probe + `1400` post-Turn0 think) | `0.4256` (`0.3839` norm, `19/24`) | `0.3979` (`11/14`) | `0.4644` (`8/10`) | Not submitted |
 
 ---
 
