@@ -1356,6 +1356,32 @@ def test_v126_stuck_repeat_triggers_coach_act_with_ambient_motion(monkeypatch):
     assert "hold Mouse 580 540 400" in ag.last_action
 
 
+def test_v128_idle_wait_controller_exits_after_threshold():
+    from gga_agent import core_engine as oc
+    from gga.protocol import tools as proto_tools
+
+    ag = oc.QwenAgent()
+    ag._new_game()
+    im_a = Image.open(io.BytesIO(_solid_jpeg((30, 50, 90), (20, 20, 40, 40, (240, 200, 40))))).convert("RGB")
+    im_b = Image.open(io.BytesIO(_solid_jpeg((30, 50, 90), (28, 20, 48, 40, (240, 200, 40))))).convert("RGB")
+    fn, err = oc.ctl_compile("def control(s):\n    return 'wait 100'")
+    assert err == "" and fn is not None
+    ag.ctl = oc.Controller(fn, "def control(s):\n    return 'wait 100'", 1.0)
+    ag.ctl_cur = oc.ctl_view(im_a)
+    ag.ctl_prev = oc.ctl_view(im_b)
+
+    for k in range(oc.CTL_IDLE_WAIT - 1):
+        frame = im_a if k % 2 == 0 else im_b
+        res = ag._ctl_step(frame, 1.2 + k * 0.2, 0.02, "", 160, 120, "k")
+        assert res is not None and ag.ctl.on
+
+    # On the CTL_IDLE_WAIT-th wait-only call, controller stops cleanly even with moving pixels and delta >= stag_eps
+    frame = im_a if (oc.CTL_IDLE_WAIT - 1) % 2 == 0 else im_b
+    res_stop = ag._ctl_step(frame, 1.2 + oc.CTL_IDLE_WAIT * 0.2, 0.02, "", 160, 120, "k")
+    assert res_stop is None and not ag.ctl.on and ag.ctl.stopped == "idle wait controller"
+
+
+
 
 
 

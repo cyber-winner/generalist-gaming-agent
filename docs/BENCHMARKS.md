@@ -70,6 +70,8 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v125b` (`10s` Coach + `gap=4s` + `not ops` recovery) | `0.4488` (`0.4072` norm, `18/24`) | `0.4099` (`10/14`) | `0.5033` (`8/10`) | Not submitted (`roads=1.0, rainbow=1.0, juno=0.842`) |
 | `v126a` (`1024px` Coach + `restarted` guard + `stuck_shimmer`) | `0.3841` (`0.3424` norm, `19/24`) | `0.4207` (`13/14`) | `0.3328` (`6/10`) | Not submitted (`katamov=0.750`, `super_section` flake, `unstick` noise) |
 | `v126b` (`800px` Coach + `restarted` guard + `stuck_shimmer`) | `0.3869` (`0.3453` norm, `18/24`) | `0.3676` (`11/14`) | `0.4140` (`7/10`) | Not submitted (`COACH=28`, `CTL_START=14`) |
+| **`v127a`** (`Turn0=800 / Think=950`, clean `not ops` + `Mouse` parse + `v126` fixes) | **`0.5188`** (`0.4771` norm, **#2 all-time `24g`**, `20/24`) | **`0.5072`** (`13/14`) | **`0.5350`** (`7/10`) | Pending (`#60109583`, `sopwith=1.0, COACH=31, CTL_REJECT=0`) |
+| `v127b` (`Think=1600` + `Turn0=800` + `v127` fixes) | `0.4134` (`0.3987` norm, `18/24`) | `0.3212` (`11/14`) | `0.5425` (`7/10`) | Not submitted |
 
 ---
 

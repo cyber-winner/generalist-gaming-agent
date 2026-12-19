@@ -472,6 +472,7 @@ CTL_STILL = 8           # calls (0.2 s each) without a changed pixel in the game
 CTL_STILL_PX = 4        # fewer changed pixels (|diff| > CTL_TOL) than this between two calls = no change
 CTL_STAG_CALLS = 25     # consecutive calls (~5 s) with unchanged command and near-zero screen delta before handing back
 CTL_STAG_EPS = 0.002    # mean |diff| threshold below which a repeated unchanged command counts as stagnant
+CTL_IDLE_WAIT = 15      # consecutive wait-only calls (~3 s) with no active input before handing back
 CTL_TRACE = 50          # recent calls summarised for the coach (what each query found, what was sent)
 CTL_STATIC_S = 5.0      # pixels unchanged this long are static (HUD text, labels, walls): blob.static
 CTL_TRACK_R = 120       # largest move (0-999 grid) of one object between two observations that is still tracked
@@ -1278,6 +1279,7 @@ class Controller:
         self.fn, self.src = fn, src
         self.t0 = self.renewed = el
         self.mem, self.n, self.errors, self.still, self.low_motion = {}, 0, 0, 0, 0
+        self.idle_wait = 0
         self.last, self.last_t, self.err, self.on, self.stopped, self.stop_t = '', -1e9, '', True, '', -1e9
         self.trace = _collections.deque(maxlen=CTL_TRACE)   # (command or '(error)', {query: blobs found})
         self.last_seen = {}
@@ -2705,8 +2707,11 @@ class QwenAgent:
                 eff_cmd = c.last if not text else text
                 stag_eps = float(os.environ.get('GGA_CTL_STAG_EPS', '') or CTL_STAG_EPS)
                 c.low_motion = (c.low_motion + 1) if (eff_cmd == c.last and delta < stag_eps) else 0
+                eff_ops = parse_program(eff_cmd) if eff_cmd else []
+                c.idle_wait = (c.idle_wait + 1) if (eff_ops and all(o.get('op') == 'wait' for o in eff_ops)) else 0
             else:
                 c.low_motion = 0
+                c.idle_wait = 0
             if fail:
                 if c.errors < CTL_MAX_ERR:
                     self.last_action = '[ctl] error: ' + fail[:100]
@@ -2716,6 +2721,8 @@ class QwenAgent:
                 why = 'it returned DONE'
             elif c.low_motion >= CTL_STAG_CALLS:
                 why = 'no screen progress'
+            elif c.idle_wait >= CTL_IDLE_WAIT:
+                why = 'idle wait controller'
             elif not text or (text == c.last and el - c.last_t < CTL_RESEND_S
                               and text.lower().startswith(('hold ', 'keys ', 'move '))
                               and len(parse_program(text)) == 1
