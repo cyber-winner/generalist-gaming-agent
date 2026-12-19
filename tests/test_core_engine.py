@@ -1300,20 +1300,29 @@ def test_v125_unparseable_actor_recovers_without_skip(monkeypatch):
     monkeypatch.setattr(oc.BACKGROUND_COACH, "available", lambda: False)
     monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "I should explore the screen now")
 
-    # 1) With no _last_good() and no coach_act_ops, empty parse falls back to UNSTICK (never dead skip)
+    # 1) When frozen < 3 with no _last_good(), unparseable reply does NOT inject noisy UNSTICK
     ag.frozen = 1
     act = ag.step(_obs(4.2, play_jpg), tools)
-    assert ag.mode == "unstick" and act.tool != "skip"
+    assert ag.mode == "act" and act.tool == "skip"
 
-    # 2) With coach_act_ops present and not blacklisted, empty parse falls back to coach-act
+    # 2) When frozen >= 3 with coach_act_ops present, empty parse recovers via coach-act
+    ag.frozen = 3
     ag.coach_act_ops = oc.parse_program("tap Space")
     act2 = ag.step(_obs(4.4, play_jpg), tools)
     assert ag.mode == "coach-act" and act2.tool != "skip"
 
     # 3) Explicit wait/skip from Actor still compiles cleanly to wait 300 in act mode
+    ag.frozen = 1
     monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "skip")
     ag.step(_obs(4.6, play_jpg), tools)
     assert ag.mode == "act" and "wait 300" in ag.last_action
+
+
+def test_v127_bare_mouse_hold_parses():
+    from gga_agent import core_engine as oc
+
+    ops = oc.parse_program("Mouse 504 505")
+    assert ops and ops[0]["op"] == "hold" and ops[0]["buttons"] == ["left"] and ops[0]["xy"] == (504, 505)
 
 
 def test_v126_restarted_after_game_over_is_live():

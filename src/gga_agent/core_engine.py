@@ -1580,7 +1580,8 @@ def parse_program(text):
                     ops.append({'op': 'tap', 'key': keys[0], 'n': n})
                 elif keys:
                     ops.append({'op': 'hold', 'keys': keys, 'buttons': [], 'xy': None, 'ms': 120})
-            elif verb in ('hold', 'keys') or (verb not in _VERBS and norm_key(toks[0]) and len(toks[0]) > 1):
+            elif verb in ('hold', 'keys') or (
+                    verb not in _VERBS and ((norm_key(toks[0]) and len(toks[0]) > 1) or verb in _LMB or verb in _RMB)):
                 if verb not in ('hold', 'keys'):
                     words = [toks[0]] + words
                 keys, buttons = [], []
@@ -2340,17 +2341,14 @@ class QwenAgent:
                 if c_cmd and c_cmd != cmd and c_cmd not in dead_cmds:
                     ops, self.mode = c_ops, 'coach-act'
         if self.mode == 'act' and not ops:
-            dead_cmds = self.noop.get(skey, ())
-            c_ops = getattr(self, 'coach_act_ops', None)
-            good = self._last_good() if self.frozen < 3 else None
-            if good:
-                ops, self.mode = good, 'repeat'   # no dead turn: keep playing what last moved the screen
-            elif c_ops and fmt_program(c_ops) not in dead_cmds:
-                ops, self.mode = c_ops, 'coach-act'
+            if self.frozen < 3:
+                good = self._last_good()
+                if good:
+                    ops, self.mode = good, 'repeat'   # no dead turn: keep playing what last moved the screen
             else:
-                ops = parse_program(UNSTICK[self.unstick_i % len(UNSTICK)])
-                self.unstick_i += 1
-                self.mode = 'unstick'
+                c_ops = getattr(self, 'coach_act_ops', None)
+                if c_ops and fmt_program(c_ops) not in self.noop.get(skey, ()):
+                    ops, self.mode = c_ops, 'coach-act'
         return self._send(ops, W, H, el, skey), T('ACT_SECONDS')
 
     def _send(self, ops, W, H, el, skey):

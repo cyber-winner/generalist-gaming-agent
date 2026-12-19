@@ -61,13 +61,15 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v121a` (`1024px` Coach + `Turn0=600` + `9.1s` probe) | `0.4563` (`0.4416` norm, `19/24`) | `0.4226` (`11/14`) | `0.5036` (`8/10`) | Not submitted |
 | `v121b` (`1024px` Coach + `Turn0=600` + `6.5s` probe) | `0.4045` (`0.3610` norm, `17/23`) | `0.3878` (`11/14`) | `0.4305` (`6/9`) | Not submitted (`lazer_car no r` crash + `super_section` load flake) |
 | `v122a` (`1024px` Coach + `Turn0=800` + `9.1s` probe + zero-drag/loop fix) | `0.4535` (`0.4388` norm, `18/24`) | `0.4036` (`10/14`) | `0.5235` (`8/10`) | Not submitted |
-| **`v122b`** (`1024px` Coach + `Turn0=800` + `6.5s` probe + zero-drag/loop fix) | **`0.5081`** (`0.4881` norm, `20/24`) | `0.4799` (`12/14`) | **`0.5477`** (`8/10`) | Pending (`#60066158`, `COACH=28`, `CTL_START=20`) |
+| **`v122b`** (`1024px` Coach + `Turn0=800` + `6.5s` probe + zero-drag/loop fix) | **`0.5081`** (`0.4881` norm, `20/24`) | `0.4799` (`12/14`) | **`0.5477`** (`8/10`) | **`0.387`** (`#60066158`, **SGLang best**) |
 | `v123a` (`6.5s` probe + `coach_menu_t` animated-menu fallback) | `0.4407` (`0.4260` norm, `19/24`) | `0.4782` (`12/14`) | `0.3881` (`7/10`) | Not submitted (`COACH=33`, `lovely_drive=0.980`, `roads=1.0`, `bridge=1.0`) |
 | `v123b` (`Think=1250 / Turn0=950` + `coach_menu_t`) | `0.4026` (`0.3879` norm, `18/24`) | `0.3551` (`11/14`) | `0.4690` (`7/10`) | Not submitted (`CTL_START=13` slower Coach) |
 | `v124a` (`15s` Coach + capped `coach_menu_t`) | `0.4012` (`0.3595` norm, `19/24`) | `0.4082` (`13/14`) | `0.3914` (`6/10`) | Not submitted |
-| **`v124b`** (`10s` Coach + capped `coach_menu_t`) | **`0.5035`** (`0.4835` norm, `19/24`) | **`0.4853`** (`11/14`) | **`0.5289`** (`8/10`) | `lovely_drive=1.0, roads=1.0, katamov=0.375` |
+| **`v124b`** (`10s` Coach + capped `coach_menu_t`) | **`0.5035`** (`0.4835` norm, `19/24`) | **`0.4853`** (`11/14`) | **`0.5289`** (`8/10`) | Pending (`#60101839`, `lovely_drive=1.0, roads=1.0, katamov=0.375`) |
 | `v125a` (`10s` Coach + `gap=6s` + `not ops` recovery) | `0.4138` (`0.3721` norm, `18/24`) | `0.4537` (`12/14`) | `0.3579` (`6/10`) | Not submitted (`super_section` flake + `rainbow_dash` restarted stop) |
 | `v125b` (`10s` Coach + `gap=4s` + `not ops` recovery) | `0.4488` (`0.4072` norm, `18/24`) | `0.4099` (`10/14`) | `0.5033` (`8/10`) | Not submitted (`roads=1.0, rainbow=1.0, juno=0.842`) |
+| `v126a` (`1024px` Coach + `restarted` guard + `stuck_shimmer`) | `0.3841` (`0.3424` norm, `19/24`) | `0.4207` (`13/14`) | `0.3328` (`6/10`) | Not submitted (`katamov=0.750`, `super_section` flake, `unstick` noise) |
+| `v126b` (`800px` Coach + `restarted` guard + `stuck_shimmer`) | `0.3869` (`0.3453` norm, `18/24`) | `0.3676` (`11/14`) | `0.4140` (`7/10`) | Not submitted (`COACH=28`, `CTL_START=14`) |
 
 ---
 
