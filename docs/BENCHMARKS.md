@@ -76,6 +76,7 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v128b` (`CTL_IDLE_WAIT=15`, `CTL_INTERVAL=4.5s`) | `0.4247` (`0.4247` norm, `20/24`) | `0.4211` (`13/14`) | `0.4298` (`7/10`) | Not submitted (`COACH=34`, `CTL_START=19`, `CTL_REJECT=0`) |
 | `v129a` (`Turn0=800, THINK_PAD=350` -> `1150` cap) | `0.4419` (`0.4002` norm, `18/24` / `17/24` norm) | `0.4013` (`10/14`) | `0.4987` (`8/10`) | Not submitted (`24/24 got_c`, `COACH=36, CTL_START=24, CTL_REJECT=0`) |
 | `v129b` (`Turn0=650, THINK_PAD=350` -> `1000` cap) | `0.4458` (`0.4041` norm, `19/24` / `18/24` norm) | `0.4658` (`12/14`) | `0.4179` (`7/10`) | Not submitted (`24/24 got_c`, `med_c=17.0s`, **`COACH=41`**, `CTL_REJECT=1`) |
+| `v130a` (`15s` Coach, `Turn0=800, THINK_PAD=650` -> `1450` cap) | `0.3915` (`0.3768` norm, `19/24` / `18/24` norm) | `0.3495` (`12/14`) | `0.4504` (`7/10`) | Not submitted (`THINK_PAD` clipped Turn-0; `dive_and_pick=0.667`) |
 
 ---
 
