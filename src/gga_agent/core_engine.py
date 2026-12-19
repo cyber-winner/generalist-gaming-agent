@@ -180,11 +180,19 @@ class FlashNextBackend:
     def _strip_think(raw):
         return re.sub(r'(?s)<think>.*?</think>', '', (raw or '')).strip()
 
+    @staticmethod
+    def _coach_first_max_tokens(think_toks, max_new, budgeted):
+        pad = int(os.environ.get('GGA_COACH_THINK_PAD', '0') or 0)
+        headroom = min(int(max_new), pad) if (budgeted and pad > 0) else int(max_new)
+        return int(think_toks) + headroom
+
+    _THOUGHT_TAIL_CHARS = 3600
+
     def _think_plan(self, body, prefill, max_new, budget=None):
         t0 = time.time()
         think_toks = COACH_THINK if budget is None else int(budget)
         tb = dict(body, model=self.coach_model, temperature=0.6, top_p=0.95, top_k=20,
-                  max_tokens=think_toks + int(max_new),
+                  max_tokens=self._coach_first_max_tokens(think_toks, max_new, budget is not None),
                   chat_template_kwargs=self._coach_chat_kwargs(True, preserve=False))
         with self._use_coach():
             ch = self._post(tb, 150)
@@ -199,7 +207,7 @@ class FlashNextBackend:
             fb.update(model=self.coach_model, temperature=0.0, top_p=1.0, top_k=1, max_tokens=int(max_new),
                       chat_template_kwargs=self._coach_chat_kwargs(False, preserve=False))
             last = fb['messages'][1]['content'][-1]
-            last['text'] = (last['text'] + '\n\nYOUR ANALYSIS SO FAR (unfinished):\n' + thought[-3000:]
+            last['text'] = (last['text'] + '\n\nYOUR ANALYSIS SO FAR (unfinished):\n' + thought[-self._THOUGHT_TAIL_CHARS:]
                             + '\n\nNow reply in exactly the required format.')
             with self._use_coach():
                 out2 = self._strip_think((self._post(fb, 60).get('message') or {}).get('content'))
@@ -222,7 +230,7 @@ class FlashNextBackend:
         fb.update(model=self.coach_model, temperature=0.0, top_p=1.0, top_k=1, max_tokens=int(max_new),
                   chat_template_kwargs=self._coach_chat_kwargs(False, preserve=True))
         last = fb['messages'][-1]['content'][-1]
-        last['text'] = (last['text'] + '\n\nYOUR ANALYSIS SO FAR (unfinished):\n' + thought[-3000:]
+        last['text'] = (last['text'] + '\n\nYOUR ANALYSIS SO FAR (unfinished):\n' + thought[-self._THOUGHT_TAIL_CHARS:]
                         + '\n\nNow reply in exactly the required format.')
         with self._use_coach():
             return self._post_full(fb, 60)
@@ -234,7 +242,8 @@ class FlashNextBackend:
         user = {'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': self._data_url(im)}}
                                             for im in images] + [{'type': 'text', 'text': text}]}
         body = {'model': self.coach_model, 'messages': [{'role': 'system', 'content': system}] + convo.messages + [user],
-                'temperature': 0.6, 'top_p': 0.95, 'top_k': 20, 'max_tokens': think_toks + int(max_new),
+                'temperature': 0.6, 'top_p': 0.95, 'top_k': 20,
+                'max_tokens': self._coach_first_max_tokens(think_toks, max_new, budget is not None),
                 'skip_special_tokens': True,
                 'chat_template_kwargs': self._coach_chat_kwargs(True, preserve=True)}
         global CONVO_THINK_IN_CONTENT
@@ -273,10 +282,11 @@ class FlashNextBackend:
                 if V34_COACH_CACHE_FB:
                     partial = {'role': 'assistant', 'content': out or '(thinking truncated)'}
                     if thought:
+                        tail = thought[-self._THOUGHT_TAIL_CHARS:]
                         if CONVO_THINK_IN_CONTENT:
-                            partial['content'] = '<think>\n' + thought[-2800:] + '\n</think>\n\n' + partial['content']
+                            partial['content'] = '<think>\n' + tail + '\n</think>\n\n' + partial['content']
                         else:
-                            partial['reasoning_content'] = thought[-2800:]
+                            partial['reasoning_content'] = tail
                     follow = {'role': 'user', 'content': 'Stop thinking and output ONLY the final formatted fields now '
                               '(SCREEN, SCORE, LEARNED, PLAN, MODE, ACT, CODE).'}
                     fb = {'model': self.coach_model,

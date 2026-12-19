@@ -1381,6 +1381,45 @@ def test_v128_idle_wait_controller_exits_after_threshold():
     assert res_stop is None and not ag.ctl.on and ag.ctl.stopped == "idle wait controller"
 
 
+def test_v129_coach_think_pad_caps_first_pass_preserves_fallback(monkeypatch):
+    from PIL import Image
+    from gga_agent import core_engine as oc
+
+    backend = oc.FlashNextBackend("http://127.0.0.1:8001", "actor")
+    im = Image.new("RGB", (64, 40), (30, 40, 50))
+    monkeypatch.setenv("GGA_COACH_THINK_PAD", "350")
+    seen = []
+
+    def _fake_post_full(body, timeout):
+        seen.append(body)
+        if len(seen) == 1:
+            return (
+                {"finish_reason": "length", "message": {"role": "assistant", "content": "", "reasoning": "x" * 3500}},
+                {"prompt_tokens": 500, "completion_tokens": 1150},
+            )
+        return (
+            {
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "SCREEN: Live\nSCORE: 1\nLEARNED: - ok\nPLAN: - go\nMODE: live\nACT: tap Space\nCODE:"},
+            },
+            {"prompt_tokens": 1600, "completion_tokens": 45},
+        )
+
+    monkeypatch.setattr(backend, "_post_full", _fake_post_full)
+    convo = oc.CoachConvo()
+    out = backend._converse(convo, "sys", [im], "obs", "SCREEN:", 1000, budget=800)
+    assert "SCREEN: Live" in out
+    assert seen[0]["max_tokens"] == 1150
+    assert seen[1]["max_tokens"] == 1000
+
+    # Unbudgeted Turn 2+ keeps full COACH_THINK + max_new headroom
+    seen.clear()
+    convo2 = oc.CoachConvo()
+    backend._converse(convo2, "sys", [im], "obs", "SCREEN:", 1000, budget=None)
+    assert seen[0]["max_tokens"] == oc.COACH_THINK + 1000
+
+
+
 
 
 

@@ -72,6 +72,8 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v126b` (`800px` Coach + `restarted` guard + `stuck_shimmer`) | `0.3869` (`0.3453` norm, `18/24`) | `0.3676` (`11/14`) | `0.4140` (`7/10`) | Not submitted (`COACH=28`, `CTL_START=14`) |
 | **`v127a`** (`Turn0=800 / Think=950`, clean `not ops` + `Mouse` parse + `v126` fixes) | **`0.5188`** (`0.4771` norm, **#2 all-time `24g`**, `20/24`) | **`0.5072`** (`13/14`) | **`0.5350`** (`7/10`) | Pending (`#60109583`, `sopwith=1.0, COACH=31, CTL_REJECT=0`) |
 | `v127b` (`Think=1600` + `Turn0=800` + `v127` fixes) | `0.4134` (`0.3987` norm, `18/24`) | `0.3212` (`11/14`) | `0.5425` (`7/10`) | Not submitted |
+| `v128a` (`CTL_IDLE_WAIT=15`, `CTL_INTERVAL=6.0s`) | `0.3926` (`0.3510` norm, `19/24` / `18/24` norm) | `0.4065` (`12/14` / `11/14` norm) | `0.3733` (`7/10`) | Not submitted (`dive_and_pick=1.0`, `Turn0` `1800` tok latency) |
+| `v128b` (`CTL_IDLE_WAIT=15`, `CTL_INTERVAL=4.5s`) | `0.4247` (`0.4247` norm, `20/24`) | `0.4211` (`13/14`) | `0.4298` (`7/10`) | Not submitted (`COACH=34`, `CTL_START=19`, `CTL_REJECT=0`) |
 
 ---
 
