@@ -402,7 +402,7 @@ def _set_agent_vlm_env(
     os.environ.setdefault("GGA_COACH_STATEFUL", "1")
     os.environ.setdefault("GGA_ENABLE_AUTOPILOT", "1")
     os.environ.setdefault("GGA_CTL_MIN_ELAPSED_S", "3.0")
-    os.environ.setdefault("GGA_COACH_INTERVAL_S", "10.0")
+    os.environ.setdefault("GGA_COACH_INTERVAL_S", "15.0")
     os.environ.setdefault("GGA_COACH_CTL_INTERVAL_S", "6.0")
     os.environ.setdefault("GGA_COACH_MIN_GAP_S", "6.0")
     os.environ.setdefault("GGA_ACTOR_TIMEOUT_S", actor_timeout_s)
@@ -729,7 +729,7 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
     os.environ.setdefault("GGA_ACTOR_FRAMES", "2")
     os.environ.setdefault("GGA_COACH_IMG_SIDE", "1024")
     os.environ.setdefault("GGA_COACH_TURN0_THINK", "800")
-    os.environ.setdefault("GGA_COACH_THINK_PAD", "350")
+    os.environ.setdefault("GGA_COACH_THINK_PAD", "650")
     os.environ.setdefault("GGA_PROBE_OPEN_STEP_S", "0.5")
     _log(f"Launched SGLang Pennyroyal PID={proc.pid} (draft={draft_view is not None}) -> {log_path}")
     return proc, log_path
