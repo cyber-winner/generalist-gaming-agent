@@ -2093,6 +2093,7 @@ class QwenAgent:
         self.coach_menu_tries = 0
         self.coach_act = ''
         self.coach_act_ops = None
+        self.coach_act_fresh = False
         self.turn_live, self.turn_live_prev, self.turn_moves, self.turn_still = 0.0, 0.0, 0, 0
         self.turn_live_streak = 0
         self.notes_asked_t = -1.0
@@ -2210,6 +2211,7 @@ class QwenAgent:
             self.coach_reply_can_act = False
             self.coach_act = ''
             self.coach_act_ops = None
+            self.coach_act_fresh = False
             self.coach_menu_t = None
             self.coach_menu_tries = 0
             if self.frames and self.steps > 2:
@@ -2344,14 +2346,26 @@ class QwenAgent:
             and bool(c_act)
             and c_act not in {e['cmd'] for e in list(self.log)[-6:]}
         )
-        if self.mode == 'act' and ops and (self.frozen >= 3 or looping or stuck_shimmer):
+        if self.mode == 'act' and ops:
             cmd = fmt_program(ops)
             dead_cmds = self.noop.get(skey, ())
             c_ops = getattr(self, 'coach_act_ops', None)
-            if (cmd in dead_cmds or looping or stuck_shimmer) and c_ops:
-                c_cmd = fmt_program(c_ops)
-                if c_cmd and c_cmd != cmd and c_cmd not in dead_cmds:
-                    ops, self.mode = c_ops, 'coach-act'
+            c_cmd = fmt_program(c_ops) if c_ops else ''
+            if c_cmd and cmd == c_cmd:
+                self.coach_act_fresh = False
+            fresh_loop_break = (
+                bool(getattr(self, 'coach_act_fresh', False))
+                and bool(c_ops)
+                and not all(o.get('op') == 'wait' for o in c_ops)
+                and len(self.log) >= 4
+                and _cmds_looping(list(self.log)[-4:])
+                and _cmds_looping([list(self.log)[-1], {'cmd': cmd, 'ops': ops}])
+            )
+            if self.frozen >= 3 or looping or stuck_shimmer or fresh_loop_break:
+                if (cmd in dead_cmds or looping or stuck_shimmer or fresh_loop_break) and c_ops:
+                    if c_cmd and c_cmd != cmd and c_cmd not in dead_cmds:
+                        ops, self.mode = c_ops, 'coach-act'
+                        self.coach_act_fresh = False
         if self.mode == 'act' and not ops:
             if self.frozen < 3:
                 good = self._last_good()
@@ -2361,6 +2375,7 @@ class QwenAgent:
                 c_ops = getattr(self, 'coach_act_ops', None)
                 if c_ops and fmt_program(c_ops) not in self.noop.get(skey, ()):
                     ops, self.mode = c_ops, 'coach-act'
+                    self.coach_act_fresh = False
         return self._send(ops, W, H, el, skey), T('ACT_SECONDS')
 
     def _send(self, ops, W, H, el, skey):
@@ -2677,6 +2692,7 @@ class QwenAgent:
             c_act_ops = (parse_program('ACT: ' + fields['ACT']) or None) if fields.get('ACT') else None
             self.coach_act_ops = c_act_ops
             self.coach_act = fmt_program(c_act_ops)[:160] if c_act_ops else ''
+            self.coach_act_fresh = bool(c_act_ops) and not all(o.get('op') == 'wait' for o in c_act_ops)
             self._ctl_advice(out, fields=fields)
             self._turn_advice(fields)
             if (coach_reads_menu(self.notes) and c_act_ops

@@ -1419,6 +1419,47 @@ def test_v129_coach_think_pad_caps_first_pass_preserves_fallback(monkeypatch):
     assert seen[0]["max_tokens"] == oc.COACH_THINK + 1000
 
 
+def test_v133_fresh_coach_act_breaks_live_actor_loop_once(monkeypatch):
+    from gga_agent import core_engine as oc
+
+    ag = oc.QwenAgent()
+    tools = _tools()
+    f0 = _solid_jpeg((40, 80, 120), (40, 40, 120, 120, (220, 200, 40)))
+    f1 = _solid_jpeg((40, 80, 120), (140, 40, 220, 120, (220, 200, 40)))
+
+    monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
+    monkeypatch.setattr(oc.MANAGER, "coach_ready", lambda: False)
+    monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **kw: "click 499 485")
+
+    # First step initializes game state; then seed 4 identical non-wait loop entries with >0.06 screen change
+    ag.step(_obs(5.0, f0), tools)
+    loop_ops = oc.parse_program("click 499 485")
+    for i in range(4):
+        ag.log.append({"t": 1.0 + i, "cmd": "click 499 485", "change": 0.12, "active": 0.12, "key": "k", "ops": loop_ops, "commit": 0.0})
+    ag.frozen = 0
+    ag.last_elapsed = 5.2
+    # Wait-only Coach ACT must NOT set coach_act_fresh
+    ag._read_advice("SCREEN: Live\nSCORE: 0\nLEARNED: ok\nPLAN: wait\nMODE: live\nACT: wait 200", 5.2, allow_actions=True)
+    assert ag.coach_act_fresh is False
+
+    # Actionable fresh Coach ACT breaks the repeated Actor loop ONCE, then clears coach_act_fresh
+    ag._read_advice("SCREEN: Live\nSCORE: 0\nLEARNED: hold\nPLAN: hold\nMODE: live\nACT: hold Mouse 558 535 500; wait 100", 5.2, allow_actions=True)
+    assert ag.coach_act_fresh is True
+
+    ag.step(_obs(5.4, f1), tools)
+    assert ag.mode == "coach-act"
+    assert "hold Mouse 558 535 500" in ag.last_action
+    assert ag.coach_act_fresh is False
+
+    # Second pass after coach_act_fresh cleared stays in normal Actor mode
+    for i in range(4):
+        ag.log.append({"t": 6.0 + i, "cmd": "click 499 485", "change": 0.12, "active": 0.12, "key": "k", "ops": loop_ops, "commit": 0.0})
+    ag.frozen = 0
+    ag.step(_obs(10.0, f0), tools)
+    assert ag.mode == "act"
+
+
+
 
 
 
