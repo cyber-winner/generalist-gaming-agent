@@ -77,6 +77,8 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v129a` (`Turn0=800, THINK_PAD=350` -> `1150` cap) | `0.4419` (`0.4002` norm, `18/24` / `17/24` norm) | `0.4013` (`10/14`) | `0.4987` (`8/10`) | Not submitted (`24/24 got_c`, `COACH=36, CTL_START=24, CTL_REJECT=0`) |
 | `v129b` (`Turn0=650, THINK_PAD=350` -> `1000` cap) | `0.4458` (`0.4041` norm, `19/24` / `18/24` norm) | `0.4658` (`12/14`) | `0.4179` (`7/10`) | Not submitted (`24/24 got_c`, `med_c=17.0s`, **`COACH=41`**, `CTL_REJECT=1`) |
 | `v130a` (`15s` Coach, `Turn0=800, THINK_PAD=650` -> `1450` cap) | `0.3915` (`0.3768` norm, `19/24` / `18/24` norm) | `0.3495` (`12/14`) | `0.4504` (`7/10`) | Not submitted (`THINK_PAD` clipped Turn-0; `dive_and_pick=0.667`) |
+| `v131a` (`15s` Coach, full `1800` Turn0, `cm_due` still on) | `0.3896` (`0.3896` norm, `19/24`) | `0.3487` (`12/14`) | `0.4469` (`7/10`) | Not submitted (`cm=1` hijacked `sopwith_back`; `COACH=24`) |
+| `v131b` (`12s` Coach, full `1800` Turn0, `cm_due` still on) | `0.4170` (`0.4023` norm, `19/24` / `18/24` norm) | `0.3520` (`11/14`) | **`0.5081`** (`8/10`) | Not submitted (`cm=1` hijacked `roads`/`bridge`; `CTL_REJECT=0`) |
 
 ---
 

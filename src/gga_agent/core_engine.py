@@ -2946,19 +2946,16 @@ class Agent(TwoTierAgent):
         else:
             wants_menu = False
 
-        cm_t = getattr(self.gemma, 'coach_menu_t', None)
-        cm_tries = getattr(self.gemma, 'coach_menu_tries', 0)
-        cm_due = cm_t is not None and obs.elapsed_s - cm_t >= 2.5 and cm_tries < 2
         base_stuck = (
             getattr(self.gemma, 'frozen', 0) >= 4
             or bool(getattr(self.gemma, '_looping', None) and self.gemma._looping())
         )
-        stuck_on_screen = base_stuck or cm_due
+        # v132: do not hijack active post-coach-menu gameplay on stale notes when screen is still moving.
         coach_stuck_menu = (
             coach_menu
             and not re.search(r'\bloading\b', notes, re.I)
             and getattr(self.gemma, 'coach_menu_ops', None) is None
-            and stuck_on_screen
+            and base_stuck
             and bool(self.candidates)
         )
         on_start_gate = self.on_menu or coach_stuck_menu or (
@@ -2971,9 +2968,6 @@ class Agent(TwoTierAgent):
         if (on_start_gate and wants_menu and not getattr(self.gemma, 'turn_hold', False)):
             option = self._start_candidate(obs)
             if option is not None:
-                if coach_stuck_menu and cm_due and not self.on_menu and not base_stuck:
-                    self.gemma.coach_menu_t = obs.elapsed_s
-                    self.gemma.coach_menu_tries = cm_tries + 1
                 self.previous = option.label
                 self.step_s = time.time() - began
                 if self.steps <= 10 or self.steps % 10 == 0:

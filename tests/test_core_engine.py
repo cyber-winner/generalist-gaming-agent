@@ -1238,7 +1238,7 @@ def test_v122_looping_detects_wait_tail_and_pointer_jitter():
     assert not ag._looping()
 
 
-def test_v123_coach_menu_t_recovers_animated_menu(monkeypatch):
+def test_v132_coach_menu_t_does_not_hijack_live_play(monkeypatch):
     from gga_agent import core_engine as oc
 
     ag = oc.Agent()
@@ -1253,7 +1253,6 @@ def test_v123_coach_menu_t_recovers_animated_menu(monkeypatch):
     ag.step(_obs(0.6, play_im), tools)
     ag.step(_obs(0.8, play_im), tools)
     assert ag.worked is not None and not ag.on_menu
-    # Coach reads animated Title screen without frozen >= 4 or _looping(), tries non-working ArrowUp
     ag.gemma.last_elapsed = 14.0
     ag.gemma._read_advice(
         "SCREEN: Title screen WELCOME\nSCORE: 0\nLEARNED: press start\nPLAN: start\nMODE: live\nACT: tap ArrowUp",
@@ -1261,23 +1260,24 @@ def test_v123_coach_menu_t_recovers_animated_menu(monkeypatch):
         allow_actions=True,
     )
     assert ag.gemma.coach_menu_t == 14.0
-    # After coach-menu ran (coach_menu_ops=None) and 2.5s passed without BIG_CHANGE, StartStepAgent recovers
+    # After coach-menu ran (coach_menu_ops=None) and 2.5s passed, active play (frozen=0) must NOT be hijacked into start
     ag.gemma.coach_menu_ops = None
     ag.gemma.frozen = 0
     ag.gemma.prev_small = oc._small(Image.open(io.BytesIO(menu_im)).convert("RGB"))
-    monkeypatch.setattr(ag.gemma, "step", lambda o, t: (_ for _ in ()).throw(AssertionError("should trigger start fallback")))
-    act = ag.step(_obs(16.6, alt_menu_im), tools)
-    assert ag.previous in {c.label for c in ag.candidates}
-    assert act is not None
-    assert ag.gemma.coach_menu_tries == 1 and ag.gemma.coach_menu_t == 16.6
-
-    # Immediately afterward, normal gameplay resumes instead of spamming start every step
-    monkeypatch.undo()
     monkeypatch.setattr(oc.MANAGER, "ready", lambda: False)
-    ag.step(_obs(17.0, alt_menu_im), tools)
+    ag.step(_obs(16.6, alt_menu_im), tools)
     assert ag.gemma.mode == "no-model"
 
+    # Truly frozen screen (frozen >= 4) still triggers StartStepAgent menu recovery on candidate step cadence
+    ag.gemma.frozen = 4
+    ag.steps = 9
+    monkeypatch.setattr(ag.gemma, "step", lambda o, t: (_ for _ in ()).throw(AssertionError("should trigger start fallback")))
+    act = ag.step(_obs(17.0, alt_menu_im), tools)
+    assert ag.previous in {c.label for c in ag.candidates}
+    assert act is not None
+
     # Once a BIG_CHANGE transitions to live play, coach_menu_t and tries clear cleanly
+    monkeypatch.undo()
     ag.gemma.prev_small = oc._small(Image.open(io.BytesIO(menu_im)).convert("RGB"))
     ag.gemma.frames.append((16.0, menu_im))
     ag.gemma.steps = 5
