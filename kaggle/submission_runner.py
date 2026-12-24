@@ -591,6 +591,8 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
     model_name = "flashnext"
     draft_view = _prepare_draft_view(flash_dir, draft_dir, prefix) if draft_dir is not None else None
 
+    max_reqs = max(2, int(os.environ.get("GGA_MAX_RUNNING_REQS", "2") or 2))
+    cuda_bs = [str(i) for i in range(1, max_reqs + 1)]
     cmd = [
         str(sglang_bin),
         "serve",
@@ -621,16 +623,15 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
         "--page-size",
         "64",
         "--max-running-requests",
-        "2",
+        str(max_reqs),
         "--chunked-prefill-size",
         "8192",
         "--max-prefill-tokens",
         "16384",
         "--cuda-graph-max-bs-decode",
-        "2",
+        str(max_reqs),
         "--cuda-graph-bs-decode",
-        "1",
-        "2",
+        *cuda_bs,
         "--mamba-ssm-dtype",
         "bfloat16",
         "--max-mamba-cache-size",

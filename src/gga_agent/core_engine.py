@@ -11,6 +11,33 @@ try:
 except ImportError:
     from looks import Looks as _Looks, look_names as _look_names, look_view as _look_view, looks_prompt as _looks_prompt
 
+try:
+    from .lab import (
+        BackgroundLab as _BackgroundLab,
+        LAB_GAP_S as _LAB_GAP_S,
+        LAB_MIN_FRAMES as _LAB_MIN_FRAMES,
+        LAB_REC_MAX as _LAB_REC_MAX,
+        LAB_SETTLE_S as _LAB_SETTLE_S,
+        LAB_STALE_S as _LAB_STALE_S,
+        LAB_VIEWS_MAX as _LAB_VIEWS_MAX,
+        lab_enabled as _lab_enabled,
+        lab_stall_s as _lab_stall_s,
+        run_lab_round as _run_lab_round,
+    )
+except ImportError:
+    from lab import (
+        BackgroundLab as _BackgroundLab,
+        LAB_GAP_S as _LAB_GAP_S,
+        LAB_MIN_FRAMES as _LAB_MIN_FRAMES,
+        LAB_REC_MAX as _LAB_REC_MAX,
+        LAB_SETTLE_S as _LAB_SETTLE_S,
+        LAB_STALE_S as _LAB_STALE_S,
+        LAB_VIEWS_MAX as _LAB_VIEWS_MAX,
+        lab_enabled as _lab_enabled,
+        lab_stall_s as _lab_stall_s,
+        run_lab_round as _run_lab_round,
+    )
+
 def _looks_enabled():
     return os.environ.get("GGA_LOOKS", "0").strip().lower() in ("1", "true", "yes", "on")
 
@@ -2028,6 +2055,7 @@ class BackgroundCoach:
 
 
 BACKGROUND_COACH = BackgroundCoach(FlashNextBackend(FLASH_URL, SERVED_MODEL_NAME, COACH_URL, COACH_MODEL_NAME))
+BACKGROUND_LAB = _BackgroundLab()
 
 
 # ---- v2 additions: game-area crop, program commit window, correct effect attribution -------------------
@@ -2186,6 +2214,14 @@ class QwenAgent:
         self.look_req = None
         self.ctl_vnow = None                # controller view of this observation (the tracker's)
         self.ctl_samples = deque(maxlen=3)  # recent views for compile-time controller dry-run
+        self.lab_rec = deque(maxlen=_LAB_REC_MAX)
+        self.lab_views = deque(maxlen=_LAB_VIEWS_MAX)
+        self.lab_future = None
+        self.lab_epoch = 0
+        self.lab_look_snap = None
+        self.lab_last_score_t = 0.0
+        self.lab_best_score_val = None
+        self.lab_ctl_set_t = -999.0
 
     # -- public interface ------------------------------------------------------------------------------
     def step(self, obs, tools):
@@ -2269,6 +2305,10 @@ class QwenAgent:
             self.coach_menu_tries = 0
             if _looks_enabled():
                 self.looks.on_scene_change()
+            if _lab_enabled():
+                self.lab_epoch += 1
+                self.lab_rec.clear()
+                self.lab_views.clear()
             if self.frames and self.steps > 2:
                 self.big_before = (self.frames[-1][0], self.frames[-1][1], el)   # the screen just before a scene change
         self.frames.append((el, obs.image))
@@ -2279,6 +2319,11 @@ class QwenAgent:
             self.ctl_track.update(self.ctl_vnow, el, held, scene_change=scene_delta > BIG_CHANGE)
             if _looks_enabled():
                 self.looks.update(_look_view(frame, self.fbox), el)
+            if _lab_enabled():
+                if self.ctl_vnow is not None:
+                    self.lab_rec.append((el, self.ctl_vnow.astype(np.uint8).copy(), str(held or '')))
+                if _looks_enabled() and self.looks.view is not None:
+                    self.lab_views.append((el, self.looks.view.copy()))
         except Exception as e:
             print('ctl tracker error:', repr(e)[:160])
             self.ctl_vnow = None
@@ -2316,6 +2361,41 @@ class QwenAgent:
             self.coach_reply_can_act = True
             self.pending_plan = (BACKGROUND_COACH.start(self._plan_request(info, el, refused)), self.game_epoch)
             self.plan_t = el
+
+        if self.lab_future is not None and self.lab_future.done():
+            fut = self.lab_future
+            self.lab_future = None
+            snap_for_install = self.lab_look_snap
+            self.lab_look_snap = None
+            BACKGROUND_LAB.last_done_t = el
+            try:
+                res = fut.result()
+            except Exception as e:
+                print('lab error:', repr(e)[:200])
+                res = None
+            if (res is not None and res.ok and res.epoch == self.lab_epoch
+                    and (el - res.started_t) <= _LAB_STALE_S
+                    and not self.turn_hold and not coach_reads_menu(self.notes)):
+                if _looks_enabled() and res.boxes and snap_for_install is not None:
+                    for name, box in list(res.boxes.items())[:8]:
+                        try:
+                            self.looks.learn(name, snap_for_install, box)
+                        except Exception as e:
+                            print('lab look error:', repr(e)[:120])
+                self.ctl = Controller(res.fn, res.src, el)
+                self.ctl_cur = self.ctl_prev = None
+                self.lab_ctl_set_t = el
+                self.ctl_note = ''
+                self.ctl_events.append(f'lab start {el:.1f}s turns={res.turns}:\n{res.src}')
+                _tlog(f't={el:.1f}s LAB_INSTALL len={len(res.src)} turns={res.turns}')
+
+        if (_lab_enabled() and self.lab_future is None and BACKGROUND_LAB.available()
+                and MANAGER.coach_ready() and len(self.lab_rec) >= _LAB_MIN_FRAMES
+                and not self.turn_hold and not coach_reads_menu(self.notes)
+                and (el - self.lab_last_score_t) >= _lab_stall_s()
+                and (el - BACKGROUND_LAB.last_done_t) >= _LAB_GAP_S
+                and (el - self.lab_ctl_set_t) >= _LAB_SETTLE_S):
+            self._launch_lab(info, el)
 
         # Auto-resume controller immediately once the screen returns to pre-flash arena (delta vs flash may be > BIG_CHANGE).
         ctl_resumed = False
@@ -2772,6 +2852,91 @@ class QwenAgent:
         sc = fields.get('SCORE', '').strip()
         if sc and sc != '?':
             self.scores.append((el, sc[:24]))
+            sm = re.search(r'[-+]?\d+(?:\.\d+)?', sc)
+            if sm:
+                try:
+                    val = float(sm.group(0))
+                    if self.lab_best_score_val is None:
+                        self.lab_best_score_val = val
+                        if val > 0:
+                            self.lab_last_score_t = el
+                    elif val > self.lab_best_score_val:
+                        self.lab_best_score_val = val
+                        self.lab_last_score_t = el
+                except ValueError:
+                    pass
+
+    def _launch_lab(self, info, el):
+        """Snapshot recent frames/looks and submit a background Lab analyze+replay job."""
+        import copy as _copy
+        rec_snap = list(self.lab_rec)
+        views_snap = list(self.lab_views)
+        look_snap = self.looks.snapshot() if _looks_enabled() else None
+        lk_copy = _Looks()
+        if _looks_enabled() and self.looks.items:
+            lk_copy.items = {n: _copy.copy(k) for n, k in self.looks.items.items()}
+            for ck in lk_copy.items.values():
+                ck.scen = None
+                ck.seen = deque(ck.seen, maxlen=ck.seen.maxlen)
+        fr = list(self.frames)
+        picked = []
+        if fr:
+            idxs = sorted({0, len(fr) // 2, len(fr) - 1})
+            cside = self._coach_side()
+            for i in idxs:
+                tf, jpg = fr[i]
+                try:
+                    im = self._cached_view((round(tf, 3), cside, self.fbox), jpg, cside)
+                    picked.append(FlashNextBackend._data_url(im))
+                except Exception:
+                    pass
+        t0_r, t1_r = (rec_snap[0][0], rec_snap[-1][0]) if rec_snap else (el, el)
+        brief_parts = [self._brief(info), self._time(info, el)]
+        if self.notes:
+            brief_parts.append('Current coach notes:\n' + self.notes)
+        brief_parts.append(self._ctl_brief(el))
+        brief_parts.append(
+            f'Recorded frames: {len(rec_snap)} frames (t={t0_r:.1f}s to t={t1_r:.1f}s). '
+            f'Attached {len(picked)} screenshot(s): earliest, mid, and NOW (last). '
+            'Score has stalled; inspect the recording and submit a better `def control(s):`.'
+        )
+        brief_text = '\n'.join(brief_parts)
+        engine_ops = {
+            'safe_builtins': _SAFE_BUILTINS,
+            'bad_names': _BAD_NAMES,
+            'bad_nodes': _BAD_NODES,
+            'math_names': _MATH_NAMES,
+            'limited_fn': _limited,
+            'ctl_file': _CTL_FILE,
+            'ctl_blobs_fn': ctl_blobs,
+            'ctl_palette_fn': ctl_palette,
+            'ctl_motion_mask_fn': ctl_motion_mask,
+            'ctl_source_fn': ctl_source,
+            'ctl_compile_fn': ctl_compile,
+            'controller_cls': Controller,
+            'tracker_cls': CtlTracker,
+            'parse_program_fn': parse_program,
+        }
+        ep = self.lab_epoch
+        url = COACH_URL or FLASH_URL
+        model = COACH_MODEL_NAME
+        self.lab_look_snap = look_snap
+        _tlog(f't={el:.1f}s LAB_START rec={len(rec_snap)} views={len(views_snap)}')
+        self.lab_future = BACKGROUND_LAB.start(
+            lambda: _run_lab_round(
+                epoch=ep,
+                started_t=el,
+                url=url,
+                model=model,
+                brief_text=brief_text,
+                images_data_urls=picked,
+                rec=rec_snap,
+                views=views_snap,
+                lk_src=lk_copy,
+                look_snap=look_snap,
+                engine_ops=engine_ops,
+            )
+        )
 
     def _look_advice(self, out):
         """Parse the Coach's OBJECTS field and update appearance models against the snapshot it saw."""

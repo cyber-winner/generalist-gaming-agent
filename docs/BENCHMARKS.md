@@ -83,6 +83,8 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v132b` (`Think=2000 / Turn0=0`, `cm_due` dropped) | `0.4021` (`0.3874` norm, `19/24` / `18/24` norm) | `0.4082` (`12/14`) | `0.3935` (`7/10`) | Not submitted (`COACH=25, max_fwd=27.9s, no_coach=8`) |
 | `v133a` (`coach_act_fresh` one-shot live loop-break, `Turn0=800`) | `0.4355` (`0.3920` norm, `19/23`, `roads` `no r`) | `0.4006` (`12/13`) | `0.4808` (`7/10`) | Pending (`#60379482`, `sopwith=0.357, bridge=0.333, CTL_REJECT=0, cm=0`) |
 | `v133b` (`coach_act_fresh`, `Turn0=600 / Turn1=1000`) | `0.4107` (`0.4107` norm, `19/24`) | `0.3291` (`11/14`) | **`0.5250`** (`8/10`) | Not submitted (`COACH=31, CTL_START=17, CTL_REJECT=0, cm=0`) |
+| `v134a` (`GGA_LOOKS=1`, `Intel AutoRound 185GB`) | `0.4328` (`0.4128` norm, `18/24` / `17/24` norm) | `0.3752` (`11/14`) | **`0.5136`** (`7/10`) | Ready (`v113`, `bridge=0.667, juno=0.942, 491s ready, CTL_REJECT=0`) |
+| **`v134b`** (`GGA_LOOKS=1`, **`albucino FP8PLE 129GB`**) | `0.4368` (`0.3952` norm, **`20/24`**, `19/24` norm) | `0.3973` (`12/14`) | `0.4921` (`8/10`) | Ready (`v51`, **`349s` ready `-142s`!**, `juno=0.960, sopwith=0.357, CTL_REJECT=0, cm=0`) |
 
 ---
 

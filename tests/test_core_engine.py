@@ -1551,6 +1551,224 @@ def test_v134_looks_tracking_and_controller_integration(monkeypatch):
     assert pj and abs(pj[0][0] - 812) <= 35 and abs(pj[0][1] - 750) <= 35
 
 
+def test_v135_lab_analyze_replay_and_install(monkeypatch):
+    import io
+    from concurrent.futures import Future
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from gga_agent import core_engine as oc
+    from gga_agent.lab import LabResult, replay_controller, run_analyze, run_lab_round
+    from gga_agent.looks import Looks, look_view
+
+    def _frame_im(px, py):
+        im = Image.new("RGB", (320, 200), (18, 22, 34))
+        d = ImageDraw.Draw(im)
+        d.rectangle([px - 10, py - 10, px + 10, py + 10], fill=(40, 220, 240))
+        d.rectangle([px - 4, py - 4, px + 4, py + 4], fill=(250, 240, 60))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=90)
+        return buf.getvalue(), im
+
+    rec = []
+    views = []
+    for i in range(30):
+        t = 1.0 + 0.2 * i
+        _, im = _frame_im(60 + i * 4, 100)
+        rec.append((t, oc.ctl_view(im).astype(np.uint8), "hold ArrowRight"))
+        views.append((t, look_view(im)))
+
+    lk = Looks()
+    for t, v in views[:3]:
+        lk.update(v, t)
+    snap = lk.snapshot()
+    lk.learn("player", snap, (200, 500, 60, 100))
+
+    # 1) Sandboxed analyze: helpers work and unsafe AST is rejected
+    out_ok = run_analyze(
+        "print('n=', n)\n"
+        "print('col=', colours(-1)[:40])\n"
+        "print('b=', len(blobs((40, 220, 240), tol=40)))\n"
+        "print('m=', len(moving(-1, tol=20)))\n"
+        "print('tr=', len(track('player')))\n",
+        rec,
+        views,
+        lk,
+        safe_builtins=oc._SAFE_BUILTINS,
+        bad_names=oc._BAD_NAMES,
+        bad_nodes=oc._BAD_NODES,
+        math_names=oc._MATH_NAMES,
+        limited_fn=oc._limited,
+        ctl_file=oc._CTL_FILE,
+        ctl_blobs_fn=oc.ctl_blobs,
+        ctl_palette_fn=oc.ctl_palette,
+        ctl_motion_mask_fn=oc.ctl_motion_mask,
+    )
+    assert "n= 30" in out_ok and "b=" in out_ok and "tr= 30" in out_ok
+    out_imp = run_analyze(
+        "import os\nprint(1)",
+        rec,
+        views,
+        lk,
+        safe_builtins=oc._SAFE_BUILTINS,
+        bad_names=oc._BAD_NAMES,
+        bad_nodes=oc._BAD_NODES,
+        math_names=oc._MATH_NAMES,
+        limited_fn=oc._limited,
+        ctl_file=oc._CTL_FILE,
+        ctl_blobs_fn=oc.ctl_blobs,
+        ctl_palette_fn=oc.ctl_palette,
+        ctl_motion_mask_fn=oc.ctl_motion_mask,
+    )
+    assert "Import" in out_imp and "not allowed" in out_imp
+    out_priv = run_analyze(
+        "print(np.__name__)",
+        rec,
+        views,
+        lk,
+        safe_builtins=oc._SAFE_BUILTINS,
+        bad_names=oc._BAD_NAMES,
+        bad_nodes=oc._BAD_NODES,
+        math_names=oc._MATH_NAMES,
+        limited_fn=oc._limited,
+        ctl_file=oc._CTL_FILE,
+        ctl_blobs_fn=oc.ctl_blobs,
+        ctl_palette_fn=oc.ctl_palette,
+        ctl_motion_mask_fn=oc.ctl_motion_mask,
+    )
+    assert "not allowed" in out_priv
+
+    # 2) Replay: active controller passes, idle/error controllers are rejected
+    good_code = (
+        "def control(s):\n"
+        "    p = s.see('player')\n"
+        "    return 'hold ArrowRight' if (p and p.x < 900) else 'hold ArrowLeft'\n"
+    )
+    ok_good, rep_good, _, fn_good = replay_controller(
+        good_code,
+        rec,
+        views,
+        lk,
+        ctl_source_fn=oc.ctl_source,
+        ctl_compile_fn=oc.ctl_compile,
+        controller_cls=oc.Controller,
+        tracker_cls=oc.CtlTracker,
+        parse_program_fn=oc.parse_program,
+    )
+    assert ok_good and fn_good is not None and "PASS:" in rep_good
+
+    ok_idle, rep_idle, _, _ = replay_controller(
+        "def control(s):\n    return ''\n",
+        rec,
+        views,
+        lk,
+        ctl_source_fn=oc.ctl_source,
+        ctl_compile_fn=oc.ctl_compile,
+        controller_cls=oc.Controller,
+        tracker_cls=oc.CtlTracker,
+        parse_program_fn=oc.parse_program,
+    )
+    assert not ok_idle and "REJECTED" in rep_idle
+
+    ok_err, rep_err, _, _ = replay_controller(
+        "def control(s):\n    return 1 / 0\n",
+        rec,
+        views,
+        lk,
+        ctl_source_fn=oc.ctl_source,
+        ctl_compile_fn=oc.ctl_compile,
+        controller_cls=oc.Controller,
+        tracker_cls=oc.CtlTracker,
+        parse_program_fn=oc.parse_program,
+    )
+    assert not ok_err and "failing calls" in rep_err
+
+    # 3) Multi-turn run_lab_round: analyze -> OBJECTS + control -> SUBMIT
+    turns = iter([
+        ("```analyze\nprint('frames=', n)\n```", ""),
+        ("OBJECTS: hero 150 430 230 570\n```control\n" + good_code + "```", ""),
+        ("SUBMIT: verified active controller", ""),
+    ])
+    seen_feedback = []
+
+    def _fake_chat(url, model, messages):
+        if len(messages) > 2:
+            seen_feedback.append(messages[-1]["content"])
+        return next(turns)
+
+    engine_ops = {
+        "safe_builtins": oc._SAFE_BUILTINS,
+        "bad_names": oc._BAD_NAMES,
+        "bad_nodes": oc._BAD_NODES,
+        "math_names": oc._MATH_NAMES,
+        "limited_fn": oc._limited,
+        "ctl_file": oc._CTL_FILE,
+        "ctl_blobs_fn": oc.ctl_blobs,
+        "ctl_palette_fn": oc.ctl_palette,
+        "ctl_motion_mask_fn": oc.ctl_motion_mask,
+        "ctl_source_fn": oc.ctl_source,
+        "ctl_compile_fn": oc.ctl_compile,
+        "controller_cls": oc.Controller,
+        "tracker_cls": oc.CtlTracker,
+        "parse_program_fn": oc.parse_program,
+    }
+    res = run_lab_round(
+        epoch=3,
+        started_t=10.0,
+        url="http://127.0.0.1:0",
+        model="mock",
+        brief_text="test brief",
+        images_data_urls=[],
+        rec=rec,
+        views=views,
+        lk_src=lk,
+        look_snap=snap,
+        engine_ops=engine_ops,
+        chat_fn=_fake_chat,
+    )
+    assert res is not None and res.ok and res.epoch == 3 and "hero" in res.boxes
+    assert any("frames= 30" in fb for fb in seen_feedback)
+    assert any("PASS:" in fb for fb in seen_feedback)
+
+    # 4) QwenAgent installs matching-epoch LabResult and ignores wrong-epoch / stale ones
+    monkeypatch.setenv("GGA_LOOKS", "1")
+    monkeypatch.setenv("GGA_LAB", "1")
+    monkeypatch.setenv("GGA_LAB_STALL_S", "10.0")
+    monkeypatch.setattr(oc.MANAGER, "ready", lambda: True)
+    monkeypatch.setattr(oc.MANAGER, "coach_ready", lambda: False)
+    monkeypatch.setattr(oc.MANAGER, "generate", lambda *a, **k: "wait 100")
+
+    ag = oc.QwenAgent()
+    tools = _tools()
+    jpg, _ = _frame_im(100, 100)
+    ag._step(_obs(12.0, jpg), tools)
+    ep0 = ag.lab_epoch
+    assert ep0 == 1
+
+    # Wrong epoch result must be ignored
+    f_bad = Future()
+    f_bad.set_result(LabResult(epoch=99, started_t=12.0, src=good_code, fn=fn_good, boxes={}, report="ok", turns=2, ok=True))
+    ag.lab_future = f_bad
+    ag._step(_obs(12.5, jpg), tools)
+    assert ag.ctl is None
+
+    # Stale result must be ignored
+    f_stale = Future()
+    f_stale.set_result(LabResult(epoch=ep0, started_t=0.0, src=good_code, fn=fn_good, boxes={}, report="ok", turns=2, ok=True))
+    ag.lab_future = f_stale
+    ag._step(_obs(100.0, jpg), tools)
+    assert ag.ctl is None
+
+    # Fresh matching-epoch result installs cleanly (box matches sprite at 100,100 in 320x200 -> 312,500)
+    f_good = Future()
+    f_good.set_result(LabResult(epoch=ag.lab_epoch, started_t=99.0, src=good_code, fn=fn_good, boxes={"hero": (312.0, 500.0, 64, 100)}, report="PASS", turns=2, ok=True))
+    ag.lab_future = f_good
+    ag.lab_look_snap = ag.looks.snapshot()
+    ag._step(_obs(100.5, jpg), tools)
+    assert ag.ctl is not None and ag.ctl.src == good_code and ag.lab_ctl_set_t == 100.5
+    assert "hero" in ag.looks.items
+
+
+
 
 
 
