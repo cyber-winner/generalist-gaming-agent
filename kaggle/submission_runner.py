@@ -462,6 +462,8 @@ def _maybe_start_sglang_pennyroyal() -> tuple[subprocess.Popen | None, Path | No
         wheelhouse_dir = wheelhouse_dir.parent
     flash_cfg = _find_first(
         [
+            INPUT_ROOT / "models/dfranzen/albucino-qwen3.8-flash-next-w4a16-fp8ple/transformers/default/1/model.safetensors.index.json",
+            INPUT_ROOT / "models/dfranzen/albucino-qwen3.8-flash-next-w4a16-fp8ple/Transformers/default/1/model.safetensors.index.json",
             INPUT_ROOT / "models/dfranzen/intel-qwen3.8-flash-next-w4a16-autoround/transformers/default/1/model.safetensors.index.json",
             INPUT_ROOT / "models/dfranzen/intel-qwen3.8-flash-next-w4a16-autoround/Transformers/default/1/model.safetensors.index.json",
         ],

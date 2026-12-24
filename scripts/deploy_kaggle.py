@@ -109,6 +109,11 @@ def _build_kernel_metadata(base_meta: dict, slot: str, dataset_id: str, title: s
                 "mikedan7/qwen3-8-27b-fp8-official/PyTorch/hf-fp8/1",
                 "limamateus/qwen3-5-4b/PyTorch/default/1",
             ]
+    elif vlm == "qwen_fp8ple":
+        kmeta["model_sources"] = [
+            "dfranzen/albucino-qwen3.8-flash-next-w4a16-fp8ple/Transformers/default/1",
+            "dfranzen/albucino-qwen3-8-flash-next-drafter/Transformers/default/1",
+        ]
     kmeta["dataset_sources"] = ds_sources
     return kmeta
 
@@ -234,7 +239,7 @@ def pull_output(args: argparse.Namespace) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--slot", choices=sorted(SLOTS), default="a", help="Concurrent Kaggle runner slot (default: a)")
-    ap.add_argument("--vlm", choices=("qwen", "nemotron", "dual"), default="qwen", help="VLM model profile to attach on push-kernel")
+    ap.add_argument("--vlm", choices=("qwen", "qwen_fp8ple", "nemotron", "dual"), default="qwen", help="VLM model profile to attach on push-kernel")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_sync = sub.add_parser("sync-code", help="Upload src/ to private Kaggle dataset")
