@@ -22,6 +22,21 @@ except ImportError:
     from flight import FlightMemory as _FlightMemory, flight_controls as _flight_controls, flight_enabled as _flight_enabled
 
 try:
+    from .wayfinder import (
+        Wayfinder as _Wayfinder,
+        navigable as _wf_navigable,
+        played_direction as _wf_played_direction,
+        wayfinder_enabled as _wf_enabled,
+    )
+except ImportError:
+    from wayfinder import (
+        Wayfinder as _Wayfinder,
+        navigable as _wf_navigable,
+        played_direction as _wf_played_direction,
+        wayfinder_enabled as _wf_enabled,
+    )
+
+try:
     from .lab import (
         BackgroundLab as _BackgroundLab,
         LAB_GAP_S as _LAB_GAP_S,
@@ -1451,6 +1466,8 @@ MENU_SCREEN_RE = re.compile(r'title|main menu|start menu|pause menu|game menu|di
                             r'you win|dialog|pop-?up|modal|enter (your )?name|loading', re.I)
 LIVE_SCREEN_RE = re.compile(r'already\s+(?:passed|started|in play|left|exited)|just\s+started|'
                             r'restarted\s+after|game\s+restarted|previous\s+run|'
+                            r'game\s+resumed|resumed\s+(?:earlier|play)|score\s+(?:climbed|rose|increased)|'
+                            r'back\s+in\s+(?:play|game|action)|now\s+playing|currently\s+playing|'
                             r'actively\s+(?:playing|running)|live\s+game|in\s+progress|gameplay\s+running|'
                             r'no longer\s+(?:on|in)\b|not a menu|left the menu|'
                             r'fading\s+out|disappear(?:ed|ing)?|cleared|gone', re.I)
@@ -2239,6 +2256,14 @@ class QwenAgent:
         self.flight_checked = False
         self.flight_cmd = None
         self.flying = False
+        self.walk = None
+        self.walk_checked = False
+        self.walk_key = None
+        self.walk_live = False
+        self.walk_timeout = 0.0
+        self.walk_cells = deque(maxlen=13)
+        self.last_program = ()
+        self.last_frame_idx = None
 
     # -- public interface ------------------------------------------------------------------------------
     def step(self, obs, tools):
@@ -2371,6 +2396,44 @@ class QwenAgent:
             if f_live != self.flying:
                 self.flying = f_live
                 _tlog(f't={el:.1f}s FLIGHT {"on" if f_live else "off"} ship={self.flight.stats.get("ship")}')
+
+        self.walk_key = None
+        cur_frame_idx = getattr(obs, 'frame', None)
+        cur_program = getattr(obs, 'program', None) or ()
+        if _wf_enabled() and not self.walk_checked:
+            self.walk_checked = True
+            if _wf_navigable(info):
+                self.walk = _Wayfinder()
+                _tlog(f't={el:.1f}s WF_CAND')
+        if _wf_enabled() and self.walk is not None:
+            if scene_delta > BIG_CHANGE:
+                self.walk_live = False
+                self.walk_cells.clear()
+                self.walk_timeout = 0.0
+            wf_dir = None if refused else _wf_played_direction(self.last_program, self.last_frame_idx, cur_frame_idx)
+            try:
+                wf_cmd = self.walk.step(frame, el, wf_dir or (0, 0))
+            except Exception as e:
+                print('wayfinder error:', repr(e)[:120])
+                wf_cmd = None
+            if self.walk.confidence >= 2 and self.walk.where:
+                self.walk_cells.append(self.walk.cell)
+                if len(self.walk_cells) == self.walk_cells.maxlen and len(set(self.walk_cells)) < 4:
+                    self.walk_timeout = el + 6.0
+                    self.walk_cells.clear()
+                    _tlog(f't={el:.1f}s WF_LOOP')
+            if refused or self.walk.bumps > self.walk.moves + 7:
+                self.walk_timeout = el + 5.0
+            if self.walk.confidence < 2 and self.walk.probes > 6:
+                wf_cmd = None
+            if el >= self.walk_timeout:
+                self.walk_key = wf_cmd
+            wf_live = bool(self.walk_key and self.walk.confidence >= 2)
+            if wf_live != self.walk_live:
+                self.walk_live = wf_live
+                _tlog(f't={el:.1f}s WF {"on" if wf_live else "off"} pitch={self.walk.pitch}')
+        self.last_program = cur_program
+        self.last_frame_idx = cur_frame_idx
 
         if not MANAGER.ready():   # model server still loading or restarting: cheap probes, no model
             self.mode = 'no-model'
@@ -2532,6 +2595,14 @@ class QwenAgent:
             if f_ops:
                 self.mode = 'flight'
                 return self._send(f_ops, W, H, el, skey), 0.0
+
+        # Tile-grid navigator (GGA_WAYFINDER=1) when no Coach controller owns the frame.
+        if (_wf_enabled() and self.walk_key and not self.turn_hold
+                and not (self.ctl is not None and self.ctl.on) and not coach_reads_menu(self.notes)):
+            w_ops = parse_program('tap ' + self.walk_key)
+            if w_ops:
+                self.mode = 'route' if self.walk_live else 'test-step'
+                return self._send(w_ops, W, H, el, skey), 0.0
 
         # Let the timed part of the running program finish: a reply now would cut it (the model plans
         # "move, then jump"; without this only the first ~0.4 s of every program ever ran).
@@ -3231,6 +3302,8 @@ class QwenAgent:
                 parts.append(fb)
         if _flight_enabled() and self.flying:
             parts.append('A fast pilot is steering and firing. It follows gaps on each fresh picture. Check the aim and visible score. Report any menu or game over in SCREEN.')
+        if _wf_enabled() and self.walk_live:
+            parts.append('A grid navigator is stepping across tiles toward unvisited cells. Check the actual objective; use MODE: turns with a specific click if you need to intervene.')
         return '\n'.join(parts)
 
     @staticmethod

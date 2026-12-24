@@ -1902,6 +1902,53 @@ def test_v138_flight_pilot_vertical_and_horizontal(monkeypatch):
     assert fm_h.stats["ship"] is not None
 
 
+def test_v139_live_screen_resume_and_wayfinder():
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from gga_agent import core_engine as oc
+    from gga_agent.wayfinder import Wayfinder, grid_pitch, navigable, played_direction
+
+    # 1) LIVE_SCREEN_RE prevents false menu hijack on past-pause resume notes
+    assert not oc.coach_reads_menu("SCREEN: Game resumed earlier (score climbed 145->467) after paused text.")
+    assert not oc.coach_reads_menu("SCREEN: Back in action, title overlay gone.")
+    assert oc.coach_reads_menu("SCREEN: Pause menu waiting for Space.")
+
+    # 2) Wayfinder classifier & receipt direction attribution
+    assert navigable({"description": "Navigate a tile maze to collect gems.", "controls": "Tap Arrow keys to step one tile."})
+    assert not navigable({"description": "First-person dungeon maze.", "controls": "Arrow keys turn 90 deg and step forward."})
+    assert not navigable({"description": "Action shooter.", "controls": "Arrow keys move, Space shoot."})
+    assert played_direction([{"start_frame": 10, "end_frame": 14, "keys": ["ArrowRight"]}], 10, 14) == (1, 0)
+    assert played_direction([{"start_frame": 10, "end_frame": 14, "keys": ["ArrowLeft", "ArrowUp"]}], 10, 14) is None
+
+    # 3) FFT grid pitch detection on a 32px checkerboard grid
+    pitch = 32
+    arr = np.full((256, 256, 3), 24, dtype=np.uint8)
+    for y in range(0, 256, pitch):
+        arr[y : y + 2, :] = 120
+    for x in range(0, 256, pitch):
+        arr[:, x : x + 2] = 120
+    est = grid_pitch(arr)
+    assert est is not None and abs(est - pitch) <= 3
+
+    # 4) Wayfinder identifies moving sprite and steps toward unvisited cell
+    def _grid_im(cx, cy):
+        im = Image.fromarray(arr.copy())
+        d = ImageDraw.Draw(im)
+        px, py = cx * pitch + pitch // 2, cy * pitch + pitch // 2
+        d.ellipse([px - 9, py - 9, px + 9, py + 9], fill=(240, 200, 50))
+        return im
+
+    wf = Wayfinder()
+    assert wf.step(_grid_im(3, 3), 1.0, (0, 0)) is not None
+    assert wf.pitch is not None and abs(wf.pitch - pitch) <= 3
+    wf.step(_grid_im(4, 3), 1.3, (1, 0))
+    assert wf.pattern is not None and wf.confidence == 1
+    cmd = wf.step(_grid_im(5, 3), 1.6, (1, 0))
+    assert cmd in ("ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown")
+    assert wf.confidence >= 2
+
+
+
 
 
 
