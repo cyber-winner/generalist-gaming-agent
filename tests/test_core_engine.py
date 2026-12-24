@@ -1459,6 +1459,99 @@ def test_v133_fresh_coach_act_breaks_live_actor_loop_once(monkeypatch):
     assert ag.mode == "act"
 
 
+def test_v134_looks_tracking_and_controller_integration(monkeypatch):
+    import io
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from gga_agent import core_engine as oc
+    from gga_agent.looks import look_names, look_view, looks_prompt
+
+    # 1) Prompt stays untouched when GGA_LOOKS=0; injects OBJECTS / s.see / s.all when enabled
+    assert "s.see('player')" not in oc.SYSTEM_PLAN
+    lp = looks_prompt(oc.SYSTEM_PLAN)
+    assert "s.see('player')" in lp and "s.all('enemy')" in lp and "\nOBJECTS:" in lp
+
+    # 2) Box parser handles corners, brackets, and multiple entries
+    parsed = look_names("player 590 640 650 700; enemy [300, 180, 340, 230]")
+    assert parsed["player"] == (620.0, 670.0, 60, 60)
+    assert parsed["enemy"] == (320.0, 205.0, 40, 50)
+
+    def _make_scene(px, py, foes):
+        im = Image.new("RGB", (320, 200), (24, 30, 46))
+        d = ImageDraw.Draw(im)
+        # Distinctive two-tone player sprite
+        d.rectangle([px - 10, py - 10, px + 10, py + 10], fill=(40, 210, 240))
+        d.rectangle([px - 4, py - 4, px + 4, py + 4], fill=(250, 240, 60))
+        for fx, fy in foes:
+            d.ellipse([fx - 8, fy - 8, fx + 8, fy + 8], fill=(230, 50, 60))
+            d.rectangle([fx - 2, fy - 2, fx + 2, fy + 2], fill=(255, 220, 220))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=92)
+        return buf.getvalue(), im
+
+    # 3) End-to-end QwenAgent + Controller with GGA_LOOKS=1
+    monkeypatch.setenv("GGA_LOOKS", "1")
+    ag = oc.QwenAgent()
+    tools = _tools()
+    f0_jpg, f0_im = _make_scene(100, 100, [(220, 60), (250, 140)])
+    f1_jpg, _ = _make_scene(116, 100, [(204, 60), (250, 140)])
+    f2_jpg, _ = _make_scene(132, 100, [(188, 60), (250, 140)])
+
+    ag.looks.update(look_view(f0_im), 1.0)
+    ag.look_req = ag.looks.snapshot()
+    ag.last_elapsed = 1.0
+    # Box on 0-999 grid for player at (100,100) in 320x200 => (312, 500), foe1 at (220,60) => (688, 300)
+    ag._look_advice("OBJECTS: player 278 445 347 555; enemy 659 255 716 345\nCODE: none")
+    assert "player" in ag.looks.items and "enemy" in ag.looks.items
+
+    # Track across two motion steps and verify s.see(), s.all(), and velocity-aware s.lead()
+    ag.looks.update(look_view(Image.open(io.BytesIO(f1_jpg))), 1.2)
+    p1 = ag.looks.get("player")
+    assert p1 and abs(p1[0][0] - 362) <= 25 and abs(p1[0][1] - 500) <= 25
+    ag.looks.update(look_view(Image.open(io.BytesIO(f2_jpg))), 1.4)
+    all_foes = ag.looks.get("enemy", every=True)
+    assert len(all_foes) == 2
+
+    state = oc.CtlState(oc.ctl_view(Image.open(io.BytesIO(f2_jpg))), oc.ctl_view(Image.open(io.BytesIO(f1_jpg))), {}, 1.4, 3, "", ag.ctl_track)
+    player_blob = state.see("player")
+    assert player_blob is not None and abs(player_blob.x - 412) <= 30
+    assert player_blob._vel[0] > 50
+    lead_pt = state.lead(player_blob, 0.2)
+    assert lead_pt.x > player_blob.x
+
+    # Unknown name raises clear KeyError referencing OBJECTS
+    try:
+        state.see("missing_item")
+        raise AssertionError("expected KeyError")
+    except KeyError as e:
+        assert "OBJECTS" in str(e)
+
+    # Compile and execute controller using s.see() + s.all() + s.lead()
+    src = (
+        "def control(s):\n"
+        "    p = s.see('player')\n"
+        "    foes = s.all('enemy')\n"
+        "    if not p or not foes:\n"
+        "        return 'wait 100'\n"
+        "    f = s.nearest(foes, p.x, p.y)\n"
+        "    lx, ly = s.lead(f, 0.2)\n"
+        "    return f'hold Space+Mouse {int(lx)} {int(ly)}'\n"
+    )
+    fn, err = oc.ctl_compile(src)
+    assert err == "" and fn is not None
+    cmd = fn(state)
+    assert cmd.startswith("hold Space+Mouse ")
+
+    # Scene change clears stale position while keeping learned appearance
+    ag.looks.on_scene_change()
+    assert ag.looks.pos == {} and "player" in ag.looks.items
+    f_jump_jpg, _ = _make_scene(260, 150, [(60, 50)])
+    ag.looks.update(look_view(Image.open(io.BytesIO(f_jump_jpg))), 2.0)
+    pj = ag.looks.get("player")
+    assert pj and abs(pj[0][0] - 812) <= 35 and abs(pj[0][1] - 750) <= 35
+
+
+
 
 
 

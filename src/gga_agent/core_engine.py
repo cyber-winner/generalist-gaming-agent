@@ -6,6 +6,14 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+try:
+    from .looks import Looks as _Looks, look_names as _look_names, look_view as _look_view, looks_prompt as _looks_prompt
+except ImportError:
+    from looks import Looks as _Looks, look_names as _look_names, look_view as _look_view, looks_prompt as _looks_prompt
+
+def _looks_enabled():
+    return os.environ.get("GGA_LOOKS", "0").strip().lower() in ("1", "true", "yes", "on")
+
 _O1_DIR = str(Path(__file__).resolve().parent / "o1")
 if _O1_DIR not in sys.path:
     sys.path.insert(0, _O1_DIR)
@@ -503,7 +511,7 @@ _BAD_NODES = (_ast.Import, _ast.ImportFrom, _ast.AsyncFunctionDef, _ast.Await, _
               _ast.YieldFrom, _ast.Global, _ast.Nonlocal, _ast.ClassDef, _ast.With, _ast.AsyncWith, _ast.AsyncFor)
 _MATH_NAMES = {k: getattr(_math, k) for k in dir(_math) if not k.startswith('_')}
 _IMPORT_OK = _re.compile(r'^\s*(import\s+(math|random)(\s+as\s+\w+)?|from\s+(math|random)\s+import\s+[\w\s,*]+)\s*$')
-_FIELD = _re.compile(r'^\s*\**\s*(SCREEN|SCORE|LEARNED|PLAN|MODE|ACT|CODE)\s*\**\s*:', _re.I)
+_FIELD = _re.compile(r'^\s*\**\s*(SCREEN|SCORE|LEARNED|PLAN|MODE|ACT|OBJECTS|CODE)\s*\**\s*:', _re.I)
 _CTL_FILE = '<controller>'
 
 
@@ -515,13 +523,16 @@ def _make_point(x, y, w=1, h=1):
 
 class Blob:
     """A connected patch of pixels; x, y = centre, w, h = size, x0..y1 = box, all on the 0-999 grid; n = pixels."""
-    __slots__ = ('x', 'y', 'w', 'h', 'n', 'x0', 'y0', 'x1', 'y1', 'r', 'g', 'b', 'static')
+    __slots__ = ('x', 'y', 'w', 'h', 'n', 'x0', 'y0', 'x1', 'y1', 'r', 'g', 'b', 'static', 'score', '_vel', 'name')
 
     def __init__(self, x, y, w, h, n, x0, y0, x1, y1, r=0, g=0, b=0, static=False):
         self.x, self.y, self.w, self.h, self.n = x, y, w, h, n
         self.x0, self.y0, self.x1, self.y1 = x0, y0, x1, y1
         self.r, self.g, self.b = r, g, b                # mean colour
         self.static = static                            # unchanged for CTL_STATIC_S (HUD, text, walls)
+        self.score = 1.0
+        self._vel = (0.0, 0.0)
+        self.name = ''
 
     @property
     def rgb(self):
@@ -1045,6 +1056,7 @@ class CtlState:
         self.W = self.H = 1000
         self.seen = {}                                # query -> blobs it found in this call (trace)
         self._tracker = tracker if tracker is not None and tracker.view is cur else None
+        self._looks = getattr(tracker, 'looks', None) if tracker is not None else None
         self._static = self._tracker.static_mask() if self._tracker is not None else None
         sh = self._tracker.shift if self._tracker is not None else (0.0, 0.0, 0.0)
         self.shift = (int(round(sh[0])), int(round(sh[1]))) if sh[2] >= CTL_SHIFT_MIN else (0, 0)   # camera moved
@@ -1106,6 +1118,38 @@ class CtlState:
         p = self._xy(x) if y is None else (float(x), float(y))
         blobs = [b for b in (blobs or []) if isinstance(b, Blob)]
         return min(blobs, key=lambda b: (b.x - p[0]) ** 2 + (b.y - p[1]) ** 2) if blobs else None
+
+    def _look_blobs(self, name, every):
+        key_name = str(name).strip().lower().replace(' ', '_')
+        if self._looks is None or key_name not in self._looks.items:
+            if self._looks is not None and len(self.seen) < 12:
+                self.seen[('see', key_name)] = []
+            raise KeyError(f"no object named '{name}': give its box in the OBJECTS line")
+        raw = self._looks.get(key_name, every=every)
+        lk = self._looks.items[key_name]
+        r, g, b = lk.rgb
+        blobs = []
+        for gx, gy, gw, gh, sc, (vx, vy) in raw:
+            bl = Blob(gx, gy, gw, gh, max(1, gw * gh),
+                      max(0, gx - gw // 2), max(0, gy - gh // 2),
+                      min(999, gx + gw // 2), min(999, gy + gh // 2),
+                      r=r, g=g, b=b, static=False)
+            bl.score = sc
+            bl._vel = (vx, vy)
+            bl.name = key_name
+            blobs.append(bl)
+        if len(self.seen) < 12:
+            self.seen[('all' if every else 'see', key_name)] = blobs
+        return blobs
+
+    def see(self, name):
+        """Return the best match (Blob) for a named object from OBJECTS:, or None."""
+        found = self._look_blobs(name, False)
+        return found[0] if found else None
+
+    def all(self, name):
+        """Return all matches (list[Blob]) for a named object from OBJECTS:, best first."""
+        return self._look_blobs(name, True)
 
     def lead(self, blob, seconds=0.2):
         return lead(self, blob, seconds)
@@ -1250,6 +1294,13 @@ def lead(state, blob, seconds=0.2):
     if isinstance(blob, (list, tuple)) and blob and isinstance(blob[0], Blob):
         blob = blob[0]
     point = state._xy(blob)
+    dt = min(0.45, max(0.0, float(seconds)))
+    if isinstance(blob, Blob) and getattr(blob, '_vel', None):
+        vx, vy = blob._vel
+        if vx != 0.0 or vy != 0.0:
+            px = int(_clamp(round(point[0] + _clamp(dt * vx, -100, 100)), 0, 999))
+            py = int(_clamp(round(point[1] + _clamp(dt * vy, -100, 100)), 0, 999))
+            return _make_point(px, py)
     tracker = state._tracker
     if not tracker or not isinstance(blob, Blob):
         return _make_point(point[0], point[1])
@@ -1258,7 +1309,6 @@ def lead(state, blob, seconds=0.2):
                and abs(tr['x'] - blob.x) + abs(tr['y'] - blob.y) <= 14]
     if len(matches) != 1 or not matches[0].get('velocity'):
         return _make_point(point[0], point[1])
-    dt = min(0.45, max(0.0, float(seconds)))
     px, py = (int(_clamp(round(q + _clamp(dt * v, -100, 100)), 0, 999))
               for q, v in zip(point, matches[0]['velocity']))
     return _make_point(px, py)
@@ -2131,6 +2181,9 @@ class QwenAgent:
         self.ctl_note = ''                  # why the last controller was rejected or dropped (told to the coach)
         self.ctl_events = []                # start / stop / reject events (diagnostic logs)
         self.ctl_track = CtlTracker()       # objects of the game area: the player (s.me()), static pixels
+        self.looks = _Looks()               # appearance-based named object tracker (GGA_LOOKS=1)
+        self.ctl_track.looks = self.looks
+        self.look_req = None
         self.ctl_vnow = None                # controller view of this observation (the tracker's)
         self.ctl_samples = deque(maxlen=3)  # recent views for compile-time controller dry-run
 
@@ -2214,6 +2267,8 @@ class QwenAgent:
             self.coach_act_fresh = False
             self.coach_menu_t = None
             self.coach_menu_tries = 0
+            if _looks_enabled():
+                self.looks.on_scene_change()
             if self.frames and self.steps > 2:
                 self.big_before = (self.frames[-1][0], self.frames[-1][1], el)   # the screen just before a scene change
         self.frames.append((el, obs.image))
@@ -2222,6 +2277,8 @@ class QwenAgent:
             self.ctl_vnow = ctl_view(frame, self.fbox)
             self.ctl_samples.append((el, self.ctl_vnow))
             self.ctl_track.update(self.ctl_vnow, el, held, scene_change=scene_delta > BIG_CHANGE)
+            if _looks_enabled():
+                self.looks.update(_look_view(frame, self.fbox), el)
         except Exception as e:
             print('ctl tracker error:', repr(e)[:160])
             self.ctl_vnow = None
@@ -2596,7 +2653,9 @@ class QwenAgent:
             budget = min(COACH_THINK, turn1_think)
         else:
             budget = None
-        return (SYSTEM_PLAN, [im for _, im in imgs], '\n'.join(text), 'SCREEN:', T('PLAN_MAX_TOKENS'), 'plan',
+        self.look_req = self.looks.snapshot() if _looks_enabled() else None
+        sys_plan = _looks_prompt(SYSTEM_PLAN) if _looks_enabled() else SYSTEM_PLAN
+        return (sys_plan, [im for _, im in imgs], '\n'.join(text), 'SCREEN:', T('PLAN_MAX_TOKENS'), 'plan',
                 budget, self.convo)
 
     def _turn_advice(self, fields):
@@ -2689,6 +2748,8 @@ class QwenAgent:
             if asked_t is not None:
                 self.notes_asked_t = float(asked_t)
         if allow_actions:
+            if _looks_enabled():
+                self._look_advice(out)
             c_act_ops = (parse_program('ACT: ' + fields['ACT']) or None) if fields.get('ACT') else None
             self.coach_act_ops = c_act_ops
             self.coach_act = fmt_program(c_act_ops)[:160] if c_act_ops else ''
@@ -2711,6 +2772,23 @@ class QwenAgent:
         sc = fields.get('SCORE', '').strip()
         if sc and sc != '?':
             self.scores.append((el, sc[:24]))
+
+    def _look_advice(self, out):
+        """Parse the Coach's OBJECTS field and update appearance models against the snapshot it saw."""
+        m = re.search(
+            r'(?im)^[ \t*#]*OBJECTS[ \t*]*:(.*(?:\n(?![ \t*#]*(?:SCREEN|SCORE|LEARNED|REFLECT|PLAN|MODE|ACT|CODE)[ \t*]*:|\s*```|\s*def ).*){0,8})',
+            out,
+        )
+        if not m or self.look_req is None:
+            return
+        for name, box in list(_look_names(m.group(1)).items())[:8]:
+            try:
+                res = self.looks.learn(name, self.look_req, box)
+                self.ctl_events.append(f'object {self.last_elapsed:.1f}s {name}: {res}')
+                if res in ('new', 'moved'):
+                    _tlog(f't={self.last_elapsed:.1f}s LOOK {name}={res}')
+            except Exception as e:
+                print('look error:', repr(e)[:160])
 
     # -- coach-written controllers (variant C) ---------------------------------------------------------
     def _ctl_step(self, frame, el, delta, refused, W, H, skey):
@@ -2864,6 +2942,13 @@ class QwenAgent:
                          '0-999 grid; static = unchanged for 5 s):\n' + ctl_palette(cur, prev, tracker=tr))
         except Exception as e:
             print('ctl palette error:', repr(e)[:160])
+        if _looks_enabled() and (self.looks.items or self.looks.said) and self.looks.view is not None:
+            try:
+                desc = self.looks.describe()
+                if desc:
+                    parts.append('OBJECTS you named:\n' + desc)
+            except Exception as e:
+                print('look describe error:', repr(e)[:160])
         if self.ctl is not None:
             parts.append('CONTROLLER: ' + self.ctl.status(el) + '\n' + self.ctl.src)
         else:
