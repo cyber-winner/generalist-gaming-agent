@@ -92,6 +92,7 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v137b` (`GGA_LOOKS=1, GGA_FORECAST=1, GGA_LAB=1` **Lab v2**, `FP8PLE, reqs=3`) | `0.4300` (`0.3883` norm, **`20/24`** / `19/24` norm) | `0.3759` (`13/14`) | `0.5056` (`7/10`) | Ready (`v54`, `LAB_START=14, LAB_DONE=0, LAB_ERR=0, LOOK=27, load=230s, 402s ready!`) |
 | `v138a` (`GGA_LOOKS=1, GGA_FLIGHT=1, GGA_FORECAST=1`, `FP8PLE, reqs=2`) | `0.4415` (`0.4268` norm, **`20/24`** / `19/24` norm) | `0.3557` (`12/14`) | **`0.5617`** (`8/10`) | Ready (`v116`, `FLIGHT=0/FORECAST=0 in 30s, LOOK=22, CTL_REJECT=0, load=92s, 257s ready!`) |
 | `v139a` (`GGA_LOOKS=1, GGA_FLIGHT=1, GGA_WAYFINDER=1, GGA_FORECAST=1` + `LIVE_SCREEN_RE`, `FP8PLE`) | `0.4024` (`0.3607` norm, `18/24` / `17/24` norm) | `0.4228` (`12/14`) | `0.3738` (`6/10`) | Ready (`v117`, **`load=59.5s, 224s ready!`**, `Shooter=0.337, cm=0, LOOK=26, 0 errs`) |
+| `v140a` (**Full stack**: `LOOKS+FLIGHT+WF+FORECAST+LAB v2`, `FP8PLE, reqs=3`) | `0.3822` (`0.3675` norm, **`20/24`** / `19/24` norm) | `0.3249` (`12/14`) | `0.4625` (`8/10`) | Ready (`v118`, `LAB_START=21, LOOK=23, CTL_REJECT=0, 0 errs, load=102s, 274s ready, 6.54GB free`) |
 
 ---
 

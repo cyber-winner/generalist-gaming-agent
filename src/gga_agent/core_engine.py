@@ -1598,8 +1598,9 @@ SYSTEM_PLAN = SYSTEM_PLAN + _TB_TIP
 # ---- key normalisation -------------------------------------------------------------------------------
 _ALIAS = {
     'space': 'Space', 'spacebar': 'Space', 'enter': 'Enter', 'return': 'Enter', 'esc': 'Escape',
-    'escape': 'Escape', 'tab': 'Tab', 'shift': 'Shift', 'shiftleft': 'Shift', 'lshift': 'Shift',
-    'ctrl': 'Control', 'control': 'Control', 'controlleft': 'Control', 'alt': 'Alt', 'backspace': 'Backspace',
+    'escape': 'Escape', 'tab': 'Tab', 'shift': 'Shift', 'shiftleft': 'Shift', 'leftshift': 'Shift', 'lshift': 'Shift', 'rightshift': 'Shift', 'rshift': 'Shift',
+    'ctrl': 'Control', 'control': 'Control', 'controlleft': 'Control', 'leftctrl': 'Control', 'leftcontrol': 'Control', 'lctrl': 'Control', 'rightctrl': 'Control', 'rightcontrol': 'Control', 'rctrl': 'Control',
+    'alt': 'Alt', 'leftalt': 'Alt', 'rightalt': 'Alt', 'lalt': 'Alt', 'ralt': 'Alt', 'backspace': 'Backspace',
     'delete': 'Delete', 'del': 'Delete', 'up': 'ArrowUp', 'arrowup': 'ArrowUp', 'uparrow': 'ArrowUp',
     'down': 'ArrowDown', 'arrowdown': 'ArrowDown', 'downarrow': 'ArrowDown', 'left': 'ArrowLeft',
     'arrowleft': 'ArrowLeft', 'leftarrow': 'ArrowLeft', 'right': 'ArrowRight', 'arrowright': 'ArrowRight',
@@ -1615,7 +1616,7 @@ def norm_key(tok):
     t = tok.strip().strip('"\'`.,:[]{}()')
     if not t:
         return None
-    low = t.lower()
+    low = re.sub(r'[\s_-]+', '', t.lower())
     if low in _ALIAS:
         k = _ALIAS[low]
     elif len(t) == 1:
@@ -1656,10 +1657,25 @@ def _pick_line(text):
     return text.splitlines()[0] if text.strip() else ''
 
 
+_KEY_PHRASE_RE = re.compile(
+    r'\b(left|right|up|down)\s+arrow\b|\barrow\s+(left|right|up|down)\b|'
+    r'\bpage\s+(up|down)\b|\bspace\s+bar\b|\b(?:left|l)\s+(shift|ctrl|control|alt)\b|'
+    r'\b(?:right|r)\s+(shift|ctrl|control|alt)\b',
+    re.I,
+)
+
+
+def _collapse_key_phrases(part):
+    """Collapse two-word key names ('Left Arrow', 'Left Shift', 'Page Up', 'Space Bar') before splitting."""
+    def _repl(m):
+        return re.sub(r'\s+', '', m.group(0))
+    return _KEY_PHRASE_RE.sub(_repl, part)
+
+
 def parse_program(text):
     ops = []
     for part in re.split(r'[;|]', _pick_line(text)):
-        toks = re.sub(r'[,()=]', ' ', part).split()
+        toks = re.sub(r'[,()=]', ' ', _collapse_key_phrases(part)).split()
         if not toks:
             continue
         verb = toks[0].lower().rstrip(':')

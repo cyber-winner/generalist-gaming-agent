@@ -1948,6 +1948,23 @@ def test_v139_live_screen_resume_and_wayfinder():
     assert wf.confidence >= 2
 
 
+def test_v141_multiword_key_phrases_and_aliases():
+    from gga_agent import core_engine as oc
+
+    ops = oc.parse_program("hold Left Arrow+A+Space 500")
+    assert len(ops) == 1 and ops[0]["keys"] == ["ArrowLeft", "a", "Space"] and ops[0]["ms"] == 500
+
+    ops2 = oc.parse_program("hold Left Shift+Right Arrow")
+    assert len(ops2) == 1 and ops2[0]["keys"] == ["Shift", "ArrowRight"]
+
+    ops3 = oc.parse_program("tap Page Up 2; tap Space Bar")
+    assert len(ops3) == 2 and ops3[0]["key"] == "PageUp" and ops3[0]["n"] == 2 and ops3[1]["key"] == "Space"
+
+    assert oc.norm_key("arrow_left") == "ArrowLeft"
+    assert oc.norm_key("space bar") == "Space"
+
+
+
 
 
 
