@@ -89,6 +89,7 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | **`v135b`** (`GGA_LOOKS=1, GGA_LAB=0`, **`albucino FP8PLE`**) | **`0.4902`** (`0.4902` norm, **`20/24` nz!**) | **`0.4725`** (`13/14`) | `0.5151` (`7/10`) | **Top LB Candidate (`v52`)** (`COACH=36, CTL_START=16, CTL_REJECT=0, LOOK=27, LOOK_ERR=0`) |
 | `v136a` (`GGA_LOOKS=1, GGA_FORECAST=1, GGA_LAB=1 stall=25s, reqs=3`, `FP8PLE`) | `0.3972` (`0.3771` norm, `19/24` / `18/24` norm) | `0.3409` (`11/14`) | `0.4759` (`8/10`) | Not submitted (`v115`, `LAB_START=17, LAB_INSTALL=0 in 30s, FORECAST=0, LOOK=16, 160 tok/s!, load=2132s`) |
 | `v136b` (`GGA_LOOKS=1, GGA_FORECAST=1, GGA_LAB=0`, `Intel AutoRound`) | `0.3790` (`0.3643` norm, `20/24` / `19/24` norm) | `0.3733` (`13/14`) | `0.3870` (`7/10`) | Not submitted (`v53`, `FORECAST=0 in 30s, LOOK=22, CTL_REJECT=1, sopwith=0.786, roads=1.0, load=1329s`) |
+| `v137b` (`GGA_LOOKS=1, GGA_FORECAST=1, GGA_LAB=1` **Lab v2**, `FP8PLE, reqs=3`) | `0.4300` (`0.3883` norm, **`20/24`** / `19/24` norm) | `0.3759` (`13/14`) | `0.5056` (`7/10`) | Ready (`v54`, `LAB_START=14, LAB_DONE=0, LAB_ERR=0, LOOK=27, load=230s, 402s ready!`) |
 
 ---
 
