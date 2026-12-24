@@ -53,7 +53,7 @@ Tools (write ONE fenced block per turn; you get up to 4 turns):
 1. Optional `OBJECTS: player x1 y1 x2 y2; enemy x1 y1 x2 y2` line (tight boxes on NOW image, 0-999 grid) to create/fix named objects for `s.see(name)` / `s.all(name)`.
 2. ```analyze
    # Sandbox vars: frames=[(t, img_256_uint8, cmd), ...], n=len(frames), np, math, random
-   # Helpers: colours(idx=-1), blobs(rgb, tol=30, idx=-1), moving(idx=-1, tol=24), track(name)
+   # Helpers: colours(idx=-1), blobs(rgb, tol=30, idx=-1), moving(idx=-1, tol=24), path(rgb, tol=30), track(name)
    # Always use print(...) to see results.
    ```
 3. ```control
@@ -66,6 +66,16 @@ Tools (write ONE fenced block per turn; you get up to 4 turns):
 
 Constraints: no imports, no while loops, no private attributes (`_`), keep controllers fast and concise.
 Return the whole input state every call (e.g. `hold ArrowRight+Space` or `hold Space+Mouse 500 300`)."""
+
+
+def build_lab_system_prompt(commands_doc: str = "", ctl_doc: str = "") -> str:
+    """Build SYSTEM_LAB enriched with the engine's exact command and CtlState API reference."""
+    parts = [SYSTEM_LAB]
+    if commands_doc:
+        parts.append("\n" + commands_doc.strip())
+    if ctl_doc:
+        parts.append("\nCONTROLLER API REFERENCE:\n" + ctl_doc.strip())
+    return "\n".join(parts)
 
 
 def lab_enabled() -> bool:
@@ -152,7 +162,21 @@ def _make_analyze_helpers(
             out.append((round(t, 1), g[0][0] if g else None, g[0][1] if g else None))
         return out
 
-    return {"colours": colours, "colors": colours, "blobs": blobs, "moving": moving, "track": track}
+    def path(rgb: tuple[int, int, int], tol: int = 30, min_n: int = 2) -> list[tuple[float, int | None, int | None, str]]:
+        """Track the largest blob of `rgb` across all recorded frames as [(t, x, y, cmd), ...]."""
+        target = np.array(list(rgb)[:3], dtype=np.int16)
+        out: list[tuple[float, int | None, int | None, str]] = []
+        for t, img, cmd in rec:
+            cur = img.astype(np.int16)
+            mask = np.abs(cur - target).max(-1) <= int(tol)
+            bs = ctl_blobs_fn(mask, min_n=int(min_n), img=cur)
+            if bs:
+                out.append((round(t, 1), bs[0].x, bs[0].y, cmd))
+            else:
+                out.append((round(t, 1), None, None, cmd))
+        return out
+
+    return {"colours": colours, "colors": colours, "blobs": blobs, "moving": moving, "path": path, "track": track}
 
 
 def run_analyze(
@@ -362,6 +386,7 @@ def run_lab_round(
     lk_src: Looks | None,
     look_snap: tuple[Any, ...] | None,
     engine_ops: dict[str, Any],
+    system_prompt: str = SYSTEM_LAB,
     chat_fn: Callable[..., tuple[str, str]] = call_lab_chat,
 ) -> LabResult | None:
     """Run up to LAB_STEPS analyze/replay turns against recorded frames and return the best passing controller."""
@@ -372,7 +397,7 @@ def run_lab_round(
     ]
     user_content.append({"type": "text", "text": brief_text})
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": SYSTEM_LAB},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_content},
     ]
 

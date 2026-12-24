@@ -1557,7 +1557,7 @@ def test_v135_lab_analyze_replay_and_install(monkeypatch):
     import numpy as np
     from PIL import Image, ImageDraw
     from gga_agent import core_engine as oc
-    from gga_agent.lab import LabResult, replay_controller, run_analyze, run_lab_round
+    from gga_agent.lab import LabResult, build_lab_system_prompt, replay_controller, run_analyze, run_lab_round
     from gga_agent.looks import Looks, look_view
 
     def _frame_im(px, py):
@@ -1589,6 +1589,7 @@ def test_v135_lab_analyze_replay_and_install(monkeypatch):
         "print('col=', colours(-1)[:40])\n"
         "print('b=', len(blobs((40, 220, 240), tol=40)))\n"
         "print('m=', len(moving(-1, tol=20)))\n"
+        "print('pth=', len(path((40, 220, 240), tol=40)))\n"
         "print('tr=', len(track('player')))\n",
         rec,
         views,
@@ -1603,7 +1604,9 @@ def test_v135_lab_analyze_replay_and_install(monkeypatch):
         ctl_palette_fn=oc.ctl_palette,
         ctl_motion_mask_fn=oc.ctl_motion_mask,
     )
-    assert "n= 30" in out_ok and "b=" in out_ok and "tr= 30" in out_ok
+    assert "n= 30" in out_ok and "b=" in out_ok and "pth= 30" in out_ok and "tr= 30" in out_ok
+    lab_sys = build_lab_system_prompt(oc.COMMANDS, oc.CTL_COACH)
+    assert "s.me()" in lab_sys and "s.find(" in lab_sys and "hold KEYS+Mouse" in lab_sys
     out_imp = run_analyze(
         "import os\nprint(1)",
         rec,

@@ -25,6 +25,7 @@ try:
         LAB_SETTLE_S as _LAB_SETTLE_S,
         LAB_STALE_S as _LAB_STALE_S,
         LAB_VIEWS_MAX as _LAB_VIEWS_MAX,
+        build_lab_system_prompt as _build_lab_system_prompt,
         lab_enabled as _lab_enabled,
         lab_stall_s as _lab_stall_s,
         run_lab_round as _run_lab_round,
@@ -38,6 +39,7 @@ except ImportError:
         LAB_SETTLE_S as _LAB_SETTLE_S,
         LAB_STALE_S as _LAB_STALE_S,
         LAB_VIEWS_MAX as _LAB_VIEWS_MAX,
+        build_lab_system_prompt as _build_lab_system_prompt,
         lab_enabled as _lab_enabled,
         lab_stall_s as _lab_stall_s,
         run_lab_round as _run_lab_round,
@@ -2396,6 +2398,14 @@ class QwenAgent:
                 self.ctl_note = ''
                 self.ctl_events.append(f'lab start {el:.1f}s turns={res.turns}:\n{res.src}')
                 _tlog(f't={el:.1f}s LAB_INSTALL len={len(res.src)} turns={res.turns}')
+            elif res is None:
+                _tlog(f't={el:.1f}s LAB_DONE ok=0')
+            elif res.epoch != self.lab_epoch:
+                _tlog(f't={el:.1f}s LAB_DROP reason=epoch')
+            elif (el - res.started_t) > _LAB_STALE_S:
+                _tlog(f't={el:.1f}s LAB_DROP reason=stale age={el - res.started_t:.1f}s')
+            else:
+                _tlog(f't={el:.1f}s LAB_DROP reason=state')
 
         if (_lab_enabled() and self.lab_future is None and BACKGROUND_LAB.available()
                 and MANAGER.coach_ready() and len(self.lab_rec) >= _LAB_MIN_FRAMES
@@ -2973,6 +2983,8 @@ class QwenAgent:
         ep = self.lab_epoch
         url = COACH_URL or FLASH_URL
         model = COACH_MODEL_NAME
+        ctl_doc = _looks_prompt(CTL_COACH) if _looks_enabled() else CTL_COACH
+        lab_sys = _build_lab_system_prompt(COMMANDS, ctl_doc)
         self.lab_look_snap = look_snap
         _tlog(f't={el:.1f}s LAB_START rec={len(rec_snap)} views={len(views_snap)}')
         self.lab_future = BACKGROUND_LAB.start(
@@ -2988,6 +3000,7 @@ class QwenAgent:
                 lk_src=lk_copy,
                 look_snap=look_snap,
                 engine_ops=engine_ops,
+                system_prompt=lab_sys,
             )
         )
 
