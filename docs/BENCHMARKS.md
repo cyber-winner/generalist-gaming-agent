@@ -84,7 +84,9 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v133a` (`coach_act_fresh` one-shot live loop-break, `Turn0=800`) | `0.4355` (`0.3920` norm, `19/23`, `roads` `no r`) | `0.4006` (`12/13`) | `0.4808` (`7/10`) | Pending (`#60379482`, `sopwith=0.357, bridge=0.333, CTL_REJECT=0, cm=0`) |
 | `v133b` (`coach_act_fresh`, `Turn0=600 / Turn1=1000`) | `0.4107` (`0.4107` norm, `19/24`) | `0.3291` (`11/14`) | **`0.5250`** (`8/10`) | Not submitted (`COACH=31, CTL_START=17, CTL_REJECT=0, cm=0`) |
 | `v134a` (`GGA_LOOKS=1`, `Intel AutoRound 185GB`) | `0.4328` (`0.4128` norm, `18/24` / `17/24` norm) | `0.3752` (`11/14`) | **`0.5136`** (`7/10`) | Ready (`v113`, `bridge=0.667, juno=0.942, 491s ready, CTL_REJECT=0`) |
-| **`v134b`** (`GGA_LOOKS=1`, **`albucino FP8PLE 129GB`**) | `0.4368` (`0.3952` norm, **`20/24`**, `19/24` norm) | `0.3973` (`12/14`) | `0.4921` (`8/10`) | Ready (`v51`, **`349s` ready `-142s`!**, `juno=0.960, sopwith=0.357, CTL_REJECT=0, cm=0`) |
+| `v134b` (`GGA_LOOKS=1`, **`albucino FP8PLE 129GB`**) | `0.4368` (`0.3952` norm, **`20/24`**, `19/24` norm) | `0.3973` (`12/14`) | `0.4921` (`8/10`) | Ready (`v51`, **`349s` ready `-142s`!**, `juno=0.960, sopwith=0.357, CTL_REJECT=0, cm=0`) |
+| `v135a` (`GGA_LOOKS=1, GGA_LAB=1, stall=10s, reqs=3`, `FP8PLE`) | `0.4586` (`0.4386` norm, `19/24` / `18/24` norm) | `0.4117` (`12/14`) | **`0.5242`** (`7/10`) | Ready (`v114`, `LAB_START=21, LAB_INSTALL=0 in 30s, LAB_ERR=0, #req=3 x49, 6.54GB free`) |
+| **`v135b`** (`GGA_LOOKS=1, GGA_LAB=0`, **`albucino FP8PLE`**) | **`0.4902`** (`0.4902` norm, **`20/24` nz!**) | **`0.4725`** (`13/14`) | `0.5151` (`7/10`) | **Top LB Candidate (`v52`)** (`COACH=36, CTL_START=16, CTL_REJECT=0, LOOK=27, LOOK_ERR=0`) |
 
 ---
 

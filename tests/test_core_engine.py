@@ -1768,6 +1768,101 @@ def test_v135_lab_analyze_replay_and_install(monkeypatch):
     assert "hero" in ag.looks.items
 
 
+def test_v136_forecast_visual_verification_and_followup(monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from gga_agent import core_engine as oc
+    from gga_agent.forecast import ForecastTracker, is_board_task, parse_expect
+
+    # 1) Pure generalist board/card classifier
+    assert is_board_task({"description": "Turn-based card puzzle on a grid.", "controls": "mouse click"})
+    assert not is_board_task({"description": "Real-time racing game.", "controls": "Arrow keys"})
+    assert not is_board_task({"description": "Board with aiming shots and physics.", "controls": "mouse"})
+
+    # 2) EXPECT parser
+    parsed = parse_expect("SCREEN: board\nACT: click 200 300\nEXPECT: 200 300 | click 700 700\nCODE: none", oc.parse_program)
+    assert parsed is not None and parsed[0] == (200, 300) and len(parsed[1]) == 1 and parsed[1][0]["op"] == "click"
+    assert parse_expect("EXPECT: 200 300 | none", oc.parse_program) == ((200, 300), [])
+    assert parse_expect("EXPECT: 1200 300 | none", oc.parse_program) is None
+
+    # 3) Matching local change + untouched independent follow-up runs once
+    monkeypatch.setenv("GGA_FORECAST", "1")
+    ft = ForecastTracker()
+    aug = ft.maybe_augment_prompt(
+        "SYS",
+        {"description": "Tile board puzzle", "controls": "click"},
+        turn_hold=True,
+        turn_still=4,
+        ctl_on=False,
+    )
+    assert "EXPECT:" in aug
+    act_ops = oc.parse_program("ACT: click 200 300")
+    ft.read_advice(
+        "EXPECT: 200 300 | click 750 750",
+        allow_actions=True,
+        turn_hold=True,
+        turn_ops=act_ops,
+        turn_still=4,
+        parse_program_fn=oc.parse_program,
+    )
+    before = np.full((100, 100, 3), 20, dtype=np.uint8)
+    ft.on_send(mode="turn", tool="click", ops=act_ops, vnow=before, box=None, el=5.0)
+    ft.observe_receipt({"ok": True, "tool": "click", "frame": 10}, turn_hold=True)
+
+    after = before.copy()
+    after[26:35, 16:25] = 240  # local change around (200, 300)
+    extra, tag = ft.verify(
+        obs=SimpleNamespace(frame=15, program=[]),
+        after=after,
+        box=None,
+        el=6.5,
+        turn_hold=True,
+        turn_still=4,
+        turn_live=0.0,
+        ctl_on=False,
+    )
+    assert tag == "followup" and extra is not None and extra[0]["xy"] == (750, 750)
+    assert "independent move" in ft.pop_feedback(turn_hold=True)
+
+    # 4) Target veto when follow-up spot also changed
+    ft.maybe_augment_prompt("SYS", {"description": "Tile board", "controls": "click"}, turn_hold=True, turn_still=4, ctl_on=False)
+    ft.read_advice("EXPECT: 200 300 | click 750 750", allow_actions=True, turn_hold=True, turn_ops=act_ops, turn_still=4, parse_program_fn=oc.parse_program)
+    ft.on_send(mode="turn", tool="click", ops=act_ops, vnow=before, box=None, el=8.0)
+    ft.observe_receipt({"ok": True, "tool": "click", "frame": 20}, turn_hold=True)
+    after_both = after.copy()
+    after_both[72:80, 72:80] = 230
+    extra2, tag2 = ft.verify(
+        obs=SimpleNamespace(frame=25, program=[]),
+        after=after_both,
+        box=None,
+        el=9.5,
+        turn_hold=True,
+        turn_still=4,
+        turn_live=0.0,
+        ctl_on=False,
+    )
+    assert extra2 is None and tag2 == "target_veto"
+
+    # 5) Miss when predicted region stays unchanged
+    ft.maybe_augment_prompt("SYS", {"description": "Card board", "controls": "click"}, turn_hold=True, turn_still=4, ctl_on=False)
+    ft.read_advice("EXPECT: 200 300 | click 750 750", allow_actions=True, turn_hold=True, turn_ops=act_ops, turn_still=4, parse_program_fn=oc.parse_program)
+    ft.on_send(mode="turn", tool="click", ops=act_ops, vnow=before, box=None, el=11.0)
+    ft.observe_receipt({"ok": True, "tool": "click", "frame": 30}, turn_hold=True)
+    extra3, tag3 = ft.verify(
+        obs=SimpleNamespace(frame=35, program=[]),
+        after=before.copy(),
+        box=None,
+        el=12.5,
+        turn_hold=True,
+        turn_still=4,
+        turn_live=0.0,
+        ctl_on=False,
+    )
+    assert extra3 is None and tag3 == "miss"
+    assert "no clear lasting change" in ft.pop_feedback(turn_hold=True)
+
+
+
 
 
 

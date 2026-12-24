@@ -12,6 +12,11 @@ except ImportError:
     from looks import Looks as _Looks, look_names as _look_names, look_view as _look_view, looks_prompt as _looks_prompt
 
 try:
+    from .forecast import ForecastTracker as _ForecastTracker, forecast_enabled as _forecast_enabled
+except ImportError:
+    from forecast import ForecastTracker as _ForecastTracker, forecast_enabled as _forecast_enabled
+
+try:
     from .lab import (
         BackgroundLab as _BackgroundLab,
         LAB_GAP_S as _LAB_GAP_S,
@@ -2222,6 +2227,7 @@ class QwenAgent:
         self.lab_last_score_t = 0.0
         self.lab_best_score_val = None
         self.lab_ctl_set_t = -999.0
+        self.forecast = _ForecastTracker()
 
     # -- public interface ------------------------------------------------------------------------------
     def step(self, obs, tools):
@@ -2286,6 +2292,8 @@ class QwenAgent:
         skey = _screen_key(small)
 
         refused = _refusal(receipt)
+        if _forecast_enabled():
+            self.forecast.observe_receipt(receipt, turn_hold=self.turn_hold)
         if refused and self.last_tool == 'sequence':
             self.seq_refusals += 1
             if self.seq_refusals >= 3:
@@ -2436,6 +2444,31 @@ class QwenAgent:
                         _tlog(f't={el:.1f}s TURN_EXIT live_streak={self.turn_live_streak} sc_d={scene_delta:.2f}')
                         self.turn_hold, self.turn_ops, self.turn_live_streak = False, None, 0
                 if self.turn_hold:
+                    if (self.turn_until is not None and el >= self.turn_until and self.turn_still >= 3
+                            and _forecast_enabled()):
+                        f_ops, f_tag = self.forecast.verify(
+                            obs=obs,
+                            after=self.ctl_vnow,
+                            box=self.box,
+                            el=el,
+                            turn_hold=self.turn_hold,
+                            turn_still=self.turn_still,
+                            turn_live=self.turn_live,
+                            ctl_on=bool(self.ctl is not None and self.ctl.on),
+                            stale_scene=scene_delta > BIG_CHANGE,
+                        )
+                        if f_tag != 'none':
+                            _tlog(f't={el:.1f}s FORECAST {f_tag}')
+                        if f_ops:
+                            self.turn_ops = f_ops
+                            self.turn_t = el
+                            ops, self.turn_ops = self.turn_ops, None
+                            self.mode = 'turn'
+                            self.turn_moves += 1
+                            self.turn_live_streak = 0
+                            act = self._send(ops, W, H, el, skey)
+                            self.turn_until = el + self.lat_est + self.last_prog_s + TURN_SETTLE_S
+                            return act, 0.0
                     if self.turn_until is not None and el >= self.turn_until + TURN_QUIET_S:
                         self.turn_live = max(self.turn_live, active)
                     self.mode = 'turn-wait'
@@ -2528,6 +2561,8 @@ class QwenAgent:
                  'commit': min(comp.committed_ms / 1000.0, COMMIT_MAX_S) if action.tool == 'sequence' else 0.0}
         self.log.append(entry)
         self.next_entry = entry
+        if _forecast_enabled():
+            self.forecast.on_send(mode=self.mode, tool=action.tool, ops=ops, vnow=self.ctl_vnow, box=self.box, el=el)
         return action
 
     def _finish(self, e):
@@ -2735,6 +2770,15 @@ class QwenAgent:
             budget = None
         self.look_req = self.looks.snapshot() if _looks_enabled() else None
         sys_plan = _looks_prompt(SYSTEM_PLAN) if _looks_enabled() else SYSTEM_PLAN
+        if _forecast_enabled():
+            sys_plan = self.forecast.maybe_augment_prompt(
+                sys_plan,
+                info,
+                turn_hold=self.turn_hold,
+                turn_still=self.turn_still,
+                ctl_on=bool(self.ctl is not None and self.ctl.on),
+                stale_scene=self.last_scene_delta > BIG_CHANGE,
+            )
         return (sys_plan, [im for _, im in imgs], '\n'.join(text), 'SCREEN:', T('PLAN_MAX_TOKENS'), 'plan',
                 budget, self.convo)
 
@@ -2836,6 +2880,15 @@ class QwenAgent:
             self.coach_act_fresh = bool(c_act_ops) and not all(o.get('op') == 'wait' for o in c_act_ops)
             self._ctl_advice(out, fields=fields)
             self._turn_advice(fields)
+            if _forecast_enabled():
+                self.forecast.read_advice(
+                    out,
+                    allow_actions=allow_actions,
+                    turn_hold=self.turn_hold,
+                    turn_ops=self.turn_ops,
+                    turn_still=self.turn_still,
+                    parse_program_fn=parse_program,
+                )
             if (coach_reads_menu(self.notes) and c_act_ops
                     and not (self.ctl is not None and self.ctl.on) and not self.turn_hold):
                 self.coach_menu_ops = c_act_ops
@@ -3118,6 +3171,10 @@ class QwenAgent:
             parts.append('CONTROLLER: ' + self.ctl.status(el) + '\n' + self.ctl.src)
         else:
             parts.append('CONTROLLER: none' + (f' ({self.ctl_note})' if self.ctl_note else ''))
+        if _forecast_enabled():
+            fb = self.forecast.pop_feedback(turn_hold=self.turn_hold)
+            if fb:
+                parts.append(fb)
         return '\n'.join(parts)
 
     @staticmethod
