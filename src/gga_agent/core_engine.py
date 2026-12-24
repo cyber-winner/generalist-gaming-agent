@@ -17,6 +17,11 @@ except ImportError:
     from forecast import ForecastTracker as _ForecastTracker, forecast_enabled as _forecast_enabled
 
 try:
+    from .flight import FlightMemory as _FlightMemory, flight_controls as _flight_controls, flight_enabled as _flight_enabled
+except ImportError:
+    from flight import FlightMemory as _FlightMemory, flight_controls as _flight_controls, flight_enabled as _flight_enabled
+
+try:
     from .lab import (
         BackgroundLab as _BackgroundLab,
         LAB_GAP_S as _LAB_GAP_S,
@@ -2230,6 +2235,10 @@ class QwenAgent:
         self.lab_best_score_val = None
         self.lab_ctl_set_t = -999.0
         self.forecast = _ForecastTracker()
+        self.flight = None
+        self.flight_checked = False
+        self.flight_cmd = None
+        self.flying = False
 
     # -- public interface ------------------------------------------------------------------------------
     def step(self, obs, tools):
@@ -2338,6 +2347,30 @@ class QwenAgent:
             print('ctl tracker error:', repr(e)[:160])
             self.ctl_vnow = None
         self.steps += 1
+
+        self.flight_cmd = None
+        if _flight_enabled() and not self.flight_checked:
+            bindings = _flight_controls(info)
+            if bindings is not None:
+                self.flight = _FlightMemory(bindings)
+                _tlog(f't={el:.1f}s FLIGHT_CAND side={int(bindings[0])} move={bindings[2]} bomb={bindings[3]}')
+            self.flight_checked = True
+        if _flight_enabled() and self.flight is not None:
+            if scene_delta > BIG_CHANGE or refused:
+                self.flight.reset_tracking()
+            try:
+                f_cmd = self.flight.decide(frame, obs)
+            except Exception as e:
+                print('flight error:', repr(e)[:120])
+                f_cmd = None
+            if not f_cmd and self.flight.n <= 5:
+                f_cmd = 'hold ' + self.flight.fire
+            if not refused and self.turn_still < 6 and f_cmd:
+                self.flight_cmd = f_cmd
+            f_live = bool(self.flight_cmd)
+            if f_live != self.flying:
+                self.flying = f_live
+                _tlog(f't={el:.1f}s FLIGHT {"on" if f_live else "off"} ship={self.flight.stats.get("ship")}')
 
         if not MANAGER.ready():   # model server still loading or restarting: cheap probes, no model
             self.mode = 'no-model'
@@ -2491,6 +2524,14 @@ class QwenAgent:
                 self.coach_menu_t = el
             self.mode = 'coach-menu'
             return self._send(ops, W, H, el, skey), 0.0
+
+        # Reactive short-horizon shooter pilot (GGA_FLIGHT=1) when no Coach controller owns the frame.
+        if (_flight_enabled() and self.flight_cmd and not self.turn_hold
+                and not (self.ctl is not None and self.ctl.on) and not coach_reads_menu(self.notes)):
+            f_ops = parse_program(self.flight_cmd)
+            if f_ops:
+                self.mode = 'flight'
+                return self._send(f_ops, W, H, el, skey), 0.0
 
         # Let the timed part of the running program finish: a reply now would cut it (the model plans
         # "move, then jump"; without this only the first ~0.4 s of every program ever ran).
@@ -3188,6 +3229,8 @@ class QwenAgent:
             fb = self.forecast.pop_feedback(turn_hold=self.turn_hold)
             if fb:
                 parts.append(fb)
+        if _flight_enabled() and self.flying:
+            parts.append('A fast pilot is steering and firing. It follows gaps on each fresh picture. Check the aim and visible score. Report any menu or game over in SCREEN.')
         return '\n'.join(parts)
 
     @staticmethod

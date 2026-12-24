@@ -1865,6 +1865,44 @@ def test_v136_forecast_visual_verification_and_followup(monkeypatch):
     assert "no clear lasting change" in ft.pop_feedback(turn_hold=True)
 
 
+def test_v138_flight_pilot_vertical_and_horizontal(monkeypatch):
+    from types import SimpleNamespace
+    from PIL import Image, ImageDraw
+    from gga_agent.flight import FlightMemory, flight_controls
+
+    # 1) Classifier detects vertical & horizontal fixed-direction shooters and rejects rotating/mouse-aim
+    v_bind = flight_controls({"description": "A vertical bullet hell spacecraft shooter.", "controls": "Arrow keys move, Space fires laser."})
+    assert v_bind == (False, "Space", ("ArrowLeft", "ArrowRight"), None)
+    h_bind = flight_controls({"description": "Horizontal side-scrolling starfighter shooter.", "controls": "WASD move, Space to shoot, tap b to bomb."})
+    assert h_bind == (True, "Space", ("w", "s"), "b")
+    assert flight_controls({"description": "Shooter game.", "controls": "Left/Right rotate, Up thrust, Space fire."}) is None
+    assert flight_controls({"description": "Top-down arena shooter.", "controls": "WASD move, mouse to aim, Space shoot."}) is None
+
+    # 2) Vertical pilot detects bright ship and returns Space + steering avoiding close obstacle
+    fm = FlightMemory(v_bind)
+    im = Image.new("RGB", (320, 240), (10, 12, 24))
+    d = ImageDraw.Draw(im)
+    # Ship near center-bottom
+    d.rectangle([152, 188, 168, 204], fill=(245, 245, 250))
+    # Threat directly above ship's current lane
+    d.ellipse([148, 145, 172, 169], fill=(255, 210, 180))
+    obs = SimpleNamespace(elapsed_s=1.0, frame=10, program=[], info={"grid_frames": 4})
+    cmd = fm.decide(im, obs)
+    assert cmd is not None and "Space" in cmd
+    assert fm.stats["ship"] is not None
+
+    # 3) Horizontal pilot works with rotated view and reports ship detection
+    fm_h = FlightMemory(h_bind)
+    im_h = Image.new("RGB", (320, 240), (8, 10, 20))
+    dh = ImageDraw.Draw(im_h)
+    dh.rectangle([42, 112, 58, 128], fill=(245, 245, 250))
+    dh.ellipse([130, 108, 152, 130], fill=(255, 190, 170))
+    cmd_h = fm_h.decide(im_h, obs)
+    assert cmd_h is not None and "Space" in cmd_h
+    assert fm_h.stats["ship"] is not None
+
+
+
 
 
 
