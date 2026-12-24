@@ -81,7 +81,8 @@ Starting at `v57`, the offline holdout expanded from `14` core games (`14g`) to 
 | `v131b` (`12s` Coach, full `1800` Turn0, `cm_due` still on) | `0.4170` (`0.4023` norm, `19/24` / `18/24` norm) | `0.3520` (`11/14`) | **`0.5081`** (`8/10`) | Not submitted (`cm=1` hijacked `roads`/`bridge`; `CTL_REJECT=0`) |
 | **`v132a`** (`Turn0=800 / Think=950`, `cm_due` dropped) | `0.4370` (`0.4223` norm, `19/24` / `18/24` norm) | `0.3718` (`11/14`) | **`0.5282`** (`8/10`) | **`0.377`** (`#60171780`, `COACH=31, CTL_START=16, CTL_REJECT=0, cm=0`) |
 | `v132b` (`Think=2000 / Turn0=0`, `cm_due` dropped) | `0.4021` (`0.3874` norm, `19/24` / `18/24` norm) | `0.4082` (`12/14`) | `0.3935` (`7/10`) | Not submitted (`COACH=25, max_fwd=27.9s, no_coach=8`) |
-| `v133a` (`coach_act_fresh` one-shot live loop-break, `Turn0=800`) | `0.4355` (`0.3920` norm, `19/23`, `roads` `no r`) | `0.4006` (`12/13`) | `0.4808` (`7/10`) | Ready (`v112`, `sopwith=0.357, bridge=0.333, CTL_REJECT=0, cm=0`) |
+| `v133a` (`coach_act_fresh` one-shot live loop-break, `Turn0=800`) | `0.4355` (`0.3920` norm, `19/23`, `roads` `no r`) | `0.4006` (`12/13`) | `0.4808` (`7/10`) | Pending (`#60379482`, `sopwith=0.357, bridge=0.333, CTL_REJECT=0, cm=0`) |
+| `v133b` (`coach_act_fresh`, `Turn0=600 / Turn1=1000`) | `0.4107` (`0.4107` norm, `19/24`) | `0.3291` (`11/14`) | **`0.5250`** (`8/10`) | Not submitted (`COACH=31, CTL_START=17, CTL_REJECT=0, cm=0`) |
 
 ---
 
