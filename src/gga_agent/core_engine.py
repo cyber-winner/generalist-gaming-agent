@@ -2637,7 +2637,7 @@ class QwenAgent:
             self.unstick_i += 1
         else:
             self.mode = 'act'
-            act_imgs = self._actor_views(frame, el)
+            act_imgs = self._actor_views(frame, el, active=active, delta=scene_delta, recent=recent)
             try:
                 text = MANAGER.generate(SYSTEM_ACT, act_imgs, self._act_prompt(info, el, refused, skey, len(act_imgs)),
                                         '', T('ACT_MAX_TOKENS'), 'line')
@@ -2764,12 +2764,46 @@ class QwenAgent:
             cache.pop(next(iter(cache)))
         return im
 
-    def _actor_views(self, frame, el):
-        """Return 1 or up to GGA_ACTOR_FRAMES recent cropped frames at GGA_ACTOR_IMG_SIDE for fast reflexes."""
+    def _actor_views(self, frame, el, active=1.0, delta=0.0, recent=()):
+        """Return [now_im], [old_512, diff_512, now_im] (GGA_ACTOR_DIFF=1), or multi-frame views."""
         side = int(os.environ.get('GGA_ACTOR_IMG_SIDE', '0') or 0) or IMG_SIDE
+        now_im = self._cached_view((round(el, 3), side, self.fbox), frame, side)
+        self._actor_diff_active = False
+        diff_mode = os.environ.get('GGA_ACTOR_DIFF', '0').strip().lower() in ('1', 'true', 'yes', 'on')
+        if diff_mode:
+            if (active < FROZEN_EPS or delta > BIG_CHANGE or coach_reads_menu(self.notes)
+                    or self.turn_hold or not self.frames):
+                return [now_im]
+            try:
+                cur_jpg = self.frames[-1][1]
+                prev_jpg = None
+                for sample in reversed(list(recent)[-3:]):
+                    data = _jpeg_of(sample)
+                    if data and data != cur_jpg:
+                        prev_jpg = data
+                        break
+                if prev_jpg is None and len(self.frames) >= 2:
+                    prev_jpg = self.frames[-2][1]
+                if not prev_jpg or prev_jpg == cur_jpg:
+                    return [now_im]
+                with Image.open(io.BytesIO(prev_jpg)) as dec:
+                    if dec.size != frame.size:
+                        return [now_im]
+                    old = dec.convert('RGB')
+                cur = frame.crop(self.fbox) if self.fbox else frame.copy()
+                if self.fbox:
+                    old = old.crop(self.fbox)
+                for im_s in (old, cur):
+                    im_s.thumbnail((512, 512), Image.BILINEAR)
+                diff = self._diff_image(old, cur)
+                if diff is not None:
+                    self._actor_diff_active = True
+                    return [old, diff, now_im]
+            except (OSError, ValueError, TypeError, AttributeError, IndexError):
+                pass
+            return [now_im]
         n_frames = max(1, min(3, int(os.environ.get('GGA_ACTOR_FRAMES', '1') or 1)))
         motion_gate = os.environ.get('GGA_ACTOR_MOTION_GATE', '').strip().lower() in ('1', 'true', 'yes', 'on')
-        now_im = self._cached_view((round(el, 3), side, self.fbox), frame, side)
         if motion_gate and (self.frozen >= 1 or coach_reads_menu(self.notes) or self.turn_hold):
             return [now_im]
         if n_frames <= 1 or len(self.frames) < 2:
@@ -2844,7 +2878,11 @@ class QwenAgent:
         w = self._warnings(refused, skey)
         if w:
             text.append('WARNING: ' + w)
-        if n_imgs >= 2:
+        if n_imgs == 3 and getattr(self, '_actor_diff_active', False):
+            text.append('Image 1 is EARLIER. Image 2 highlights pixels that changed since then. '
+                        'Image 3 with the magenta grid is NOW. Use motion to anticipate where '
+                        'objects are heading. Aim using image 3. Your commands:')
+        elif n_imgs >= 2:
             text.append(f'Screenshots: {n_imgs} recent frames in order (oldest to NOW). Your commands:')
         else:
             text.append('The screenshot is NOW. Your commands:')

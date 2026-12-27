@@ -1964,6 +1964,46 @@ def test_v141_multiword_key_phrases_and_aliases():
     assert oc.norm_key("space bar") == "Space"
 
 
+def test_v142_actor_motion_diff_views(monkeypatch):
+    import io
+    from PIL import Image, ImageDraw
+    from gga_agent import core_engine as oc
+
+    def _scene_jpg(x):
+        im = Image.new("RGB", (640, 400), (20, 24, 36))
+        d = ImageDraw.Draw(im)
+        d.rectangle([x, 160, x + 60, 220], fill=(240, 90, 60))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=92)
+        return buf.getvalue(), im
+
+    monkeypatch.setenv("GGA_ACTOR_DIFF", "1")
+    ag = oc.QwenAgent()
+    j0, _ = _scene_jpg(120)
+    j1, im1 = _scene_jpg(260)
+    ag.frames.append((1.0, j0))
+    ag.frames.append((1.2, j1))
+
+    # Moving scene returns [old_512, diff_512, now_gridded] with explicit caption
+    views = ag._actor_views(im1, 1.2, active=0.10, delta=0.05)
+    assert len(views) == 3 and ag._actor_diff_active is True
+    assert max(views[0].size) <= 512 and max(views[1].size) <= 512
+    prompt = ag._act_prompt({"description": "Test", "controls": "arrows"}, 1.2, "", "k", len(views))
+    assert "Image 1 is EARLIER" in prompt and "Image 2 highlights pixels" in prompt and "Aim using image 3" in prompt
+
+    # Still scene / scene change falls back to single gridded frame
+    views_still = ag._actor_views(im1, 1.2, active=0.0, delta=0.0)
+    assert len(views_still) == 1 and ag._actor_diff_active is False
+    views_cut = ag._actor_views(im1, 1.2, active=0.5, delta=0.5)
+    assert len(views_cut) == 1 and ag._actor_diff_active is False
+
+    # Flag off restores single-frame default
+    monkeypatch.setenv("GGA_ACTOR_DIFF", "0")
+    views_off = ag._actor_views(im1, 1.2, active=0.10, delta=0.05)
+    assert len(views_off) == 1 and ag._actor_diff_active is False
+
+
+
 
 
 
