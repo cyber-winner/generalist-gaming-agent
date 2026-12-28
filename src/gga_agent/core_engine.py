@@ -256,6 +256,9 @@ class FlashNextBackend:
         tb = dict(body, model=self.coach_model, temperature=0.6, top_p=0.95, top_k=20,
                   max_tokens=self._coach_first_max_tokens(think_toks, max_new, budget is not None),
                   chat_template_kwargs=self._coach_chat_kwargs(True, preserve=False))
+        _pp = float(os.environ.get('GGA_COACH_PRESENCE_PENALTY', '0') or 0)
+        if _pp > 0:
+            tb['presence_penalty'] = _pp
         with self._use_coach():
             ch = self._post(tb, 150)
         msg = ch.get('message') or {}
@@ -308,6 +311,9 @@ class FlashNextBackend:
                 'max_tokens': self._coach_first_max_tokens(think_toks, max_new, budget is not None),
                 'skip_special_tokens': True,
                 'chat_template_kwargs': self._coach_chat_kwargs(True, preserve=True)}
+        _pp = float(os.environ.get('GGA_COACH_PRESENCE_PENALTY', '0') or 0)
+        if _pp > 0:
+            body['presence_penalty'] = _pp
         global CONVO_THINK_IN_CONTENT
         with self._use_coach():
             try:
@@ -2187,6 +2193,63 @@ def _cmds_looping(entries, pos_tol=15):
     return all(len(ops) == len(ref) and all(_same_loop_op(a, b, pos_tol) for a, b in zip(ref, ops)) for ops in parsed[1:])
 
 
+def _flash_strict_enabled():
+    return os.environ.get('GGA_FLASH_STRICT', '0').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _pointer_aids_enabled():
+    return os.environ.get('GGA_POINTER_AIDS', '0').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _change_bbox_enabled():
+    return os.environ.get('GGA_CHANGE_BBOX', '0').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _draw_pointer_aids(im, pointer_999=None, last_drag_999=None):
+    """Draw subtle cyan + pointer crosshair and yellow last-drag arrow on a copy (<0.5 ms, 0 extra tokens)."""
+    if pointer_999 is None and last_drag_999 is None:
+        return im
+    w, h = im.size
+    out = im.copy()
+    d = ImageDraw.Draw(out)
+    to_px = lambda x9, y9: (int(round(x9 * (w - 1) / 999)), int(round(y9 * (h - 1) / 999)))
+    if last_drag_999 is not None:
+        (x1, y1), (x2, y2) = last_drag_999
+        p1, p2 = to_px(x1, y1), to_px(x2, y2)
+        d.line([p1, p2], fill=(255, 225, 45), width=2)
+        r0 = max(3, min(w, h) // 160)
+        d.ellipse([p2[0] - r0, p2[1] - r0, p2[0] + r0, p2[1] + r0], outline=(255, 225, 45), width=2)
+    if pointer_999 is not None:
+        px, py = to_px(pointer_999[0], pointer_999[1])
+        r = max(7, min(w, h) // 75)
+        d.line([(px - r, py), (px + r, py)], fill=(0, 245, 255), width=2)
+        d.line([(px, py - r), (px, py + r)], fill=(0, 245, 255), width=2)
+        d.ellipse([px - r // 2, py - r // 2, px + r // 2, py + r // 2], outline=(0, 245, 255), width=1)
+    return out
+
+
+def _compute_change_bbox_999(prev_small, cur_small):
+    """Return 'x A-B y C-D' when frame diff is localized (0.2%-38% area), else ''."""
+    if prev_small is None or cur_small is None or prev_small.shape != cur_small.shape:
+        return ''
+    diff = np.abs(cur_small - prev_small)
+    if diff.ndim == 3:
+        diff = diff.max(axis=2)
+    mask = diff > 0.08
+    share = float(mask.mean())
+    if share < 0.002 or share > 0.38:
+        return ''
+    ys, xs = np.nonzero(mask)
+    if xs.size == 0:
+        return ''
+    h, w = mask.shape[:2]
+    x0 = int(round(xs.min() * 999 / max(1, w - 1)))
+    x1 = int(round(xs.max() * 999 / max(1, w - 1)))
+    y0 = int(round(ys.min() * 999 / max(1, h - 1)))
+    y1 = int(round(ys.max() * 999 / max(1, h - 1)))
+    return f'x {x0}-{x1} y {y0}-{y1}'
+
+
 class QwenAgent:
     def __init__(self):
         self.last_elapsed = float('inf')
@@ -2280,6 +2343,10 @@ class QwenAgent:
         self.walk_cells = deque(maxlen=13)
         self.last_program = ()
         self.last_frame_idx = None
+        self.pointer_999 = None
+        self.last_drag_999 = None
+        self.last_change_bbox = ''
+        self.flash_probe = None
 
     # -- public interface ------------------------------------------------------------------------------
     def step(self, obs, tools):
@@ -2315,6 +2382,7 @@ class QwenAgent:
         # screen change in the interval that just ended
         small = _small(frame)
         pre_small = self.prev_small
+        self.last_change_bbox = _compute_change_bbox_999(pre_small, small) if _change_bbox_enabled() else ''
         delta = 1.0 if self.prev_small is None else float(np.abs(small - self.prev_small).mean())
         inv_delta = delta if self.prev_small is None else float(np.abs((1.0 - small) - self.prev_small).mean())
         scene_delta = min(delta, inv_delta)
@@ -2527,9 +2595,11 @@ class QwenAgent:
                 and (el - self.lab_ctl_set_t) >= _LAB_SETTLE_S):
             self._launch_lab(info, el)
 
-        # Auto-resume controller immediately once the screen returns to pre-flash arena (delta vs flash may be > BIG_CHANGE).
+        # Auto-resume controller after a brief hit-flash (strict 2-obs RGB check when GGA_FLASH_STRICT=1).
         ctl_resumed = False
-        if (self.ctl is not None and not self.ctl.on and self.ctl.stopped == 'scene change'
+        if _flash_strict_enabled():
+            ctl_resumed = self._check_flash_strict(el, scene_delta, refused)
+        elif (self.ctl is not None and not self.ctl.on and self.ctl.stopped == 'scene change'
                 and self.scene_pre_small is not None and 0.4 <= el - self.ctl.stop_t <= 10.0
                 and not self.turn_hold and not coach_reads_menu(self.notes)
                 and float(np.abs(small - self.scene_pre_small).mean()) < 0.5 * BIG_CHANGE):
@@ -2701,7 +2771,51 @@ class QwenAgent:
         self.next_entry = entry
         if _forecast_enabled():
             self.forecast.on_send(mode=self.mode, tool=action.tool, ops=ops, vnow=self.ctl_vnow, box=self.box, el=el)
+        self.last_drag_999 = None
+        for op in ops:
+            if op.get('op') == 'drag' and op.get('xy') and op.get('xy2'):
+                self.last_drag_999 = (op['xy'], op['xy2'])
+                self.pointer_999 = op['xy2']
+            elif op.get('xy'):
+                self.pointer_999 = op['xy']
         return action
+
+    def _check_flash_strict(self, el, delta, refused):
+        """Two-observation visually confirmed return before reactivating a scene-paused controller."""
+        c = self.ctl
+        if c is None or self.turn_hold or refused or c.errors or coach_reads_menu(self.notes):
+            self.flash_probe = None
+            return False
+        if c.on:
+            self.flash_probe = None
+            if delta > BIG_CHANGE and self.ctl_cur is not None and c.n >= 3:
+                self.flash_probe = (c, self.ctl_cur[::3, ::3].copy(), None)
+            return False
+        if self.flash_probe is None:
+            return False
+        saved, anchor, first_at = self.flash_probe
+        if (c is not saved or c.stopped != 'scene change' or el - c.stop_t > 2.4
+                or el - c.renewed >= CTL_MAX_S or self.ctl_vnow is None):
+            self.flash_probe = None
+            return False
+        view = self.ctl_vnow[::3, ::3]
+        if view.shape != anchor.shape:
+            self.flash_probe = None
+            return False
+        dist = np.abs(view.astype(np.int16) - anchor.astype(np.int16)).max(axis=2)
+        if float(dist.mean()) > 15.0 or float((dist > 45).mean()) > 0.10:
+            self.flash_probe = (saved, anchor, None)
+            return False
+        if first_at is None:
+            self.flash_probe = (saved, anchor, el)
+            return False
+        if el <= first_at or delta > BIG_CHANGE or self.commit_until > el:
+            return False
+        c.on, c.still, c.low_motion = True, 0, 0
+        self.ctl_cur = self.ctl_prev = self.flash_probe = None
+        self.ctl_events.append(f'strict-resume {el:.1f}s (two matching views)')
+        _tlog(f't={el:.1f}s FLASH_RESUME strict')
+        return True
 
     def _finish(self, e):
         """A program was replaced: if the screen never moved while it ran, remember it did nothing here."""
@@ -2768,6 +2882,8 @@ class QwenAgent:
         """Return [now_im], [old_512, diff_512, now_im] (GGA_ACTOR_DIFF=1), or multi-frame views."""
         side = int(os.environ.get('GGA_ACTOR_IMG_SIDE', '0') or 0) or IMG_SIDE
         now_im = self._cached_view((round(el, 3), side, self.fbox), frame, side)
+        if _pointer_aids_enabled():
+            now_im = _draw_pointer_aids(now_im, self.pointer_999, self.last_drag_999)
         self._actor_diff_active = False
         diff_mode = os.environ.get('GGA_ACTOR_DIFF', '0').strip().lower() in ('1', 'true', 'yes', 'on')
         if diff_mode:
@@ -2875,6 +2991,8 @@ class QwenAgent:
         if getattr(self, 'coach_act', ''):
             text.append('Coach suggested ACT: ' + self.coach_act)
         text.append('Recent inputs (oldest first):\n' + self._log_text(4))
+        if _change_bbox_enabled() and getattr(self, 'last_change_bbox', ''):
+            text.append('Changed area: ' + self.last_change_bbox)
         w = self._warnings(refused, skey)
         if w:
             text.append('WARNING: ' + w)

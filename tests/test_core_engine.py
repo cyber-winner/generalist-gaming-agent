@@ -2003,6 +2003,55 @@ def test_v142_actor_motion_diff_views(monkeypatch):
     assert len(views_off) == 1 and ag._actor_diff_active is False
 
 
+def test_v143_pointer_aids_change_bbox_and_strict_flash(monkeypatch):
+    import numpy as np
+    from PIL import Image
+    from gga_agent import core_engine as oc
+
+    # 1) Change bbox reports localized motion and skips full-screen cuts
+    a = np.full((64, 64, 3), 0.1, dtype=np.float32)
+    b = a.copy()
+    b[16:28, 32:44] = 0.8
+    bbox = oc._compute_change_bbox_999(a, b)
+    assert bbox.startswith("x ") and " y " in bbox
+    assert oc._compute_change_bbox_999(a, np.full_like(a, 0.9)) == ""
+
+    # 2) Pointer aids draw cyan crosshair + yellow drag arrow on a copy without mutating input
+    im = Image.new("RGB", (320, 200), (16, 20, 28))
+    out = oc._draw_pointer_aids(im, pointer_999=(500, 500), last_drag_999=((200, 300), (500, 500)))
+    assert out is not im and np.asarray(im).max() == 28 and np.asarray(out).max() >= 225
+
+    # 3) Strict two-observation flash recovery
+    monkeypatch.setenv("GGA_FLASH_STRICT", "1")
+    ag = oc.QwenAgent()
+    fn, _ = oc.ctl_compile("def control(s):\n    return 'wait 100'\n")
+    ctl = oc.Controller(fn, "def control(s):\n    return 'wait 100'\n", 1.0)
+    ctl.n = 5
+    ag.ctl = ctl
+    anchor = np.full((60, 60, 3), 40, dtype=np.int16)
+    ag.ctl_cur = anchor.copy()
+
+    # Step 1: flash interrupts active controller -> captures probe
+    assert ag._check_flash_strict(2.0, delta=0.5, refused="") is False
+    ctl.on = False
+    ctl.stopped = "scene change"
+    ctl.stop_t = 2.0
+
+    # Step 2: white flash frame does not confirm
+    ag.ctl_vnow = np.full((60, 60, 3), 240, dtype=np.int16)
+    assert ag._check_flash_strict(2.2, delta=0.5, refused="") is False
+
+    # Step 3: first matching frame records timestamp (does not resume yet)
+    ag.ctl_vnow = anchor.copy()
+    assert ag._check_flash_strict(2.4, delta=0.05, refused="") is False
+    assert ctl.on is False
+
+    # Step 4: second matching frame confirms and resumes controller
+    assert ag._check_flash_strict(2.6, delta=0.02, refused="") is True
+    assert ctl.on is True
+
+
+
 
 
 
